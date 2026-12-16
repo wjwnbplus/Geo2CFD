@@ -79,10 +79,29 @@ def fetch_cmd(project_yaml: pathlib.Path) -> None:
 @main.command("build")
 @click.argument("project_yaml", type=click.Path(exists=True, dir_okay=False, path_type=pathlib.Path))
 @click.option("--offline/--no-offline", default=True, help="Strictly forbid implicit network access during build.")
-def build_cmd(project_yaml: pathlib.Path, offline: bool) -> None:
-    """Build verified watertight building shells and terrain-aware CFD geometry (R2-R5)."""
-    raise click.ClickException(
-        f"`geo2cfd build` (offline={offline}) for {project_yaml} is scheduled for phases R2-R5."
+@click.option("--out", "out_dir", type=click.Path(file_okay=False, path_type=pathlib.Path), default=None, help="Override output directory.")
+def build_cmd(project_yaml: pathlib.Path, offline: bool, out_dir: pathlib.Path | None) -> None:
+    """Build verified watertight building shells and terrain-aware CFD geometry from cached local inputs."""
+    from geo2cfd.config import ProjectConfig
+    from geo2cfd.pipeline import build_project
+
+    cfg = ProjectConfig.from_yaml(project_yaml)
+    try:
+        res = build_project(cfg, offline=offline, output_dir_override=out_dir)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    click.echo(
+        json.dumps(
+            {
+                "output_dir": str(res.output_dir),
+                "groups_built": res.groups_built,
+                "groups_quarantined": res.groups_quarantined,
+                "total_triangles": res.total_triangles,
+                "elapsed_s": res.elapsed_s,
+            },
+            indent=2,
+        )
     )
 
 
