@@ -1,0 +1,570 @@
+{
+  "schema_version": "1.0",
+  "phase": "R0_frozen_reference_baseline",
+  "note": "Read-only metadata snapshot of open_sz_2025_v3_1 (59/59 signed off). No restricted data or derived geometries are copied into this repository.",
+  "reference_path_local_readonly": "D:\\WCEnKF\\shenzhen_domain\\geometry\\open_sz_2025_v3_1",
+  "environment": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.12.7",
+    "numpy": "1.26.4",
+    "scipy": "1.13.1",
+    "shapely": "2.1.2",
+    "geos": "3.13.1",
+    "pyproj": "3.7.2",
+    "proj": "9.5.1",
+    "rasterio": "1.4.3",
+    "gdal": "3.9.3",
+    "pyarrow": "16.1.0",
+    "trimesh": "5.1.0",
+    "mapbox_earcut": "2.1.0"
+  },
+  "frozen_script_sha256": {
+    "stepped_shell_v3_1.py": "7ef56de601a647eb5d06ea5a56271df9f3c34f80cdd52f3f76757f7f3fa832d4",
+    "terrain_v3.py": "865d39de8bf411baa9b8cbefe37cbed5861d8b0fe69ec9e3f28b5792512dfc03",
+    "build_open_sz_2025_v3_1.py": "f390c201d95afa35c7fec26d0e16ce4ff0e774adfd26c5d4c164027b23457c47",
+    "thin_90km_v3_1.py": "6c63a504b7de20dc126a2937d25dfc26ced648182b8e73e3f1e6f2317a960da4",
+    "verify_open_sz_2025_v3_1.py": "1b8dd4f1341cd7e695f2f421e3d8252b101dd5549f7813699b5c5600aa425474"
+  },
+  "artifact_sha256_count": 59,
+  "artifact_sha256": {
+    "buildings_full.stl": "00dd27efb875bcb9e9e39c6e389e8dd36f94fcce7b1ab56828d1b85b18ea171e",
+    "buildings_cfd90km.stl": "7e23213d9f1525acc02faaa6f680df259f90d01b8e02de6261671dc09ee19cf2",
+    "terrain.stl": "8a4826c0655dbf8fa91f1113081a595241cff311ad7ad4a8578b4ff16f55639e",
+    "terrain_grid_30m.npz": "e7b84388e38e3079964d7f09c0d3f1569f4ec93d7c42d59dae57d8c47f4ecda1",
+    "terrain_grid_50m.npz": "0d79bf8482cb2c7167226840eef6ac5cdb73e79587397959fe8c256c396d4de8",
+    "buildings_catalog.parquet": "90af5a323bf5ad8f346c6200b5ed3f64428d93ea207396e256dcd99ad1587133",
+    "buildings_cfd90km_catalog.parquet": "0306467e37d19d86a36bc565a9220eb9f28dba2eafd817432449f4af49e85563",
+    "z0_residual_tiles_250m.parquet": "48210f40e22c52e7be9464582351f7867c9832226e2d5583d830abd29d430f15",
+    "z0_residual_grid_250m.npz": "b67d5a7385272acc19b10fd93c3cb15509d8fb491ed8e6a8e63ba83385c79142",
+    "underground_tombstones.parquet": "e87623bcee93937c7e1709a6c9d1cca4895b4e9e406b5d9170cdf2a80205d162",
+    "pit_repair_audit.json": "0af67cea3587871968b0f493926a672546bf29389a192b637ee780ae573fcde5",
+    "b1_fusion_and_cv_audit.json": "72c256d6f33dc65a8b0ea48e578b29378b9365f728e1adbaf26f4af11bf45d37",
+    "quality_exceptions_audit.json": "25c4980799bafa661432794b21ef5c7cf26f4f850712bfbec9913de1e26adc3e",
+    "thinning_90km_summary.json": "adf2eccc342799b3a864775e84850b788f7bf3e599d3fc15a873fc5e8b1eee06",
+    "features_90km/features_90km_summary.json": "a4224138f4fa42517b9d492b7e3154a4942955d013f5d0b325aa3645b62a1523",
+    "verification_v3_1.json": "bd45bd8c4bb625c070f1a2aff277003398d697c30cd1c2de344c7496f3794bad",
+    "features_90km/buildingsAbove_zone0_core_L5.obj": "e68589e39d6a80131527361a84c901214307db7db413a972868e604ca493b0d1",
+    "features_90km/buildingsAbove_zone0_core_L5.eMesh": "22ad9d480b699e98ef025d035f7e9eae1057c04f690d9fc5fdbf4a6c9a24de45",
+    "features_90km/buildingsAbove_transition_L4.obj": "8ab2d05737be8e84d899c1408ab2de0b7fc369b5fe7436924074f9536938f5d4",
+    "features_90km/buildingsAbove_transition_L4.eMesh": "d0e65a3a37be7266152dce7a3a4feba7048fc505310b31f17371ba643fb01eb5",
+    "features_90km/buildingsAbove_outer_landmarks_L3L4.obj": "6c331192ffacf8e167911af6c227dee2594a76f026af1e5460adbde9592938fc",
+    "features_90km/buildingsAbove_outer_landmarks_L3L4.eMesh": "1e6ffa048f803c920ee6c074a077a2203b3c5e08b5cdebca6e7bd9ccbcdbd68f",
+    "windows/futian_cbd/buildings.stl": "d1b89fa4cd081d33622f623ac43ef216b504760d72a71c30d625d561612b2603",
+    "windows/futian_cbd/terrain.stl": "1dde1f6aec2fd7ad368684702a0dbe1eac656a8e13efb1bfbd84c58d4760da58",
+    "windows/futian_cbd/buildingsAbove.obj": "ad45c2e628fe13430fc821fc3473ed406edb72e98f96d3f6115e7ca5b3481b25",
+    "windows/futian_cbd/buildingsAbove.eMesh": "a80458e9be1cfc2968c50ff55b2f952ab8bafc9a9270ee13109f38a1c75ff4ad",
+    "windows/houhai_szbay/buildings.stl": "024825e09d34a5f4dcc255645154b71fd3ce5b31c8b935d53ca3d8213d5d24a5",
+    "windows/houhai_szbay/terrain.stl": "df56910f8428b056a22cb91f8bee955d01ee4283782ad2209a9e91b99632673a",
+    "windows/houhai_szbay/buildingsAbove.obj": "114e1776ebbe81cc8db4ed41a16a3bd410864c1f7e962113080723b6875f1fd7",
+    "windows/houhai_szbay/buildingsAbove.eMesh": "5f5f5a6cdf354b7aa64a7b73dcf3d365aea6def4f7c11abeb61a840fd3e4349d",
+    "windows/luohu_caiwuwei/buildings.stl": "2df2f20a1c7e924f02fe37efeec7f6b48db32a633d6d096a717d2c2f6ebb93c0",
+    "windows/luohu_caiwuwei/terrain.stl": "48dc2fc55e9250d8f65ebe7a1f5b6dd42d75f58e4e776fb1f35d0c34c840b7e3",
+    "windows/luohu_caiwuwei/buildingsAbove.obj": "f83acd6704e9267401682d0a1fd5ee37c15e1767417edb32515e254b55f90433",
+    "windows/luohu_caiwuwei/buildingsAbove.eMesh": "325f0fef3b9e5a97c5c49903030f83ad5ec81169b7318a69e8f2f92544f13321",
+    "windows/nanshan_hitech_south/buildings.stl": "85ee604a6d4a4b5b8ccd8271f18504e574a71540bd330b65165626b79916f296",
+    "windows/nanshan_hitech_south/terrain.stl": "4d1f6b2e41de90f74cc8e56cce8c26d149e06dccd76a6226d4fa931cb9b45802",
+    "windows/nanshan_hitech_south/buildingsAbove.obj": "0789ce00a0e9509b6f2ad13cc8269c09e835590b97fc5f645aa7c623d4706a93",
+    "windows/nanshan_hitech_south/buildingsAbove.eMesh": "6033d27179205f2fed6eb4b6e333b8e80a09384f6e48fbe0ef0d32d471c10197",
+    "golden_cases/futian_station/buildings.stl": "96d4e955dada8e758b0377136fc6189b643549fcfa02cb1bbe5c5f82ee7cb26b",
+    "golden_cases/futian_station/terrain.stl": "07cdd927ade4c2794e1bfce749e7f5ee110e3c1fb4fa03407503657c98306135",
+    "golden_cases/futian_station/buildingsAbove.obj": "9c46d100d33eeaaca5545c66bcb72d8e1cf9c4141c024a6960e6bfa25baa5ccb",
+    "golden_cases/futian_station/buildingsAbove.eMesh": "7e697bd5b0191ab1c2a42f7fc7b986e09b89a408f2e66b786185fa7810bc899f",
+    "golden_cases/pingan_north/buildings.stl": "39f4bafd0ba8df10f9f07a5632007780b87f7f35bdd100b15faf2e9f21ab2609",
+    "golden_cases/pingan_north/terrain.stl": "eba19d12c5747b73ff02d85ade5030a7bfff068e7cd027aa0d6ef766227aefa6",
+    "golden_cases/pingan_north/buildingsAbove.obj": "371bf8610d36ff65f5f7f43a3141a7787121cd6508993886b315322b7cf0fdd5",
+    "golden_cases/pingan_north/buildingsAbove.eMesh": "7c696820a2dc964a6e9c4d61e69d9a1572e1a3c87e6b35c789aa0b42eebf2fb3",
+    "golden_cases/szse_64m/buildings.stl": "16da3453ba64e8b77581a1af31df5cb1bdf060fe5679f02e0f894cde55ba98db",
+    "golden_cases/szse_64m/terrain.stl": "af43f15442bf2929d827e98bead7f4c1a651f93e23161e1372e81079b6c1bea6",
+    "golden_cases/szse_64m/buildingsAbove.obj": "15fc652a778f3ab27ead4508ab1236f2f3dda321f1b04e709c6a5af8d5057865",
+    "golden_cases/szse_64m/buildingsAbove.eMesh": "cd70ea0cbce2156707a12067272cfc2fa600f30acaeb9b144548b79bb535e762",
+    "golden_cases/south_boundary_30m/buildings.stl": "ae8037a0c8574a1b99e2854eb52fe7be07766aa437dbabacfe2d4b5a2aa977a7",
+    "golden_cases/south_boundary_30m/terrain.stl": "e86f55ab79bdf48e320b2322fa1a7c794f612c4d4dd2e9fd8d3ecdc7df455fdf",
+    "golden_cases/south_boundary_30m/buildingsAbove.obj": "064db6f3e7f894e94362647f91d30b56c9e48ffbba94a92c9a4a4d8066954a80",
+    "golden_cases/south_boundary_30m/buildingsAbove.eMesh": "d4dcefea00062c0838168cd6dfcc065f4b5411f4ce8f5367564a1ed6837e9f8f",
+    "golden_cases/houhai_pit_repair/buildings.stl": "6e2e37a23f3e22c361f15e5946b6c1e8c0bf8237177b9fa962ae73ac7b5007f6",
+    "golden_cases/houhai_pit_repair/terrain.stl": "2145c5855f5aaf9f3f547498ed2e36df656d4e5d8474a215c6bb5b3f60eda26d",
+    "golden_cases/houhai_pit_repair/buildingsAbove.obj": "9222b337b7ca5c3d78e91979e208df5f0c55fb9760c84f9375de9d2a7b2c57b2",
+    "golden_cases/houhai_pit_repair/buildingsAbove.eMesh": "c1de15aed5b5ef3978ed3d8a8b4ba1ed70a5401ba9d94567dd8fbb4b6fae0139",
+    "manifest.json": "1c603a47cb72474b36ad4abee8958146ffa1a58abc82eb948cdf62458b066e8f"
+  },
+  "verification_summary": {
+    "all_geometry_gates_passed": true,
+    "audits": {
+      "A1_1_underground_filter": {
+        "total_tombstones": 376,
+        "resurrected_count": 0,
+        "named_underground_absent": {
+          "福田站": true,
+          "連城新天地一期": true,
+          "后海站": true,
+          "车公庙站": true,
+          "购物公园站": true,
+          "会展中心站": true,
+          "市民中心站": true,
+          "岗厦北站": true
+        },
+        "above_ground_towers_preserved": {
+          "市民中心": {
+            "present": true,
+            "max_height_m": 91.5
+          },
+          "深圳证券交易所": {
+            "present": true,
+            "max_height_m": 245.8
+          },
+          "招商银行深圳分行大厦": {
+            "present": true,
+            "max_height_m": 178.9
+          },
+          "免税商务大厦": {
+            "present": true,
+            "max_height_m": 162.4
+          },
+          "广电大厦": {
+            "present": true,
+            "max_height_m": 100.10000000000001
+          },
+          "信息枢纽大厦": {
+            "present": true,
+            "max_height_m": 219.0
+          },
+          "平安金融中心": {
+            "present": true,
+            "max_height_m": 599.1
+          },
+          "平安财险大厦": {
+            "present": true,
+            "max_height_m": 220.0
+          }
+        },
+        "passed": true
+      },
+      "A1_2_affine_roundtrip": {
+        "grid_30m": {
+          "shape": [
+            1735,
+            3001
+          ],
+          "roundtrip_max_err_m": 0.0,
+          "passed_le_1mm": true
+        },
+        "grid_50m": {
+          "shape": [
+            1041,
+            1801
+          ],
+          "roundtrip_max_err_m": 0.0,
+          "passed_le_1mm": true
+        },
+        "passed": true
+      },
+      "B2_pit_repair_and_water_protection": {
+        "protected_water_30m_changed": 0,
+        "protected_water_50m_changed": 0,
+        "monotonic_violations_30m": 0,
+        "monotonic_violations_50m": 0,
+        "spring_bamboo_raw_z_min_m": -9.818,
+        "spring_bamboo_repaired_pit_z_min_m": 1.435,
+        "spring_bamboo_repaired_box_z_min_m": 0.373,
+        "passed": true
+      },
+      "B1_heights_and_cv": {
+        "gba_scheme_c_selected": "raw",
+        "tier5_5blk_mae": [
+          10.354,
+          9.278
+        ],
+        "tier5_2km_cb_mae": [
+          10.273,
+          9.045
+        ],
+        "tier5_exact_36m_cliff_count": 25,
+        "unauthorized_low_trust_override_m2": 0.0,
+        "passed": true
+      },
+      "CFD90km_thinning_and_z0": {
+        "buildings_cfd90km_MiB": 186.28,
+        "within_150_220_MiB": true,
+        "double_counting_violations": 0,
+        "water_tile_violations": 0,
+        "zero_removed_d_res_violations": 0,
+        "y1_formula_verified": true,
+        "passed": true
+      },
+      "V3_1_checklist_a_remediation": {
+        "stl90_vertex_bounds_xy_m": [
+          200.141,
+          206.391,
+          89262.766,
+          51797.625
+        ],
+        "perimeter_200m_stl_verified": true,
+        "unsupported_tier5_via_tall_exemption": 0,
+        "unsupported_tier5_ge50_in_cfd90km": 0,
+        "unsupported_tier5_ge100_in_cfd90km": 0,
+        "tier5_single_member_counts_full": {
+          "ge_50m": 390,
+          "ge_100m": 27,
+          "exact_120m": 11
+        },
+        "tier5_single_member_counts_cfd90km": {
+          "ge_50m": 363,
+          "ge_100m": 27,
+          "exact_120m": 11
+        },
+        "tier5_all_counts_cfd90km": {
+          "ge_50m": 436,
+          "ge_100m": 28,
+          "exact_120m": 11
+        },
+        "named_fake_examples": {
+          "ov:0ea39ec4-2c2b-4157-a1ae-af22cf2968d0": {
+            "height_m": 6.17,
+            "height_source_tier": "Tier5_cond_weighted_median",
+            "tier5_branch": "neighbor_weighted",
+            "gba_envelope_reason": "",
+            "kept_in_cfd90km": true,
+            "resolved_lt_50m": true
+          },
+          "ov:4da67577-1e2a-41dc-99ec-8465dcc3a796": {
+            "height_m": 13.18,
+            "height_source_tier": "Tier5_prior_fallback",
+            "tier5_branch": "prior_fallback_from_tall",
+            "gba_envelope_reason": "",
+            "kept_in_cfd90km": false,
+            "resolved_lt_50m": true
+          },
+          "ov:eada0c2d-02a4-48e7-88d5-134a0b16e2a8": {
+            "height_m": 13.18,
+            "height_source_tier": "Tier5_prior_fallback",
+            "tier5_branch": "prior_fallback_from_tall",
+            "gba_envelope_reason": "",
+            "kept_in_cfd90km": false,
+            "resolved_lt_50m": true
+          },
+          "ov:4877c6e6-4cb1-4163-8d9d-36438abd36aa": {
+            "height_m": 9.95,
+            "height_source_tier": "Tier5_prior_fallback",
+            "tier5_branch": "prior_fallback_from_tall",
+            "gba_envelope_reason": "",
+            "kept_in_cfd90km": false,
+            "resolved_lt_50m": true
+          },
+          "ov:a77aa2b6-6aa0-4ae5-9d23-7acaff9ce442": {
+            "height_m": 13.14,
+            "height_source_tier": "Tier5_prior_fallback",
+            "tier5_branch": "prior_fallback_from_tall",
+            "gba_envelope_reason": "",
+            "kept_in_cfd90km": false,
+            "resolved_lt_50m": true
+          },
+          "ov:ab91f744-cbc8-4bba-bde3-5ff3b2a4f006": {
+            "height_m": 14.63,
+            "height_source_tier": "Tier5_prior_fallback",
+            "tier5_branch": "prior_fallback_from_tall",
+            "gba_envelope_reason": "",
+            "kept_in_cfd90km": true,
+            "resolved_lt_50m": true
+          }
+        },
+        "genuine_tier4_multimember_towers": {
+          "ov:c620121a-240a-46ce-b00a-65c63066b434": {
+            "matched_src_id": "ov:c620121a-240a-46ce-b00a-65c63066b434+g1",
+            "height_m": 171.76,
+            "height_source_tier": "Tier4_GBA",
+            "representative_tier": "Tier5_cond_weighted_median",
+            "tall_height_supported": true,
+            "kept_in_cfd90km": true,
+            "preserved_ok": true
+          },
+          "ov:d2a7a0a3-d8de-46d0-857e-a46c8cc152da": {
+            "matched_src_id": "ov:b87ad398-ae92-48bc-a6ac-d4c99340d4e7+g2",
+            "height_m": 139.94,
+            "height_source_tier": "Tier4_GBA",
+            "representative_tier": "Tier5_cond_weighted_median",
+            "tall_height_supported": true,
+            "kept_in_cfd90km": true,
+            "preserved_ok": true
+          },
+          "ov:91ca1ee3-45f7-46ae-b3be-3a902729be47": {
+            "matched_src_id": "ov:91ca1ee3-45f7-46ae-b3be-3a902729be47+g1",
+            "height_m": 139.04,
+            "height_source_tier": "Tier4_GBA",
+            "representative_tier": "Tier5_cond_weighted_median",
+            "tall_height_supported": true,
+            "kept_in_cfd90km": true,
+            "preserved_ok": true
+          },
+          "ov:42c3638c-0a46-48c2-b5b3-7fd7b6fd25ee": {
+            "matched_src_id": "ov:42c3638c-0a46-48c2-b5b3-7fd7b6fd25ee+g4",
+            "height_m": 137.5,
+            "height_source_tier": "Tier4_GBA",
+            "representative_tier": "Tier5_cond_weighted_median",
+            "tall_height_supported": true,
+            "kept_in_cfd90km": true,
+            "preserved_ok": true
+          },
+          "ov:94e46295-9ac2-422f-bfe5-4d9264462d79": {
+            "matched_src_id": "ov:94e46295-9ac2-422f-bfe5-4d9264462d79+g1",
+            "height_m": 128.56,
+            "height_source_tier": "Tier4_GBA",
+            "representative_tier": "Tier5_cond_weighted_median",
+            "tall_height_supported": true,
+            "kept_in_cfd90km": true,
+            "preserved_ok": true
+          },
+          "ov:5448119d-3829-4311-b46a-7977f6a7cb11": {
+            "matched_src_id": "ov:5448119d-3829-4311-b46a-7977f6a7cb11+g2",
+            "height_m": 126.45,
+            "height_source_tier": "Tier4_GBA",
+            "representative_tier": "Tier5_cond_weighted_median",
+            "tall_height_supported": true,
+            "kept_in_cfd90km": true,
+            "preserved_ok": true
+          },
+          "ov:86f604fa-138d-4afe-b16f-4495b2db1141": {
+            "matched_src_id": "ov:86f604fa-138d-4afe-b16f-4495b2db1141+g1",
+            "height_m": 120.27,
+            "height_source_tier": "Tier4_GBA",
+            "representative_tier": "Tier5_cond_weighted_median",
+            "tall_height_supported": true,
+            "kept_in_cfd90km": true,
+            "preserved_ok": true
+          }
+        },
+        "passed": true
+      }
+    },
+    "terrain": {
+      "city_50m": {
+        "triangles": 3744000,
+        "boundary_loops": 1,
+        "bbox_min_m": [
+          0.0,
+          0.0,
+          -8.142
+        ],
+        "bbox_max_m": [
+          90000.0,
+          52000.0,
+          944.648
+        ],
+        "all_gates_passed": true
+      },
+      "win_futian_cbd": {
+        "triangles": 9520,
+        "boundary_loops": 1,
+        "bbox_min_m": [
+          30180.0,
+          14430.0,
+          3.722
+        ],
+        "bbox_max_m": [
+          32280.0,
+          16470.0,
+          25.682
+        ],
+        "all_gates_passed": true
+      },
+      "win_houhai_szbay": {
+        "triangles": 9792,
+        "boundary_loops": 1,
+        "bbox_min_m": [
+          18750.0,
+          11850.0,
+          0.0
+        ],
+        "bbox_max_m": [
+          20910.0,
+          13890.0,
+          43.357
+        ],
+        "all_gates_passed": true
+      },
+      "win_luohu_caiwuwei": {
+        "triangles": 9940,
+        "boundary_loops": 1,
+        "bbox_min_m": [
+          35820.0,
+          15330.0,
+          0.5
+        ],
+        "bbox_max_m": [
+          37950.0,
+          17430.0,
+          21.068
+        ],
+        "all_gates_passed": true
+      },
+      "win_nanshan_hitech_south": {
+        "triangles": 10950,
+        "boundary_loops": 1,
+        "bbox_min_m": [
+          18750.0,
+          14250.0,
+          -2.172
+        ],
+        "bbox_max_m": [
+          21000.0,
+          16440.0,
+          39.566
+        ],
+        "all_gates_passed": true
+      },
+      "golden_futian_station": {
+        "triangles": 6820,
+        "boundary_loops": 1,
+        "bbox_min_m": [
+          30480.0,
+          15090.0,
+          3.722
+        ],
+        "bbox_max_m": [
+          32130.0,
+          16950.0,
+          25.43
+        ],
+        "all_gates_passed": true
+      },
+      "golden_pingan_north": {
+        "triangles": 1152,
+        "boundary_loops": 1,
+        "bbox_min_m": [
+          30840.0,
+          15000.0,
+          7.42
+        ],
+        "bbox_max_m": [
+          31560.0,
+          15720.0,
+          25.682
+        ],
+        "all_gates_passed": true
+      },
+      "golden_szse_64m": {
+        "triangles": 2976,
+        "boundary_loops": 1,
+        "bbox_min_m": [
+          30690.0,
+          15960.0,
+          5.488
+        ],
+        "bbox_max_m": [
+          32130.0,
+          16890.0,
+          19.204
+        ],
+        "all_gates_passed": true
+      },
+      "golden_south_boundary_30m": {
+        "triangles": 12556,
+        "boundary_loops": 1,
+        "bbox_min_m": [
+          21810.0,
+          0.0,
+          2.5
+        ],
+        "bbox_max_m": [
+          26190.0,
+          1290.0,
+          353.098
+        ],
+        "all_gates_passed": true
+      },
+      "golden_houhai_pit_repair": {
+        "triangles": 6864,
+        "boundary_loops": 1,
+        "bbox_min_m": [
+          18930.0,
+          12420.0,
+          0.0
+        ],
+        "bbox_max_m": [
+          20910.0,
+          13980.0,
+          43.357
+        ],
+        "all_gates_passed": true
+      }
+    },
+    "buildings": {
+      "city_full_50m": {
+        "triangles": 17152820,
+        "signed_volume_m3": 7597974683.080235,
+        "is_watertight": true,
+        "vertex_link_pinch_vertices": 0,
+        "all_gates_passed": true
+      },
+      "cfd90km_50m": {
+        "triangles": 3906530,
+        "signed_volume_m3": 3386037162.735113,
+        "is_watertight": true,
+        "vertex_link_pinch_vertices": 0,
+        "all_gates_passed": true
+      },
+      "win_futian_cbd": {
+        "triangles": 22250,
+        "signed_volume_m3": 35186925.745903455,
+        "is_watertight": true,
+        "vertex_link_pinch_vertices": 0,
+        "all_gates_passed": true
+      },
+      "win_houhai_szbay": {
+        "triangles": 15244,
+        "signed_volume_m3": 31200265.147447992,
+        "is_watertight": true,
+        "vertex_link_pinch_vertices": 0,
+        "all_gates_passed": true
+      },
+      "win_luohu_caiwuwei": {
+        "triangles": 37482,
+        "signed_volume_m3": 31252536.094525095,
+        "is_watertight": true,
+        "vertex_link_pinch_vertices": 0,
+        "all_gates_passed": true
+      },
+      "win_nanshan_hitech_south": {
+        "triangles": 19198,
+        "signed_volume_m3": 32351688.267954588,
+        "is_watertight": true,
+        "vertex_link_pinch_vertices": 0,
+        "all_gates_passed": true
+      },
+      "golden_futian_station": {
+        "triangles": 10880,
+        "signed_volume_m3": 20606637.67356436,
+        "is_watertight": true,
+        "vertex_link_pinch_vertices": 0,
+        "all_gates_passed": true
+      },
+      "golden_pingan_north": {
+        "triangles": 1360,
+        "signed_volume_m3": 3880038.493512615,
+        "is_watertight": true,
+        "vertex_link_pinch_vertices": 0,
+        "all_gates_passed": true
+      },
+      "golden_szse_64m": {
+        "triangles": 4826,
+        "signed_volume_m3": 6854713.419015576,
+        "is_watertight": true,
+        "vertex_link_pinch_vertices": 0,
+        "all_gates_passed": true
+      },
+      "golden_south_boundary_30m": {
+        "triangles": 57486,
+        "signed_volume_m3": 9766213.080587057,
+        "is_watertight": true,
+        "vertex_link_pinch_vertices": 0,
+        "all_gates_passed": true
+      },
+      "golden_houhai_pit_repair": {
+        "triangles": 9844,
+        "signed_volume_m3": 23014356.223043855,
+        "is_watertight": true,
+        "vertex_link_pinch_vertices": 0,
+        "all_gates_passed": true
+      }
+    }
+  }
+}
