@@ -69,11 +69,23 @@ def verify_cmd(
 
 @main.command("fetch")
 @click.argument("project_yaml", type=click.Path(exists=True, dir_okay=False, path_type=pathlib.Path))
-def fetch_cmd(project_yaml: pathlib.Path) -> None:
-    """Acquire remote open geodata into immutable cached inputs + inputs.lock.json (R6)."""
-    raise click.ClickException(
-        f"`geo2cfd fetch` for {project_yaml} is scheduled for phase R6."
-    )
+@click.option("--cache-dir", type=click.Path(file_okay=False, path_type=pathlib.Path), default=None, help="Override local cache directory.")
+@click.option("--lockfile", type=click.Path(dir_okay=False, path_type=pathlib.Path), default=None, help="Override inputs.lock.json path.")
+def fetch_cmd(
+    project_yaml: pathlib.Path,
+    cache_dir: pathlib.Path | None,
+    lockfile: pathlib.Path | None,
+) -> None:
+    """Acquire remote open geodata into immutable cached inputs + inputs.lock.json."""
+    from geo2cfd.config import ProjectConfig
+    from geo2cfd.fetch import fetch_project_inputs
+
+    cfg = ProjectConfig.from_yaml(project_yaml)
+    try:
+        payload = fetch_project_inputs(cfg, cache_dir_override=cache_dir, lock_path_override=lockfile)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps({"project": payload["project_name"], "inputs": list(payload["inputs"].keys())}, indent=2))
 
 
 @main.command("build")
@@ -108,8 +120,17 @@ def build_cmd(project_yaml: pathlib.Path, offline: bool, out_dir: pathlib.Path |
 @main.command("export")
 @click.argument("output_dir", type=click.Path(exists=True, file_okay=False, path_type=pathlib.Path))
 @click.option("--format", "fmt", type=click.Choice(["ascii-stl"]), required=True, help="Target compatibility export format.")
-def export_cmd(output_dir: pathlib.Path, fmt: str) -> None:
-    """Export canonical artifacts to optional compatibility formats (R6)."""
-    raise click.ClickException(
-        f"`geo2cfd export --format {fmt}` for {output_dir} is scheduled for phase R6."
-    )
+@click.option("--out", "out_path", type=click.Path(dir_okay=False, path_type=pathlib.Path), default=None, help="Output file path.")
+@click.option("--split-by-role/--single-solid", default=True, help="Emit semantic role solid blocks (roof, facade, foundation_bottom, soffit).")
+def export_cmd(
+    output_dir: pathlib.Path,
+    fmt: str,
+    out_path: pathlib.Path | None,
+    split_by_role: bool,
+) -> None:
+    """Export canonical artifacts to optional compatibility formats."""
+    from geo2cfd.export import export_named_ascii_stl
+
+    target = out_path or (output_dir / "buildings_named.ascii.stl")
+    counts = export_named_ascii_stl(output_dir, target, split_by_role=split_by_role)
+    click.echo(json.dumps({"format": fmt, "output": str(target), "solids": counts}, indent=2))
