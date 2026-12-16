@@ -32,13 +32,27 @@ from geo2cfd.contracts.audit import (
 
 @dataclass(frozen=True)
 class BinarySTLData:
-    """Memory-mapped little-endian binary STL view."""
+    """Memory-mapped little-endian binary STL view with explicit Windows-safe close()."""
 
     path: pathlib.Path
     header: str
     file_bytes: int
     n_triangles: int
     records: np.ndarray  # structured array of STL_DTYPE
+
+    def close(self) -> None:
+        mm = getattr(self.records, "_mmap", None)
+        if mm is not None:
+            try:
+                mm.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> BinarySTLData:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
 
 def sha256_file(path: pathlib.Path, chunk_size: int = 1 << 22) -> str:

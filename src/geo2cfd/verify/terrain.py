@@ -392,6 +392,7 @@ def verify_terrain_stl(
 
     n_tris = stl.n_triangles
     if n_tris == 0:
+        stl.close()
         return (
             CheckResult(
                 check=check_name,
@@ -404,8 +405,12 @@ def verify_terrain_stl(
             None,
         )
 
-    verts = np.asarray(stl.records["vertices"], dtype=np.float64)
-    nrms = np.asarray(stl.records["normal"], dtype=np.float64)
+    try:
+        verts = np.asarray(stl.records["vertices"], dtype=np.float64)
+        nrms = np.asarray(stl.records["normal"], dtype=np.float64)
+        v_all = np.ascontiguousarray(stl.records["vertices"], dtype=np.float32).reshape(-1, 3)
+    finally:
+        stl.close()
 
     finite_row = np.isfinite(verts).all(axis=(1, 2)) & np.isfinite(nrms).all(axis=1)
     n_nan = int(np.sum(~finite_row))
@@ -423,7 +428,6 @@ def verify_terrain_stl(
     n_bad_normal = int(np.sum((~finite_row) | (dot < normal_dot_min) | (np.abs(nlen - 1.0) > normal_len_tol)))
 
     # Independent edge & boundary-loop reconstruction from serialized float32 coordinates
-    v_all = np.ascontiguousarray(stl.records["vertices"], dtype=np.float32).reshape(-1, 3)
     v_all = np.where(v_all == 0.0, np.float32(0.0), v_all)
     _, v_inv = np.unique(v_all.view(np.dtype((np.void, 12))).ravel(), return_inverse=True)
     f_idx = v_inv.reshape(n_tris, 3).astype(np.uint64)

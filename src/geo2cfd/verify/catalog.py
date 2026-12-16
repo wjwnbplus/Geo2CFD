@@ -346,52 +346,55 @@ def verify_regional_disjoint_inventory(
     """Independently verify B_full == B_explicit ⊔ B_removed, byte-exact retained STL, and zero-double-counting."""
     full_stl = read_binary_stl(full_stl_path)
     ret_stl = read_binary_stl(retained_stl_path)
+    try:
+        t_full = pq.read_table(full_catalog_path)
+        t_ret = pq.read_table(retained_catalog_path)
+        t_rem = pq.read_table(removed_catalog_path)
 
-    t_full = pq.read_table(full_catalog_path)
-    t_ret = pq.read_table(retained_catalog_path)
-    t_rem = pq.read_table(removed_catalog_path)
+        full_ids = set(t_full["group_id"].to_pylist())
+        ret_ids = set(t_ret["group_id"].to_pylist())
+        rem_ids = set(t_rem["group_id"].to_pylist())
 
-    full_ids = set(t_full["group_id"].to_pylist())
-    ret_ids = set(t_ret["group_id"].to_pylist())
-    rem_ids = set(t_rem["group_id"].to_pylist())
+        overlap_ids = ret_ids & rem_ids
+        missing_ids = full_ids - (ret_ids | rem_ids)
+        extra_ids = (ret_ids | rem_ids) - full_ids
 
-    overlap_ids = ret_ids & rem_ids
-    missing_ids = full_ids - (ret_ids | rem_ids)
-    extra_ids = (ret_ids | rem_ids) - full_ids
+        # Map full group_id -> exact SHA256 of raw STL bytes in full_stl
+        full_hash_by_id: dict[str, str] = {}
+        for gid, st, cnt in zip(
+            t_full["group_id"].to_pylist(),
+            t_full["triangle_start"].to_pylist(),
+            t_full["triangle_count"].to_pylist(),
+        ):
+            rec = full_stl.records[int(st) : int(st) + int(cnt)]
+            full_hash_by_id[str(gid)] = hashlib.sha256(np.ascontiguousarray(rec).tobytes()).hexdigest()
 
-    # Map full group_id -> exact SHA256 of raw STL bytes in full_stl
-    full_hash_by_id: dict[str, str] = {}
-    for gid, st, cnt in zip(
-        t_full["group_id"].to_pylist(),
-        t_full["triangle_start"].to_pylist(),
-        t_full["triangle_count"].to_pylist(),
-    ):
-        rec = full_stl.records[int(st) : int(st) + int(cnt)]
-        full_hash_by_id[str(gid)] = hashlib.sha256(np.ascontiguousarray(rec).tobytes()).hexdigest()
+        n_byte_mismatch = 0
+        for gid, st, cnt in zip(
+            t_ret["group_id"].to_pylist(),
+            t_ret["triangle_start"].to_pylist(),
+            t_ret["triangle_count"].to_pylist(),
+        ):
+            rec = ret_stl.records[int(st) : int(st) + int(cnt)]
+            ret_sha = hashlib.sha256(np.ascontiguousarray(rec).tobytes()).hexdigest()
+            if full_hash_by_id.get(str(gid)) != ret_sha:
+                n_byte_mismatch += 1
 
-    n_byte_mismatch = 0
-    for gid, st, cnt in zip(
-        t_ret["group_id"].to_pylist(),
-        t_ret["triangle_start"].to_pylist(),
-        t_ret["triangle_count"].to_pylist(),
-    ):
-        rec = ret_stl.records[int(st) : int(st) + int(cnt)]
-        ret_sha = hashlib.sha256(np.ascontiguousarray(rec).tobytes()).hexdigest()
-        if full_hash_by_id.get(str(gid)) != ret_sha:
-            n_byte_mismatch += 1
-
-    n_perim_viol = 0
-    if perimeter_clearance_m > 0.0 and domain_bounds_xy is not None and ret_stl.n_triangles > 0:
-        x0, y0, x1, y1 = domain_bounds_xy
-        v = np.asarray(ret_stl.records["vertices"], dtype=np.float64).reshape(-1, 3)
-        n_perim_viol = int(
-            np.sum(
-                (v[:, 0] < x0 + perimeter_clearance_m - 1e-3)
-                | (v[:, 0] > x1 - perimeter_clearance_m + 1e-3)
-                | (v[:, 1] < y0 + perimeter_clearance_m - 1e-3)
-                | (v[:, 1] > y1 - perimeter_clearance_m + 1e-3)
+        n_perim_viol = 0
+        if perimeter_clearance_m > 0.0 and domain_bounds_xy is not None and ret_stl.n_triangles > 0:
+            x0, y0, x1, y1 = domain_bounds_xy
+            v = np.asarray(ret_stl.records["vertices"], dtype=np.float64).reshape(-1, 3)
+            n_perim_viol = int(
+                np.sum(
+                    (v[:, 0] < x0 + perimeter_clearance_m - 1e-3)
+                    | (v[:, 0] > x1 - perimeter_clearance_m + 1e-3)
+                    | (v[:, 1] < y0 + perimeter_clearance_m - 1e-3)
+                    | (v[:, 1] > y1 - perimeter_clearance_m + 1e-3)
+                )
             )
-        )
+    finally:
+        full_stl.close()
+        ret_stl.close()
 
     n_zero_removed_viol = 0
     if residual_tiles_path is not None and residual_tiles_path.exists():

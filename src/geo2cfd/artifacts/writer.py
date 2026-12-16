@@ -1,0 +1,324 @@
+"""Authoritative canonical artifact writer for Geo2CFD (Astra audit §5.3).
+
+Writes the complete machine-verifiable canonical artifact directory:
+  - ``buildings.stl`` (streamed binary STL with uint32 overflow check)
+  - ``buildings.roles.uint8`` (mandatory triangle-role sidecar)
+  - ``buildings_catalog.parquet`` (explicit spans, raw STL group SHA256, expected volume, planar evidence)
+  - ``building_members.parquet`` (member provenance & lineage)
+  - ``geometry_changes.parquet`` (auditable repair ledger, always emitted)
+  - ``terrain.stl``
+  - ``buildings_above.obj`` (when feature edges are provided)
+  - ``manifest.json`` (embedded_solids contract, terrain suitability, domain spec, artifact hashes)
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import json
+import pathlib
+import struct
+from typing import Any, Sequence
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from geo2cfd.constants import (
+    CANONICAL_FILES,
+    DEFAULT_EMBED_TARGET_M,
+    DEFAULT_MIN_ACCEPTABLE_EMBED_M,
+    MANIFEST_SCHEMA_VERSION,
+    PACKAGE_VERSION,
+    STL_DTYPE,
+    STL_HEADER_BYTES,
+    STL_MAX_UINT32_TRIS,
+)
+from geo2cfd.contracts.buildings import GeometryChangeRecord
+from geo2cfd.contracts.domain import DomainSpec
+from geo2cfd.contracts.mesh import EmbeddedSolidsContract
+from geo2cfd.contracts.terrain import TerrainContract
+
+
+@dataclass
+class GroupMeshArtifact:
+    """In-memory serialized mesh & audit bundle for one deterministic building group."""
+
+    group_id: str
+    recs: np.ndarray               # (N_t,) structured STL_DTYPE
+    roles: np.ndarray              # (N_t,) uint8
+    signed_volume_m3: float
+    expected_volume_m3: float
+    ground_reference_m: float
+    embedding_target_m: float
+    geometry_policy: str
+    member_count: int
+    z_bot_m: float
+    z_top_m: float
+    has_elevated_soffit: bool = False
+    n_bad_quality_tris: int = 0
+    max_ar: float = 0.0
+    min_angle_deg: float = 60.0
+    footprint_wkb: bytes = b""
+    planar_evidence: list[dict[str, Any]] = field(default_factory=list)
+    member_records: list[dict[str, Any]] = field(default_factory=list)
+    geometry_changes: list[GeometryChangeRecord] = field(default_factory=list)
+    cross_source_contests: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 22), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _write_geometry_changes_parquet(
+    changes: Sequence[GeometryChangeRecord],
+    out_path: pathlib.Path,
+) -> None:
+    schema = pa.schema(
+        [
+            ("group_id", pa.string()),
+            ("operation", pa.string()),
+            ("reason", pa.string()),
+            ("threshold", pa.string()),
+            ("affected_source_ids", pa.list_(pa.string())),
+            ("area_before_m2", pa.float64()),
+            ("area_after_m2", pa.float64()),
+            ("volume_before_m3", pa.float64()),
+            ("volume_after_m3", pa.float64()),
+            ("holes_before", pa.int32()),
+            ("holes_after", pa.int32()),
+            ("elevation_delta_m", pa.float64()),
+            ("changes_physical_connectivity", pa.bool_()),
+            ("original_wkb", pa.binary()),
+            ("resulting_wkb", pa.binary()),
+        ]
+    )
+    if not changes:
+        empty_cols = [pa.array([], type=f.type) for f in schema]
+        pq.write_table(pa.Table.from_arrays(empty_cols, schema=schema), out_path)
+        return
+
+    rows = []
+    for c in changes:
+        d = c.to_dict()
+        d["original_wkb"] = c.original_wkb
+        d["resulting_wkb"] = c.resulting_wkb
+        rows.append(d)
+    pq.write_table(pa.Table.from_pylist(rows, schema=schema), out_path)
+
+
+def _write_members_parquet(
+    members: Sequence[dict[str, Any]],
+    out_path: pathlib.Path,
+) -> None:
+    schema = pa.schema(
+        [
+            ("group_id", pa.string()),
+            ("src_id", pa.string()),
+            ("source", pa.string()),
+            ("height_m", pa.float64()),
+            ("min_height_m", pa.float64()),
+            ("is_part", pa.bool_()),
+        ]
+    )
+    if not members:
+        empty_cols = [pa.array([], type=f.type) for f in schema]
+        pq.write_table(pa.Table.from_arrays(empty_cols, schema=schema), out_path)
+        return
+    pq.write_table(pa.Table.from_pylist(list(members), schema=schema), out_path)
+
+
+def write_canonical_artifact_bundle(
+    out_dir: pathlib.Path,
+    *,
+    groups: Sequence[GroupMeshArtifact],
+    terrain_surface: Any,
+    terrain_contract: TerrainContract,
+    domain_spec: DomainSpec | None = None,
+    feature_verts: np.ndarray | None = None,
+    feature_edges: np.ndarray | None = None,
+    extra_geometry_changes: Sequence[GeometryChangeRecord] = (),
+    stl_header: str = "GEO2CFD v0.1.0 EMBEDDED_SOLIDS UNITS=m",
+    terrain_header: str = "GEO2CFD v0.1.0 TERRAIN UNITS=m",
+    requested_embed_m: float = DEFAULT_EMBED_TARGET_M,
+    min_acceptable_embed_m: float = DEFAULT_MIN_ACCEPTABLE_EMBED_M,
+    attribution: list[dict[str, Any]] | None = None,
+    sort_groups_deterministically: bool = True,
+) -> dict[str, Any]:
+    """Stream canonical Geo2CFD artifacts to ``out_dir`` and return the written manifest dict."""
+    out_dir = pathlib.Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    ordered = sorted(groups, key=lambda g: g.group_id) if sort_groups_deterministically else list(groups)
+    total_tris = sum(int(len(g.recs)) for g in ordered)
+    if total_tris > STL_MAX_UINT32_TRIS:
+        raise OverflowError(
+            f"Total building triangle count ({total_tris}) exceeds binary STL uint32 limit ({STL_MAX_UINT32_TRIS})."
+        )
+
+    stl_path = out_dir / CANONICAL_FILES["buildings_stl"]
+    roles_path = out_dir / CANONICAL_FILES["buildings_roles"]
+    catalog_path = out_dir / CANONICAL_FILES["buildings_catalog"]
+    members_path = out_dir / CANONICAL_FILES["building_members"]
+    changes_path = out_dir / CANONICAL_FILES["geometry_changes"]
+    terrain_path = out_dir / CANONICAL_FILES["terrain_stl"]
+    features_path = out_dir / CANONICAL_FILES["features_obj"]
+    manifest_path = out_dir / CANONICAL_FILES["manifest"]
+
+    # 1. Write terrain.stl
+    n_terrain_tris = int(terrain_surface.write_stl(terrain_path, terrain_header))
+
+    # 2. Stream buildings.stl and buildings.roles.uint8 simultaneously in deterministic order
+    hdr_bytes = stl_header.encode("ascii", errors="replace")[:STL_HEADER_BYTES].ljust(STL_HEADER_BYTES, b" ")
+    catalog_rows: list[dict[str, Any]] = []
+    member_rows: list[dict[str, Any]] = []
+    all_changes: list[GeometryChangeRecord] = list(extra_geometry_changes)
+
+    offset = 0
+    with stl_path.open("wb") as f_stl, roles_path.open("wb") as f_roles:
+        f_stl.write(hdr_bytes)
+        f_stl.write(struct.pack("<I", total_tris))
+
+        for g in ordered:
+            recs = np.ascontiguousarray(g.recs, dtype=STL_DTYPE)
+            roles = np.ascontiguousarray(g.roles, dtype=np.uint8)
+            cnt = int(len(recs))
+            if len(roles) != cnt:
+                raise ValueError(
+                    f"Group {g.group_id!r} role array length ({len(roles)}) != triangle count ({cnt})."
+                )
+            raw_stl = recs.tobytes()
+            sha = hashlib.sha256(raw_stl).hexdigest()
+            f_stl.write(raw_stl)
+            f_roles.write(roles.tobytes())
+
+            catalog_rows.append(
+                {
+                    "group_id": str(g.group_id),
+                    "triangle_start": offset,
+                    "triangle_count": cnt,
+                    "triangle_sha256": sha,
+                    "role_start": offset,
+                    "role_count": cnt,
+                    "member_count": int(g.member_count),
+                    "expected_volume_m3": float(g.expected_volume_m3),
+                    "signed_volume_m3": float(g.signed_volume_m3),
+                    "ground_reference_m": float(g.ground_reference_m),
+                    "embedding_target_m": float(g.embedding_target_m),
+                    "geometry_policy": str(g.geometry_policy),
+                    "z_bot_m": float(g.z_bot_m),
+                    "z_top_m": float(g.z_top_m),
+                    "has_elevated_soffit": bool(g.has_elevated_soffit),
+                    "n_bad_quality_tris": int(g.n_bad_quality_tris),
+                    "max_ar": float(g.max_ar),
+                    "min_angle_deg": float(g.min_angle_deg),
+                    "footprint_wkb": g.footprint_wkb,
+                    "planar_evidence_json": json.dumps(g.planar_evidence) if g.planar_evidence else "",
+                }
+            )
+            for mr in g.member_records:
+                member_rows.append(
+                    {
+                        "group_id": str(g.group_id),
+                        "src_id": str(mr.get("src_id", "")),
+                        "source": str(mr.get("source", "")),
+                        "height_m": float(mr.get("height_m", 0.0)),
+                        "min_height_m": float(mr.get("min_height_m", 0.0) or 0.0),
+                        "is_part": bool(mr.get("is_part", False)),
+                    }
+                )
+            all_changes.extend(g.geometry_changes)
+            offset += cnt
+
+    # 3. Write Parquet catalog, members, and geometry-change ledger
+    if catalog_rows:
+        pq.write_table(pa.Table.from_pylist(catalog_rows), catalog_path)
+    else:
+        empty_cat_schema = pa.schema(
+            [
+                ("group_id", pa.string()),
+                ("triangle_start", pa.int64()),
+                ("triangle_count", pa.int64()),
+                ("triangle_sha256", pa.string()),
+                ("role_start", pa.int64()),
+                ("role_count", pa.int64()),
+                ("member_count", pa.int32()),
+                ("expected_volume_m3", pa.float64()),
+                ("signed_volume_m3", pa.float64()),
+                ("ground_reference_m", pa.float64()),
+                ("embedding_target_m", pa.float64()),
+                ("geometry_policy", pa.string()),
+                ("z_bot_m", pa.float64()),
+                ("z_top_m", pa.float64()),
+                ("has_elevated_soffit", pa.bool_()),
+                ("n_bad_quality_tris", pa.int32()),
+                ("max_ar", pa.float64()),
+                ("min_angle_deg", pa.float64()),
+                ("footprint_wkb", pa.binary()),
+                ("planar_evidence_json", pa.string()),
+            ]
+        )
+        pq.write_table(
+            pa.Table.from_arrays([pa.array([], type=f.type) for f in empty_cat_schema], schema=empty_cat_schema),
+            catalog_path,
+        )
+
+    _write_members_parquet(member_rows, members_path)
+    _write_geometry_changes_parquet(all_changes, changes_path)
+
+    # 4. Write above-ground features OBJ if provided
+    n_feature_segs = 0
+    if feature_verts is not None and feature_edges is not None:
+        with features_path.open("w", encoding="ascii") as f:
+            f.write(f"# Geo2CFD v{PACKAGE_VERSION} above-ground feature edges\n")
+            f.write(f"# vertices={len(feature_verts)} edges={len(feature_edges)}\n")
+            for x, y, z in feature_verts:
+                f.write(f"v {float(x):.6f} {float(y):.6f} {float(z):.6f}\n")
+            for a, b in feature_edges:
+                f.write(f"l {int(a) + 1} {int(b) + 1}\n")
+        n_feature_segs = int(len(feature_edges))
+
+    # 5. Compute SHA256 hashes & assemble machine-readable manifest.json
+    artifact_hashes: dict[str, str] = {}
+    for p in (stl_path, roles_path, catalog_path, members_path, changes_path, terrain_path):
+        artifact_hashes[p.name] = _sha256_file(p)
+    if features_path.exists():
+        artifact_hashes[features_path.name] = _sha256_file(features_path)
+
+    contract_dict = EmbeddedSolidsContract(
+        requested_embedding_depth_m=requested_embed_m,
+        min_acceptable_embedding_depth_m=min_acceptable_embed_m,
+    ).to_dict()
+
+    terrain_dict = terrain_contract.to_dict()
+    terrain_dict["triangles"] = n_terrain_tris
+    terrain_dict["content_sha256"] = artifact_hashes[terrain_path.name]
+
+    manifest: dict[str, Any] = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "geo2cfd_version": PACKAGE_VERSION,
+        "geometry_contract": contract_dict["geometry_contract"],
+        "length_unit": contract_dict["length_unit"],
+        "buildings": {
+            **contract_dict["buildings"],
+            "groups": len(ordered),
+            "triangles": total_tris,
+            "geometry_changes_count": len(all_changes),
+            "connectivity_changing_repairs": sum(1 for c in all_changes if c.changes_physical_connectivity),
+        },
+        "terrain": terrain_dict,
+        "assembly": contract_dict["assembly"],
+        "embedding": contract_dict["embedding"],
+        "features": {
+            "present": features_path.exists(),
+            "segments": n_feature_segs,
+        },
+        "domain": domain_spec.to_dict() if domain_spec is not None else None,
+        "artifacts_sha256": artifact_hashes,
+        "attribution": attribution or [],
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return manifest

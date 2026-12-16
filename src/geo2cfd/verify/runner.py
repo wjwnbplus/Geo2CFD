@@ -257,70 +257,74 @@ def verify_artifact_directory(
     # 3. Buildings topology, self-intersection, role sidecar, catalog, grounding
     is_quick = level == VerificationLevel.QUICK
     roles_arr = None
-    if bld_stl is not None and bld_stl.n_triangles > 0:
-        topo_check, topo = verify_closed_shell_topology(bld_stl)
-        checks.append(topo_check)
+    try:
+        if bld_stl is not None and bld_stl.n_triangles > 0:
+            topo_check, topo = verify_closed_shell_topology(bld_stl)
+            checks.append(topo_check)
 
-        if check_self_intersection and not is_quick:
-            checks.append(
-                verify_self_intersections(
-                    topo,
-                    max_triangles_exhaustive=max_self_intersection_tris,
-                )
-            )
-        else:
-            checks.append(
-                CheckResult(
-                    check="buildings_self_intersection",
-                    category=AssessmentCategory.GEOMETRY_VALIDITY,
-                    status=VerificationStatus.SKIPPED,
-                    required_for_full=True,
-                    coverage=CoverageInfo(tested=0, total=bld_stl.n_triangles, sampling=True),
-                    findings=("Self-intersection check skipped in quick mode or disabled by flag.",),
-                )
-            )
-
-        if check_trimesh:
-            checks.append(verify_with_trimesh_optional(buildings_path))
-
-        roles_path = output_dir / CANONICAL_FILES["buildings_roles"]
-        role_check, roles_arr = verify_roles_sidecar(bld_stl, roles_path)
-        checks.append(role_check)
-
-        catalog_path = output_dir / CANONICAL_FILES["buildings_catalog"]
-        checks.append(verify_catalog_and_group_volumes(bld_stl, catalog_path, roles=roles_arr))
-
-        if terrain_mesh is not None:
-            checks.append(
-                verify_building_grounding(
-                    bld_stl,
-                    terrain_mesh,
-                    roles=roles_arr,
-                    requested_embed_m=req_embed_m,
-                    min_acceptable_embed_m=min_acc_embed_m,
-                    sample_limit=quick_sample_limit if is_quick else None,
-                )
-            )
-            if catalog_path.exists():
+            if check_self_intersection and not is_quick:
                 checks.append(
-                    verify_catalog_footprint_grounding(
-                        catalog_path,
+                    verify_self_intersections(
+                        topo,
+                        max_triangles_exhaustive=max_self_intersection_tris,
+                    )
+                )
+            else:
+                checks.append(
+                    CheckResult(
+                        check="buildings_self_intersection",
+                        category=AssessmentCategory.GEOMETRY_VALIDITY,
+                        status=VerificationStatus.SKIPPED,
+                        required_for_full=True,
+                        coverage=CoverageInfo(tested=0, total=bld_stl.n_triangles, sampling=True),
+                        findings=("Self-intersection check skipped in quick mode or disabled by flag.",),
+                    )
+                )
+
+            if check_trimesh:
+                checks.append(verify_with_trimesh_optional(buildings_path))
+
+            roles_path = output_dir / CANONICAL_FILES["buildings_roles"]
+            role_check, roles_arr = verify_roles_sidecar(bld_stl, roles_path)
+            checks.append(role_check)
+
+            catalog_path = output_dir / CANONICAL_FILES["buildings_catalog"]
+            checks.append(verify_catalog_and_group_volumes(bld_stl, catalog_path, roles=roles_arr))
+
+            if terrain_mesh is not None:
+                checks.append(
+                    verify_building_grounding(
+                        bld_stl,
                         terrain_mesh,
+                        roles=roles_arr,
+                        requested_embed_m=req_embed_m,
                         min_acceptable_embed_m=min_acc_embed_m,
                         sample_limit=quick_sample_limit if is_quick else None,
                     )
                 )
-        else:
-            checks.append(
-                CheckResult(
-                    check="buildings_grounding_exact_overlay",
-                    category=AssessmentCategory.GEOMETRY_VALIDITY,
-                    status=VerificationStatus.INCONCLUSIVE,
-                    required_for_full=True,
-                    coverage=CoverageInfo(tested=0, total=bld_stl.n_triangles, sampling=False),
-                    findings=("Cannot evaluate grounding because terrain.stl failed validation.",),
+                if catalog_path.exists():
+                    checks.append(
+                        verify_catalog_footprint_grounding(
+                            catalog_path,
+                            terrain_mesh,
+                            min_acceptable_embed_m=min_acc_embed_m,
+                            sample_limit=quick_sample_limit if is_quick else None,
+                        )
+                    )
+            else:
+                checks.append(
+                    CheckResult(
+                        check="buildings_grounding_exact_overlay",
+                        category=AssessmentCategory.GEOMETRY_VALIDITY,
+                        status=VerificationStatus.INCONCLUSIVE,
+                        required_for_full=True,
+                        coverage=CoverageInfo(tested=0, total=bld_stl.n_triangles, sampling=False),
+                        findings=("Cannot evaluate grounding because terrain.stl failed validation.",),
+                    )
                 )
-            )
+    finally:
+        if bld_stl is not None:
+            bld_stl.close()
 
     # 4. Above-ground features OBJ (if present)
     features_path = output_dir / CANONICAL_FILES["features_obj"]
