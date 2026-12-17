@@ -199,6 +199,54 @@ def verify_shell_topology_internal(
     if n_wm > 0:
         return {"ok": False, "error": f"winding_mismatch={n_wm}", "pinch_xy": []}
 
+    # Detect folded 180-deg hairpin edges (two adjacent faces with opposite normals folding onto each other!)
+    f_id = np.tile(np.arange(n_tris, dtype=np.int64), 3)
+    f_id_s = f_id[order]
+    unit_n = cross / np.where(area2[:, None] > 0.0, area2[:, None], 1.0)
+    fa_e = f_id_s[starts]
+    fb_e = f_id_s[starts + 1]
+    ndot = np.einsum("ij,ij->i", unit_n[fa_e], unit_n[fb_e])
+    folded_idx = np.nonzero(ndot < -0.998)[0]
+    if len(folded_idx) > 0:
+        seen_xy = set()
+        for pos in folded_idx:
+            k = ekey_s[starts[int(pos)]]
+            for vid in (int(k >> np.uint64(32)), int(k & np.uint64(0xFFFFFFFF))):
+                xy = (float(uniq_xyz[vid, 0]), float(uniq_xyz[vid, 1]))
+                if xy not in seen_xy:
+                    seen_xy.add(xy)
+                    pinch_xy.append(xy)
+        return {"ok": False, "error": f"folded_hairpin_edges={len(folded_idx)}", "pinch_xy": pinch_xy}
+
+    # Verify every edge-connected shell has strictly positive signed volume (no inverted shells / sealed cavities!)
+    parent_sh = np.arange(n_tris, dtype=np.int64)
+
+    def _find_sh(x: int) -> int:
+        while parent_sh[x] != x:
+            parent_sh[x] = parent_sh[parent_sh[x]]
+            x = int(parent_sh[x])
+        return x
+
+    for pos in range(len(starts)):
+        ra = _find_sh(int(fa_e[pos]))
+        rb = _find_sh(int(fb_e[pos]))
+        if ra != rb:
+            if ra < rb:
+                parent_sh[rb] = ra
+            else:
+                parent_sh[ra] = rb
+
+    roots_sh = np.array([_find_sh(i) for i in range(n_tris)], dtype=np.int64)
+    uniq_sh = np.unique(roots_sh)
+    if len(uniq_sh) > 1:
+        for r_sh in uniq_sh:
+            m_sh = roots_sh == r_sh
+            t_sh = t64[m_sh]
+            rel_sh = t_sh - t_sh[0, 0, :]
+            v_sh = float(np.sum(np.einsum("ij,ij->i", rel_sh[:, 0, :], np.cross(rel_sh[:, 1, :], rel_sh[:, 2, :]))) / 6.0)
+            if v_sh <= 0.0:
+                return {"ok": False, "error": f"negative_volume_internal_shell={v_sh:.3f}", "pinch_xy": []}
+
     links: list[dict[int, int]] = [{} for _ in range(n_verts)]
     pinch_vids: set[int] = set()
     for a, b, c in f_idx:

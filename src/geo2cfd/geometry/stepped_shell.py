@@ -394,6 +394,8 @@ def _build_stepped_shell_attempt(
                     )
                     g = g_new
 
+        if not g.is_valid:
+            g = make_valid(g)
         g = set_precision(g, xy_grid)
         polys = extract_polygons(g, min_area=repair_policy.min_member_area_m2)
         if not polys:
@@ -702,6 +704,91 @@ def _build_stepped_shell_attempt(
     for ek, adj_list in edge_adj.items():
         for f_idx, _sgn in adj_list:
             face_bnd_edges[f_idx].append(ek)
+
+    # 3D Exterior-Air Reachability BFS: fill 100% sealed internal hollow cavities unreachable
+    # by exterior airflow (eliminates negative-volume internal cavity shells without affecting
+    # any exterior-reachable underpass, courtyard, or elevated soffit!).
+    if len(active_faces) >= 2:
+        n_af = len(active_faces)
+        face_air: list[list[tuple[float, float]]] = []
+        for f_idx, ivs in enumerate(face_intervals):
+            airs: list[tuple[float, float]] = [(-1e9, float(ivs[0][0]))]
+            for k in range(len(ivs) - 1):
+                airs.append((float(ivs[k][1]), float(ivs[k + 1][0])))
+            airs.append((float(ivs[-1][1]), 1e9))
+            face_air.append(airs)
+
+        face_neighbors: list[set[int]] = [set() for _ in range(n_af)]
+        face_is_exterior_edge = [False] * n_af
+        for ek, adj_list in edge_adj.items():
+            if len(adj_list) == 1:
+                face_is_exterior_edge[adj_list[0][0]] = True
+            elif len(adj_list) == 2:
+                fa, fb = adj_list[0][0], adj_list[1][0]
+                if fa != fb:
+                    face_neighbors[fa].add(fb)
+                    face_neighbors[fb].add(fa)
+
+        visited_air: set[tuple[int, int]] = set()
+        queue_air: list[tuple[int, int]] = []
+        for f_idx in range(n_af):
+            # Top sky air interval is always exterior
+            top_node = (f_idx, len(face_air[f_idx]) - 1)
+            visited_air.add(top_node)
+            queue_air.append(top_node)
+            # Bottom subterranean/ground air interval is exterior (below solid foundation)
+            bot_node = (f_idx, 0)
+            if face_is_exterior_edge[f_idx] or float(face_intervals[f_idx][0][0]) <= face_t_minmax[f_idx][1] + 0.5:
+                visited_air.add(bot_node)
+                queue_air.append(bot_node)
+            # Any air interval on a face touching the exterior group boundary is exterior-reachable
+            if face_is_exterior_edge[f_idx]:
+                for a_i in range(len(face_air[f_idx])):
+                    nd = (f_idx, a_i)
+                    if nd not in visited_air:
+                        visited_air.add(nd)
+                        queue_air.append(nd)
+
+        while queue_air:
+            cf, ca = queue_air.pop()
+            za0, za1 = face_air[cf][ca]
+            for nf in face_neighbors[cf]:
+                for na, (zb0, zb1) in enumerate(face_air[nf]):
+                    if (nf, na) in visited_air:
+                        continue
+                    if max(za0, zb0) < min(za1, zb1) - 1e-4:
+                        visited_air.add((nf, na))
+                        queue_air.append((nf, na))
+
+        # Any unvisited finite air interval is a completely sealed internal hollow cavity!
+        for f_idx in range(n_af):
+            sealed_gaps: list[tuple[float, float]] = []
+            for a_i, (za0, za1) in enumerate(face_air[f_idx]):
+                if (f_idx, a_i) not in visited_air and za0 > -1e8 and za1 < 1e8 and za1 > za0 + 1e-4:
+                    sealed_gaps.append((za0, za1))
+            if sealed_gaps:
+                vol_before = sum(face_exact_areas[f_idx] * (t - b) for b, t in face_intervals[f_idx])
+                face_intervals[f_idx] = merge_intervals_1d(face_intervals[f_idx] + sealed_gaps)
+                vol_after = sum(face_exact_areas[f_idx] * (t - b) for b, t in face_intervals[f_idx])
+                changes.append(
+                    GeometryChangeRecord(
+                        group_id=group_id,
+                        operation="sealed_internal_cavity_filled",
+                        reason="internal_air_pocket_unreachable_from_exterior",
+                        threshold="3d_exterior_air_bfs",
+                        affected_source_ids=face_source_ids[f_idx],
+                        area_before_m2=face_exact_areas[f_idx],
+                        area_after_m2=face_exact_areas[f_idx],
+                        volume_before_m3=vol_before,
+                        volume_after_m3=vol_after,
+                        holes_before=0,
+                        holes_after=0,
+                        elevation_delta_m=0.0,
+                        changes_physical_connectivity=False,
+                        original_wkb=active_faces[f_idx].wkb,
+                        resulting_wkb=active_faces[f_idx].wkb,
+                    )
+                )
 
     if repair_policy.allow_enclosed_void_fill:
         for f_idx, ivs in enumerate(face_intervals):
@@ -1024,9 +1111,11 @@ def build_stepped_shell_group(
                 return res_q
         return res
 
-    # Policy-gated degenerate/CDT simplification recovery
+    # Policy-gated degenerate/CDT/hairpin simplification recovery
     if rp.allow_degenerate_recovery_simplify and (
-        "degenerate_tri" in str(res.error or "") or "cdt_" in str(res.error or "")
+        "degenerate_tri" in str(res.error or "")
+        or "cdt_" in str(res.error or "")
+        or "folded_hairpin" in str(res.error or "")
     ):
         for stol in rp.recovery_simplify_tols_m:
             r_s = _build_stepped_shell_attempt(

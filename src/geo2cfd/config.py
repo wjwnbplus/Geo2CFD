@@ -51,7 +51,7 @@ class InputsConfig:
 @dataclass
 class FetchConfig:
     overpass_enabled: bool = True
-    overpass_endpoint: str = "https://overpass-api.de/api/interpreter"
+    overpass_endpoint: str = "https://overpass.openstreetmap.fr/api/interpreter"
     overture_enabled: bool = False
     overture_release: str | None = None
     overture_fetch_parts: bool = True

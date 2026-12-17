@@ -1,0 +1,56 @@
+name: Geo2CFD CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Geo2CFD with dev extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Record geospatial engine versions
+        run: |
+          python -c "import sys, numpy, scipy, shapely, pyproj, rasterio, pyarrow, trimesh; print('python:', sys.version.split()[0], 'GEOS:', shapely.geos_version_string, 'PROJ:', pyproj.proj_version_str, 'GDAL:', rasterio.__gdal_version__)"
+
+      - name: Run full synthetic adversarial test suite
+        run: pytest -v
+
+      - name: Verify CLI entrypoint
+        run: geo2cfd --version
+
+  live-provider-probe:
+    name: Live Provider Availability (Non-blocking)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[fetch]"
+      - name: Check Overture STAC & Copernicus endpoints
+        run: |
+          python -c "import requests; assert requests.get('https://stac.overturemaps.org/catalog.json', timeout=20).status_code == 200; assert requests.head('https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N22_00_E114_00_DEM/Copernicus_DSM_COG_10_N22_00_E114_00_DEM.tif', timeout=20).status_code == 200; print('Live endpoints OK')"

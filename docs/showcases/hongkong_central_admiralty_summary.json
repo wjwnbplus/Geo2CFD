@@ -1,0 +1,20 @@
+{
+  "showcase": "hongkong_central_admiralty",
+  "recipe": "examples/hongkong_central_admiralty/project.yaml",
+  "groups_built": 203,
+  "groups_quarantined": 0,
+  "total_triangles": 38544,
+  "build_elapsed_s": 2.617,
+  "verify_elapsed_s": 2.8508,
+  "assessments": {
+    "geometry_validity": "PASS",
+    "terrain_suitability": "INCONCLUSIVE",
+    "input_completeness": "PASS",
+    "modeling_fidelity": "PASS",
+    "solver_acceptance": "NOT_APPLICABLE"
+  },
+  "terrain_mode": "dsm",
+  "terrain_suitability": "unvalidated",
+  "geometry_changes_count": 109,
+  "total_elapsed_s": 5.47
+}

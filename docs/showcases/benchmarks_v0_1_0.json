@@ -1,0 +1,94 @@
+{
+  "schema_version": "0.1.0",
+  "environment": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "python": "3.12.7",
+    "numpy": "1.26.4",
+    "shapely": "2.1.2",
+    "geos": "3.13.1",
+    "pyproj": "3.7.2",
+    "proj": "9.5.1"
+  },
+  "benchmarks": [
+    {
+      "name": "futian_cbd_public",
+      "profile": "urban_explicit",
+      "groups_built": 46,
+      "groups_quarantined": 1,
+      "total_triangles": 6464,
+      "build": {
+        "elapsed_s": 0.495,
+        "groups_per_s": 93.0,
+        "triangles_per_s": 13064.8,
+        "peak_rss_MiB": 129.8
+      },
+      "verify_full": {
+        "elapsed_s": 1.047,
+        "triangles_per_s": 6176.3,
+        "peak_rss_MiB": 156.0,
+        "geometry_validity": "PASS",
+        "terrain_suitability": "PASS"
+      }
+    },
+    {
+      "name": "manhattan_midtown",
+      "profile": "regional",
+      "groups_built": 79,
+      "groups_quarantined": 2,
+      "total_triangles": 34448,
+      "build": {
+        "elapsed_s": 4.466,
+        "groups_per_s": 17.7,
+        "triangles_per_s": 7713.7,
+        "peak_rss_MiB": 161.5
+      },
+      "verify_full": {
+        "elapsed_s": 2.821,
+        "triangles_per_s": 12211.5,
+        "peak_rss_MiB": 278.1,
+        "geometry_validity": "PASS",
+        "terrain_suitability": "PASS"
+      }
+    },
+    {
+      "name": "hongkong_central_admiralty",
+      "profile": "regional",
+      "groups_built": 203,
+      "groups_quarantined": 0,
+      "total_triangles": 38544,
+      "build": {
+        "elapsed_s": 2.665,
+        "groups_per_s": 76.2,
+        "triangles_per_s": 14464.1,
+        "peak_rss_MiB": 349.8
+      },
+      "verify_full": {
+        "elapsed_s": 3.364,
+        "triangles_per_s": 11459.4,
+        "peak_rss_MiB": 369.2,
+        "geometry_validity": "PASS",
+        "terrain_suitability": "INCONCLUSIVE"
+      }
+    },
+    {
+      "name": "regional_15km_experimental",
+      "profile": "regional",
+      "groups_built": 26385,
+      "groups_quarantined": 35,
+      "total_triangles": 495768,
+      "build": {
+        "elapsed_s": 47.09,
+        "groups_per_s": 560.3,
+        "triangles_per_s": 10528.0,
+        "peak_rss_MiB": 727.0
+      },
+      "verify_full": {
+        "elapsed_s": 58.667,
+        "triangles_per_s": 8450.6,
+        "peak_rss_MiB": 1455.8,
+        "geometry_validity": "PASS",
+        "terrain_suitability": "PASS"
+      }
+    }
+  ]
+}

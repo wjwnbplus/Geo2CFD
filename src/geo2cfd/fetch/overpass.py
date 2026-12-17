@@ -18,9 +18,9 @@ from geo2cfd.fetch.lockfile import LockInputEntry, sha256_bytes, sha256_file
 
 USER_AGENT = f"Geo2CFD/{PACKAGE_VERSION} (open-source urban CFD geometry builder; fair-use adaptive fetcher)"
 DEFAULT_ENDPOINTS = (
+    "https://overpass.openstreetmap.fr/api/interpreter",
     "https://overpass-api.de/api/interpreter",
-    "https://lz4.overpass-api.de/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 )
 
 
@@ -45,12 +45,13 @@ def build_overpass_building_query(
     timeout_s: int = 90,
     date_iso: str | None = None,
 ) -> str:
-    """Build Overpass QL query collecting buildings, parts, parent relations, and all member dependencies."""
+    """Build Overpass QL query collecting buildings, parts, scoped parent building/multipolygon relations, and members.
+
+    Scopes upward relation recursion strictly to ``type=building`` and building ``type=multipolygon``
+    relations (avoiding unbounded recursion into city-wide administrative/site/route relations).
+    """
     date_clause = f'[date:"{date_iso}"]' if date_iso else ""
     bbox = f"{lat_min:.6f},{lon_min:.6f},{lat_max:.6f},{lon_max:.6f}"
-    # Fetch all ways/relations tagged building or building:part, recurse UP to parent
-    # `type=building` / multipolygon relations (`<;`), then recurse DOWN (`(._;>;);`)
-    # so every outer/inner member way and node is present with exact node IDs and versions!
     return (
         f"[out:json][timeout:{int(timeout_s)}]{date_clause};\n"
         f"(\n"
@@ -59,10 +60,17 @@ def build_overpass_building_query(
         f'  way["building:part"]({bbox});\n'
         f'  relation["building:part"]({bbox});\n'
         f'  relation["type"="building"]({bbox});\n'
-        f");\n"
-        f"(._; <;);\n"
-        f"(._; >;);\n"
+        f")->.base;\n"
+        f"(\n"
+        f"  .base;\n"
+        f'  rel(bw.base)["type"="building"];\n'
+        f'  rel(bw.base)["type"="multipolygon"]["building"];\n'
+        f'  rel(bw.base)["type"="multipolygon"]["building:part"];\n'
+        f")->.all_b;\n"
+        f"(.all_b; way(r.all_b); rel(r.all_b););\n"
         f"out body;\n"
+        f">;\n"
+        f"out skel qt;\n"
     )
 
 

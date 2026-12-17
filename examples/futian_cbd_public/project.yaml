@@ -1,0 +1,38 @@
+# Geo2CFD v0.1.0 — Public Reproducible Showcase: Shenzhen Futian CBD
+# NOTE: This is the PUBLIC reproducible recipe (live Overpass OSM + idealized flat terrain).
+# For the historical Shenzhen v3.1 multi-source FABDEM/GBA reproduction, see
+# `examples/shenzhen_v31_historical/futian_historical_v31.yaml`.
+name: futian_cbd_public
+profile: urban_explicit
+output_dir: output
+
+aoi:
+  lon_min: 114.0490
+  lat_min: 22.5320
+  lon_max: 114.0595
+  lat_max: 22.5415
+  acquisition_halo_m: 150.0
+  boundary_clip_policy: preserve_intersecting_groups
+
+coordinates:
+  horizontal_crs: auto
+  origin: domain_center
+  vertical_offset_m: 0.0
+
+terrain:
+  mode: flat
+  constant_elevation_m: 0.0
+  resolution_m: 30.0
+  ground_reference_method: constant
+
+fetch:
+  overpass_enabled: true
+  overture_enabled: false
+  copernicus_dsm_enabled: false
+  cache_dir: cache
+
+heights:
+  unresolved_policy: configured_prior
+  min_height_m: 3.0
+  height_plausibility_max_m: 700.0
+  floor_height_profile: global_default_v01

@@ -6,15 +6,18 @@ files scanned, row groups selected, bytes transferred, and schema fingerprint.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import io
 import json
 import pathlib
+import re
 from typing import Any, Callable
 from urllib.parse import urljoin
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.dataset as ds
-import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import requests
 
@@ -23,6 +26,157 @@ from geo2cfd.fetch.overpass import USER_AGENT
 
 
 OVERTURE_STAC_ROOT = "https://stac.overturemaps.org/catalog.json"
+_S3_HTTPS_RE = re.compile(r"^https://([^.]+)\.s3\.([^.]+)\.amazonaws\.com/(.+)$")
+_S3_URI_RE = re.compile(r"^s3://([^/]+)/(.+)$")
+
+
+def _normalize_asset_href(href: str) -> str:
+    m = _S3_HTTPS_RE.match(href)
+    if m:
+        bucket, _region, key = m.group(1), m.group(2), m.group(3)
+        return f"s3://{bucket}/{key}"
+    return href
+
+
+def _s3_to_https(url: str, region: str = "us-west-2") -> str:
+    m = _S3_URI_RE.match(url)
+    if m:
+        return f"https://{m.group(1)}.s3.{region}.amazonaws.com/{m.group(2)}"
+    return url
+
+
+class _HTTPRangeFile(io.RawIOBase):
+    """Seekable HTTP Range reader for remote GeoParquet files with exact byte-transfer accounting."""
+
+    def __init__(self, url: str, *, session: requests.Session | None = None, timeout_s: float = 60.0) -> None:
+        self.url = url
+        self._sess = session or requests.Session()
+        self._owns_sess = session is None
+        self._timeout_s = timeout_s
+        self._headers = {"User-Agent": USER_AGENT}
+        self._pos = 0
+        self.bytes_transferred = 0
+        self.range_requests = 0
+        self._cache_start = 0
+        self._cache_data = b""
+
+        resp = self._sess.head(self.url, headers=self._headers, timeout=self._timeout_s, allow_redirects=True)
+        resp.raise_for_status()
+        cl = resp.headers.get("Content-Length")
+        if cl is None:
+            r2 = self._sess.get(self.url, headers={**self._headers, "Range": "bytes=0-0"}, timeout=self._timeout_s)
+            r2.raise_for_status()
+            cr = r2.headers.get("Content-Range", "")
+            self._size = int(cr.split("/")[-1])
+        else:
+            self._size = int(cl)
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            new_pos = offset
+        elif whence == io.SEEK_CUR:
+            new_pos = self._pos + offset
+        elif whence == io.SEEK_END:
+            new_pos = self._size + offset
+        else:
+            raise ValueError(f"Unsupported whence={whence}")
+        if new_pos < 0:
+            raise ValueError("Cannot seek before start of stream")
+        self._pos = min(new_pos, self._size)
+        return self._pos
+
+    def _fetch_range(self, start: int, end_inclusive: int) -> bytes:
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            try:
+                r = self._sess.get(
+                    self.url,
+                    headers={**self._headers, "Range": f"bytes={start}-{end_inclusive}"},
+                    timeout=self._timeout_s,
+                )
+                r.raise_for_status()
+                data = r.content
+                self.bytes_transferred += len(data)
+                self.range_requests += 1
+                return data
+            except requests.RequestException as exc:
+                last_exc = exc
+                if self._owns_sess:
+                    try:
+                        self._sess.close()
+                    except Exception:
+                        pass
+                    self._sess = requests.Session()
+                if attempt == 3:
+                    raise
+        raise last_exc or RuntimeError("HTTP Range read failed.")
+
+    def prefetch_window(self, start: int, end_inclusive: int) -> None:
+        """Fetch an entire row-group byte window in ONE HTTP Range request into RAM."""
+        s = max(0, int(start))
+        e = min(self._size - 1, int(end_inclusive))
+        if e < s:
+            return
+        self._cache_data = self._fetch_range(s, e)
+        self._cache_start = s
+
+    def read(self, size: int = -1) -> bytes:
+        if self._pos >= self._size:
+            return b""
+        if size is None or size < 0:
+            end = self._size - 1
+        else:
+            if size == 0:
+                return b""
+            end = min(self._size - 1, self._pos + size - 1)
+
+        c_end = self._cache_start + len(self._cache_data) - 1
+        if self._cache_data and self._pos >= self._cache_start and end <= c_end:
+            rel0 = self._pos - self._cache_start
+            rel1 = end - self._cache_start + 1
+            out = self._cache_data[rel0:rel1]
+            self._pos += len(out)
+            return out
+
+        data = self._fetch_range(self._pos, end)
+        self._pos += len(data)
+        return data
+
+    def readinto(self, b: bytearray | memoryview) -> int:
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
+    def close(self) -> None:
+        if self._owns_sess:
+            self._sess.close()
+        super().close()
+
+
+def _pick_single_parquet_asset(assets_dict: dict[str, Any]) -> str | None:
+    """Pick one Parquet asset URL per STAC item (preferring AWS S3 to avoid duplicate mirrors)."""
+    if not assets_dict:
+        return None
+    for pref in ("aws", "data", "parquet"):
+        if pref in assets_dict:
+            href = str(assets_dict[pref].get("href") or "")
+            if href:
+                return _normalize_asset_href(href)
+    for asset in assets_dict.values():
+        href = str(asset.get("href") or "")
+        if href.endswith(".parquet") or "parquet" in str(asset.get("type", "")).lower():
+            return _normalize_asset_href(href)
+    return None
 
 OVERTURE_BUILDING_COLUMNS = [
     "id",
@@ -121,29 +275,67 @@ def discover_overture_stac_assets(
 
     col = get_fn(col_url, headers=headers, timeout=timeout_s).json()
     assets: list[str] = []
-    # Support both item-based STAC collections and direct assets
-    for lk in col.get("links") or []:
-        if lk.get("rel") != "item":
-            continue
-        item_url = urljoin(col_url, str(lk["href"]))
-        item = get_fn(item_url, headers=headers, timeout=timeout_s).json()
+    item_urls = [urljoin(col_url, str(lk["href"])) for lk in (col.get("links") or []) if lk.get("rel") == "item"]
+
+    def _inspect_item(item_url: str, getter: Callable[..., Any]) -> str | None:
+        item = getter(item_url, headers=headers, timeout=timeout_s).json()
         ib = item.get("bbox")
         if ib and len(ib) >= 4:
             if not _bboxes_overlap((float(ib[0]), float(ib[1]), float(ib[2]), float(ib[3])), aoi_lonlat):
-                continue
-        for asset in (item.get("assets") or {}).values():
-            href = str(asset.get("href") or "")
-            if href.endswith(".parquet") or "parquet" in str(asset.get("type", "")).lower():
-                assets.append(href)
+                return None
+        return _pick_single_parquet_asset(item.get("assets") or {})
+
+    if item_urls:
+        if http_get is None and len(item_urls) > 8:
+            with requests.Session() as sess:
+                adapter = requests.adapters.HTTPAdapter(pool_connections=24, pool_maxsize=24)
+                sess.mount("https://", adapter)
+                with ThreadPoolExecutor(max_workers=16) as pool:
+                    for hit in pool.map(lambda u: _inspect_item(u, sess.get), item_urls):
+                        if hit:
+                            assets.append(hit)
+        else:
+            for u in item_urls:
+                hit = _inspect_item(u, get_fn)
+                if hit:
+                    assets.append(hit)
 
     # Direct collection assets fallback
     if not assets:
-        for asset in (col.get("assets") or {}).values():
-            href = str(asset.get("href") or "")
-            if href:
-                assets.append(href)
+        picked = _pick_single_parquet_asset(col.get("assets") or {})
+        if picked:
+            assets.append(picked)
 
     return str(target_release), assets
+
+
+def _row_group_overlaps_aoi(
+    rg_meta: Any,
+    col_indices: dict[str, int],
+    aoi_lonlat: tuple[float, float, float, float],
+) -> bool:
+    """Prune Parquet row groups using nested ``bbox.{xmin,xmax,ymin,ymax}`` min/max statistics."""
+    lo0, la0, lo1, la1 = aoi_lonlat
+    checks = [
+        ("bbox.xmin", lambda mn, mx: mn <= lo1),
+        ("bbox.xmax", lambda mn, mx: mx >= lo0),
+        ("bbox.ymin", lambda mn, mx: mn <= la1),
+        ("bbox.ymax", lambda mn, mx: mx >= la0),
+    ]
+    for cname, pred in checks:
+        idx = col_indices.get(cname)
+        if idx is None:
+            continue
+        col_chunk = rg_meta.column(idx)
+        stats = col_chunk.statistics
+        if stats is None or not stats.has_min_max:
+            continue
+        try:
+            if not pred(float(stats.min), float(stats.max)):
+                return False
+        except Exception:
+            continue
+    return True
 
 
 def extract_overture_parquet_subset(
@@ -162,34 +354,93 @@ def extract_overture_parquet_subset(
 
     desired_cols = OVERTURE_PART_COLUMNS if feature_type == "building_part" else OVERTURE_BUILDING_COLUMNS
 
-    if filesystem is None and source_paths_or_urls and source_paths_or_urls[0].startswith("s3://"):
-        filesystem = pafs.S3FileSystem(anonymous=True, region="us-west-2")
-        clean_paths = [p[5:] if p.startswith("s3://") else p for p in source_paths_or_urls]
-    else:
-        clean_paths = list(source_paths_or_urls)
-
     files_scanned = 0
+    row_groups_total = 0
     row_groups_selected = 0
+    wire_bytes = 0
     tables: list[pa.Table] = []
 
-    for spath in clean_paths:
+    for spath in source_paths_or_urls:
         files_scanned += 1
-        dataset = ds.dataset(spath, format="parquet", filesystem=filesystem)
-        avail = set(dataset.schema.names)
-        cols = [c for c in desired_cols if c in avail]
-        flt = None
-        if "bbox" in avail and hasattr(dataset.schema.field("bbox").type, "get_field_index"):
-            flt = (
-                (ds.field("bbox", "xmin") <= float(lo1))
-                & (ds.field("bbox", "xmax") >= float(lo0))
-                & (ds.field("bbox", "ymin") <= float(la1))
-                & (ds.field("bbox", "ymax") >= float(la0))
-            )
-        scanner = dataset.scanner(columns=cols, filter=flt)
-        batches = list(scanner.to_batches())
-        if batches:
-            row_groups_selected += len(batches)
-            tables.append(pa.Table.from_batches(batches))
+        is_remote = spath.startswith(("s3://", "https://", "http://")) and filesystem is None
+        if is_remote:
+            http_url = _s3_to_https(spath) if spath.startswith("s3://") else spath
+            with _HTTPRangeFile(http_url) as rfile:
+                pf = pq.ParquetFile(rfile, pre_buffer=False)
+                schema_arrow = pf.schema_arrow
+                avail = set(schema_arrow.names)
+                cols = [c for c in desired_cols if c in avail]
+
+                # Build leaf column-name -> index map for bbox row-group statistics pruning
+                pq_schema = pf.metadata.schema
+                col_indices = {pq_schema.column(k).path: k for k in range(pf.metadata.num_columns)}
+                n_rgs = pf.metadata.num_row_groups
+                row_groups_total += n_rgs
+                keep_rgs = [
+                    rg_i
+                    for rg_i in range(n_rgs)
+                    if _row_group_overlaps_aoi(pf.metadata.row_group(rg_i), col_indices, aoi_lonlat)
+                ]
+                row_groups_selected += len(keep_rgs)
+
+                # Identify leaf indices belonging to requested top-level columns for 1-GET row-group prefetch
+                req_leaf_idxs = [
+                    k
+                    for k in range(pf.metadata.num_columns)
+                    if pq_schema.column(k).path.split(".")[0] in cols
+                ]
+
+                for rg_i in keep_rgs:
+                    rg_meta = pf.metadata.row_group(rg_i)
+                    if req_leaf_idxs:
+                        starts, ends = [], []
+                        for k in req_leaf_idxs:
+                            cc = rg_meta.column(k)
+                            c0 = (
+                                min(cc.dictionary_page_offset, cc.data_page_offset)
+                                if cc.has_dictionary_page
+                                else cc.data_page_offset
+                            )
+                            starts.append(int(c0))
+                            ends.append(int(c0) + int(cc.total_compressed_size) - 1)
+                        # Coalesce into 1 HTTP Range GET when span is reasonably compact (< 48 MiB)
+                        w0, w1 = min(starts), max(ends)
+                        if (w1 - w0) <= 48 * 1024 * 1024:
+                            rfile.prefetch_window(w0, w1)
+                    tbl_rg = pf.read_row_group(rg_i, columns=cols, use_threads=False)
+                    if "bbox" in tbl_rg.column_names and len(tbl_rg) > 0:
+                        bb = tbl_rg["bbox"]
+                        mask = pc.and_(
+                            pc.and_(
+                                pc.less_equal(pc.struct_field(bb, "xmin"), float(lo1)),
+                                pc.greater_equal(pc.struct_field(bb, "xmax"), float(lo0)),
+                            ),
+                            pc.and_(
+                                pc.less_equal(pc.struct_field(bb, "ymin"), float(la1)),
+                                pc.greater_equal(pc.struct_field(bb, "ymax"), float(la0)),
+                            ),
+                        )
+                        tbl_rg = tbl_rg.filter(mask)
+                    if len(tbl_rg) > 0:
+                        tables.append(tbl_rg)
+                wire_bytes += rfile.bytes_transferred
+        else:
+            dataset = ds.dataset(spath, format="parquet", filesystem=filesystem)
+            avail = set(dataset.schema.names)
+            cols = [c for c in desired_cols if c in avail]
+            flt = None
+            if "bbox" in avail and hasattr(dataset.schema.field("bbox").type, "get_field_index"):
+                flt = (
+                    (ds.field("bbox", "xmin") <= float(lo1))
+                    & (ds.field("bbox", "xmax") >= float(lo0))
+                    & (ds.field("bbox", "ymin") <= float(la1))
+                    & (ds.field("bbox", "ymax") >= float(la0))
+                )
+            scanner = dataset.scanner(columns=cols, filter=flt)
+            batches = list(scanner.to_batches())
+            if batches:
+                row_groups_selected += len(batches)
+                tables.append(pa.Table.from_batches(batches))
 
     if tables:
         combined = pa.concat_tables(tables, promote_options="default")
@@ -214,10 +465,17 @@ def extract_overture_parquet_subset(
         query_hash=sha256_bytes(json.dumps(req_params, sort_keys=True).encode("utf-8")),
         aoi_lonlat=aoi_lonlat,
         padding_m=0.0,
-        tiles=[{"files_scanned": files_scanned, "row_groups_selected": row_groups_selected, "rows_kept": len(combined)}],
+        tiles=[
+            {
+                "files_scanned": files_scanned,
+                "row_groups_total": row_groups_total,
+                "row_groups_selected": row_groups_selected,
+                "rows_kept": len(combined),
+            }
+        ],
         resolved_urls=list(source_paths_or_urls),
         etags={},
-        bytes_transferred=int(out_parquet_path.stat().st_size),
+        bytes_transferred=wire_bytes if wire_bytes > 0 else int(out_parquet_path.stat().st_size),
         schema_fingerprint=schema_fp,
         license="ODbL 1.0 (with upstream source attributions)",
         attribution="© Overture Maps Foundation and upstream contributors (https://docs.overturemaps.org/guides/buildings/)",

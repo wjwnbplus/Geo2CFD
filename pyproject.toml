@@ -64,6 +64,11 @@ dev = [
     "requests>=2.31",
 ]
 
+[project.urls]
+Homepage = "https://github.com/wjwnbplus/Geo2CFD"
+Repository = "https://github.com/wjwnbplus/Geo2CFD"
+Issues = "https://github.com/wjwnbplus/Geo2CFD/issues"
+
 [project.scripts]
 geo2cfd = "geo2cfd.cli:main"
 

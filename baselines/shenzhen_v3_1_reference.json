@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "phase": "R0_frozen_reference_baseline",
   "note": "Read-only metadata snapshot of open_sz_2025_v3_1 (59/59 signed off). No restricted data or derived geometries are copied into this repository.",
-  "reference_path_local_readonly": "D:\\WCEnKF\\shenzhen_domain\\geometry\\open_sz_2025_v3_1",
+  "reference_dataset": "open_sz_2025_v3_1 (external read-only baseline; not redistributed)",
   "environment": {
     "os": "Windows-11-10.0.26300-SP0",
     "python": "3.12.7",

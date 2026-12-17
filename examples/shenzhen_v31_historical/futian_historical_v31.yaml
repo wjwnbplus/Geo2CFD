@@ -1,0 +1,48 @@
+# Geo2CFD v0.1.0 — Historical Reference Recipe: Shenzhen Futian CBD (v3.1 Parity)
+#
+# RESTRICTED / INDEPENDENTLY OBTAINED INPUTS REQUIRED:
+#   This recipe documents the historical Shenzhen 2025 v3.1 reconstruction configuration.
+#   A fresh live OSM/Overture download will NOT reproduce the historical 2025/2026 epoch
+#   bit-for-bit due to map drift. Obtain the pinned upstream datasets separately in compliance
+#   with their licenses (see DATA_LICENSES.md — note FABDEM V1-2 is CC BY-NC-SA 4.0).
+#   Frozen reference hashes are recorded in `baselines/shenzhen_v3_1_reference.json`.
+name: shenzhen_futian_historical_v31
+profile: regional
+output_dir: output
+
+aoi:
+  lon_min: 114.0470
+  lat_min: 22.5290
+  lon_max: 114.0630
+  lat_max: 22.5440
+  acquisition_halo_m: 250.0
+  boundary_clip_policy: preserve_intersecting_groups
+
+coordinates:
+  horizontal_crs: EPSG:32649
+  origin: explicit
+  explicit_origin_en: [782500.0, 2480000.0]
+  vertical_offset_m: 0.0
+
+terrain:
+  mode: dtm
+  path: /path/to/local/fabdem_v1_2_shenzhen_30m.tif
+  resolution_m: 30.0
+  elevation_units: m
+  vertical_reference:
+    kind: orthometric
+    crs: EPSG:3855
+  nodata_policy: error
+  ground_reference_method: sample_median
+  pit_repair:
+    enabled: false  # Enable explicitly only with vetted built-land pit audit
+
+inputs:
+  osm_json: /path/to/pinned/osm_futian_2025_snapshot.json
+  overture_buildings: /path/to/pinned/overture_2025_shenzhen.parquet
+
+heights:
+  unresolved_policy: configured_prior
+  min_height_m: 3.0
+  height_plausibility_max_m: 620.0
+  floor_height_profile: global_default_v01

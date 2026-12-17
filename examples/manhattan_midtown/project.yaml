@@ -1,0 +1,37 @@
+# Geo2CFD v0.1.0 — Global Generalization Showcase: New York Manhattan Midtown
+# Exercises imperial height parsing (ft / ft-in), dense attached city blocks,
+# OSM type=building relations, and tall-building plausibility handling.
+name: manhattan_midtown
+profile: regional
+output_dir: output
+
+aoi:
+  lon_min: -73.9890
+  lat_min: 40.7475
+  lon_max: -73.9800
+  lat_max: 40.7545
+  acquisition_halo_m: 150.0
+  boundary_clip_policy: preserve_intersecting_groups
+
+coordinates:
+  horizontal_crs: auto
+  origin: domain_center
+  vertical_offset_m: 0.0
+
+terrain:
+  mode: flat
+  constant_elevation_m: 0.0
+  resolution_m: 30.0
+  ground_reference_method: constant
+
+fetch:
+  overpass_enabled: true
+  overture_enabled: false
+  copernicus_dsm_enabled: false
+  cache_dir: cache
+
+heights:
+  unresolved_policy: configured_prior
+  min_height_m: 3.0
+  height_plausibility_max_m: 600.0
+  floor_height_profile: manhattan_nyc_v01

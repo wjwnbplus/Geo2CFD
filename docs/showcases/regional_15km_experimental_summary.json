@@ -1,0 +1,73 @@
+{
+  "showcase": "regional_15km_experimental",
+  "recipe": "examples/regional_15km_experimental/project.yaml",
+  "groups_built": 26385,
+  "groups_quarantined": 35,
+  "total_triangles": 495768,
+  "build_elapsed_s": 47.261,
+  "verify_elapsed_s": 58.7563,
+  "assessments": {
+    "geometry_validity": "PASS",
+    "terrain_suitability": "PASS",
+    "input_completeness": "PASS",
+    "modeling_fidelity": "PASS",
+    "solver_acceptance": "NOT_APPLICABLE"
+  },
+  "terrain_mode": "flat",
+  "terrain_suitability": "flat_idealized",
+  "geometry_changes_count": 1881,
+  "total_elapsed_s": 106.08,
+  "regional_experimental": {
+    "status": "experimental",
+    "characterization": "Residual-only morphological roughness with explicit/removed building inventory separation.",
+    "model_variant": "macdonald_1998_grimmond_oke_residual_v01",
+    "direction_convention": {
+      "sector_azimuths_deg": [
+        0.0,
+        22.5,
+        45.0,
+        67.5,
+        90.0,
+        112.5,
+        135.0,
+        157.5,
+        180.0,
+        202.5,
+        225.0,
+        247.5,
+        270.0,
+        292.5,
+        315.0,
+        337.5
+      ],
+      "reference": "clockwise from grid north, meteorological wind-from direction",
+      "meridian_convergence_deg": 0.0
+    },
+    "full_groups": 26385,
+    "retained_groups": 7620,
+    "removed_groups": 18765,
+    "full_triangles": 495768,
+    "retained_triangles": 164232,
+    "perimeter_clearance_m": 200.0,
+    "perimeter_excluded_groups": 720,
+    "removed_area_expected_m2": 3851050.7,
+    "removed_area_conserved_m2": 3851050.7,
+    "removed_volume_expected_m3": 36087075.986,
+    "removed_volume_conserved_m3": 36087075.986,
+    "tiles_total": 4032,
+    "water_tiles": 0,
+    "zero_removed_building_z0_violations": 0,
+    "independent_disjoint_inventory_status": "PASS",
+    "independent_disjoint_inventory_metrics": {
+      "full_groups": 26385,
+      "retained_groups": 7620,
+      "removed_groups": 18765,
+      "overlap_groups": 0,
+      "missing_groups": 0,
+      "extra_groups": 0,
+      "retained_byte_mismatches": 0,
+      "perimeter_clearance_violations": 0,
+      "zero_removed_roughness_violations": 0
+    }
+  }
+}

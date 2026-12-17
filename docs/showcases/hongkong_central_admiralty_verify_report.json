@@ -1,0 +1,402 @@
+{
+  "schema_version": "0.1.0",
+  "target_dir": "examples/hongkong_central_admiralty/output",
+  "level": "full",
+  "profile": null,
+  "assessments": {
+    "geometry_validity": "PASS",
+    "terrain_suitability": "INCONCLUSIVE",
+    "input_completeness": "PASS",
+    "modeling_fidelity": "PASS",
+    "solver_acceptance": "NOT_APPLICABLE"
+  },
+  "evidence_hashes": {
+    "buildings.stl": "f2bb15614d447b00fa7ae7dbaad5e57b211b2784495695820c7453e24538e6d9",
+    "buildings.roles.uint8": "b1cf588ea16f8f431d7aade2e39cf6cf686d65eddb289c18532d3bfdcdab228c",
+    "buildings_catalog.parquet": "eabc8b6f42c99678b8aa73955402f17ebbaad7b4150d02af7d6a8b8dd3b2f6d0",
+    "building_members.parquet": "34a52a565a705f7f092729b5b99165f1a1eab8b898da2eea79bafdccf1a68d6a",
+    "geometry_changes.parquet": "2f9e33ab941131201433fe25c418246c5c4abd350de4dc04434f950e0335562f",
+    "terrain.stl": "3945a2532951437a130068f5e4875a893139aa37db7f1ef0a3d1b6857b95a32b",
+    "buildings_above.obj": "a2ee203669403a7ce3d88a0170631bdf147cab55f01212e0dc2abc885505c70a",
+    "manifest.json": "ee7b170e46ea3c420fa4b61a0b494c7c7021df5dd7577d253b5723026c5f6fec"
+  },
+  "elapsed_s": 2.8508,
+  "checks": [
+    {
+      "check": "canonical_artifacts_completeness",
+      "category": "input_completeness",
+      "status": "PASS",
+      "required_for_full": true,
+      "coverage": {
+        "tested": 5,
+        "total": 5,
+        "sampling": false
+      },
+      "metrics": {
+        "present": [
+          "terrain.stl",
+          "buildings.stl",
+          "buildings.roles.uint8",
+          "buildings_catalog.parquet",
+          "manifest.json"
+        ],
+        "missing": []
+      },
+      "tolerances": {},
+      "findings": []
+    },
+    {
+      "check": "geometry_contract_manifest",
+      "category": "modeling_fidelity",
+      "status": "PASS",
+      "required_for_full": true,
+      "coverage": {
+        "tested": 1,
+        "total": 1,
+        "sampling": false
+      },
+      "metrics": {
+        "geometry_contract": "embedded_solids",
+        "assembly": {
+          "intentional_intersections": true,
+          "conformal": false,
+          "closed_fluid_domain": false
+        }
+      },
+      "tolerances": {},
+      "findings": []
+    },
+    {
+      "check": "terrain_suitability_declaration",
+      "category": "terrain_suitability",
+      "status": "INCONCLUSIVE",
+      "required_for_full": false,
+      "coverage": {
+        "tested": 1,
+        "total": 1,
+        "sampling": false
+      },
+      "metrics": {
+        "terrain_mode": "dsm",
+        "terrain_suitability": "unvalidated",
+        "experimental_dsm_override": true
+      },
+      "tolerances": {},
+      "findings": [
+        "Terrain is a DSM or explicitly marked unvalidated; explicit building extrusion on a DSM can double-count urban morphology and is NOT eligible for standard bare-earth CFD pass."
+      ]
+    },
+    {
+      "check": "terrain_stl_structure_and_topology",
+      "category": "geometry_validity",
+      "status": "PASS",
+      "required_for_full": true,
+      "coverage": {
+        "tested": 2146,
+        "total": 2146,
+        "sampling": false
+      },
+      "metrics": {
+        "header": "GEO2CFD v0.1.0 TERRAIN UNITS=m",
+        "file_bytes": 107384,
+        "triangles": 2146,
+        "nan_or_inf_triangles": 0,
+        "degenerate_triangles": 0,
+        "downward_triangles": 0,
+        "bad_stored_normals": 0,
+        "nonmanifold_edges": 0,
+        "winding_mismatch_edges": 0,
+        "boundary_edges": 132,
+        "boundary_loops": 1,
+        "non_deg2_boundary_vertices": 0,
+        "xy_overlap_triangles": 0,
+        "bbox_min_m": [
+          -549.1288,
+          -425.6288,
+          0.0
+        ],
+        "bbox_max_m": [
+          560.8712,
+          444.3712,
+          123.0846
+        ]
+      },
+      "tolerances": {
+        "degenerate_area_m2": 0.0001,
+        "normal_dot_min": 0.99,
+        "normal_len_tol": 0.01
+      },
+      "findings": []
+    },
+    {
+      "check": "buildings_stl_structure_and_quality",
+      "category": "geometry_validity",
+      "status": "PASS",
+      "required_for_full": true,
+      "coverage": {
+        "tested": 38544,
+        "total": 38544,
+        "sampling": false
+      },
+      "metrics": {
+        "header": "GEO2CFD v0.1.0 EMBEDDED_SOLIDS UNITS=m",
+        "file_bytes": 1927284,
+        "triangles": 38544,
+        "nan_or_inf_triangles": 0,
+        "degenerate_triangles": 0,
+        "bad_stored_normals": 0,
+        "ar_gt_limit_tris": 542,
+        "min_angle_lt_limit_tris": 1617,
+        "bad_quality_union_tris": 1617,
+        "max_ar": 55366.641,
+        "min_angle_deg": 0.001,
+        "min_edge_len_m": 0.000538,
+        "min_area_m2": 3.200244927188191e-05,
+        "bbox_min_m": [
+          -548.875,
+          -425.375,
+          -1.8674
+        ],
+        "bbox_max_m": [
+          560.625,
+          444.125,
+          327.633
+        ]
+      },
+      "tolerances": {
+        "degenerate_area_m2": 1e-06,
+        "ar_limit": 200.0,
+        "min_angle_deg": 1.0,
+        "normal_dot_min": 0.99,
+        "normal_len_tol": 0.01
+      },
+      "findings": []
+    },
+    {
+      "check": "buildings_closed_shell_topology",
+      "category": "geometry_validity",
+      "status": "PASS",
+      "required_for_full": true,
+      "coverage": {
+        "tested": 38544,
+        "total": 38544,
+        "sampling": false
+      },
+      "metrics": {
+        "triangles": 38544,
+        "unique_vertices": 19644,
+        "unique_undirected_edges": 57816,
+        "duplicate_faces": 0,
+        "self_edges": 0,
+        "boundary_edges": 0,
+        "nonmanifold_edges": 0,
+        "winding_mismatch_edges": 0,
+        "vertex_link_pinch_vertices": 0,
+        "connected_shells": 217,
+        "negative_volume_shells": 0,
+        "zero_volume_shells": 0,
+        "min_shell_volume_m3": 64.746266,
+        "total_signed_volume_m3": 17278266.595022,
+        "is_watertight": true,
+        "is_winding_consistent": true
+      },
+      "tolerances": {},
+      "findings": []
+    },
+    {
+      "check": "buildings_self_intersection",
+      "category": "geometry_validity",
+      "status": "PASS",
+      "required_for_full": true,
+      "coverage": {
+        "tested": 38544,
+        "total": 38544,
+        "sampling": false
+      },
+      "metrics": {
+        "triangles": 38544,
+        "candidate_aabb_pairs": 383276,
+        "exact_pairs_evaluated": 8,
+        "intersecting_pairs": 0,
+        "sample_intersecting_pairs": []
+      },
+      "tolerances": {
+        "eps": 1e-08
+      },
+      "findings": []
+    },
+    {
+      "check": "buildings_trimesh_crosscheck",
+      "category": "geometry_validity",
+      "status": "PASS",
+      "required_for_full": false,
+      "coverage": {
+        "tested": 38544,
+        "total": 38544,
+        "sampling": false
+      },
+      "metrics": {
+        "faces": 38544,
+        "vertices": 19644,
+        "connected_shells": 217,
+        "is_watertight": true,
+        "is_winding_consistent": true,
+        "is_volume": true,
+        "volume_m3": 17278266.595022
+      },
+      "tolerances": {},
+      "findings": []
+    },
+    {
+      "check": "buildings_role_sidecar",
+      "category": "geometry_validity",
+      "status": "PASS",
+      "required_for_full": true,
+      "coverage": {
+        "tested": 38544,
+        "total": 38544,
+        "sampling": false
+      },
+      "metrics": {
+        "triangles": 38544,
+        "invalid_role_codes": 0,
+        "normal_role_mismatches": 0,
+        "role_counts": {
+          "foundation_bottom": 4257,
+          "facade": 29054,
+          "roof": 4745,
+          "soffit": 488
+        }
+      },
+      "tolerances": {},
+      "findings": []
+    },
+    {
+      "check": "buildings_catalog_byte_spans_and_volumes",
+      "category": "geometry_validity",
+      "status": "PASS",
+      "required_for_full": true,
+      "coverage": {
+        "tested": 203,
+        "total": 203,
+        "sampling": false
+      },
+      "metrics": {
+        "total_groups": 203,
+        "duplicate_group_ids": 0,
+        "oob_spans": 0,
+        "overlapping_triangles": 0,
+        "uncovered_triangles": 0,
+        "role_span_mismatches": 0,
+        "sha256_mismatches": 0,
+        "per_group_volume_mismatches": 0,
+        "planar_reference_volume_mismatches": 0,
+        "max_per_group_rel_vol_err": 0.0,
+        "global_stl_volume_m3": 17278266.595,
+        "sum_group_volume_m3": 17278266.595,
+        "global_volume_diff_m3": 0.0
+      },
+      "tolerances": {
+        "abs_vol_tol_m3": 0.05,
+        "rel_vol_tol": 0.0001
+      },
+      "findings": []
+    },
+    {
+      "check": "buildings_grounding_exact_overlay",
+      "category": "geometry_validity",
+      "status": "PASS",
+      "required_for_full": true,
+      "coverage": {
+        "tested": 4745,
+        "total": 4745,
+        "sampling": false
+      },
+      "metrics": {
+        "downward_triangles_total": 4745,
+        "grounded_bottom_triangles": 4257,
+        "floating_bottom_triangles": 0,
+        "soffit_bottom_triangles": 488,
+        "terrain_piercing_bottom_triangles": 0,
+        "out_of_terrain_bottom_triangles": 0,
+        "role_position_mismatches": 0,
+        "requested_embedding_depth_m": 4.0,
+        "min_acceptable_embedding_depth_m": 2.5,
+        "measured_min_embed_m": 3.98382,
+        "measured_min_soffit_clearance_m": 2.35087,
+        "worst_pierce_depth_m": 0.0
+      },
+      "tolerances": {
+        "min_acceptable_embed_m": 2.5,
+        "uncovered_area_tol_m2": 0.0001
+      },
+      "findings": []
+    },
+    {
+      "check": "catalog_footprint_grounding_exact",
+      "category": "geometry_validity",
+      "status": "PASS",
+      "required_for_full": false,
+      "coverage": {
+        "tested": 203,
+        "total": 203,
+        "sampling": false
+      },
+      "metrics": {
+        "total_groups": 203,
+        "floating_groups": 0,
+        "out_of_terrain_groups": 0,
+        "measured_min_group_embed_m": 4.0
+      },
+      "tolerances": {
+        "min_acceptable_embed_m": 2.5
+      },
+      "findings": []
+    },
+    {
+      "check": "above_ground_features_exact",
+      "category": "geometry_validity",
+      "status": "PASS",
+      "required_for_full": true,
+      "coverage": {
+        "tested": 15956,
+        "total": 15956,
+        "sampling": false
+      },
+      "metrics": {
+        "vertices": 14919,
+        "segments": 15956,
+        "total_length_m": 184431.7043,
+        "underground_length_m": 0.0,
+        "underground_segments": 0,
+        "out_of_terrain_segments": 0,
+        "uncovered_length_m": 0.0,
+        "min_clearance_above_terrain_m": -1e-06,
+        "min_segment_len_m": 0.008015,
+        "short_sliver_violations": 0,
+        "perimeter_violations": 0
+      },
+      "tolerances": {
+        "clearance_tol_m": 0.002,
+        "min_segment_len_m": 0.0
+      },
+      "findings": []
+    },
+    {
+      "check": "solver_acceptance_evidence",
+      "category": "solver_acceptance",
+      "status": "NOT_APPLICABLE",
+      "required_for_full": false,
+      "coverage": {
+        "tested": 0,
+        "total": 0,
+        "sampling": false
+      },
+      "metrics": {},
+      "tolerances": {},
+      "findings": [
+        "No downstream solver mesh-generation acceptance evidence attached."
+      ]
+    }
+  ]
+}

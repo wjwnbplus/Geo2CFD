@@ -246,3 +246,59 @@ def test_urban_explicit_vs_regional_enclosed_elevated_void_policy() -> None:
         c.operation == "enclosed_void_filled" and c.changes_physical_connectivity is True
         for c in reg_res.geometry_changes
     )
+
+
+def test_sealed_internal_cavity_bfs_and_folded_hairpin_guard(tmp_path: pathlib.Path) -> None:
+    """Real-world regressions from Manhattan & Hong Kong: sealed internal air bubble & 0.05-deg folded hairpin."""
+    terrain, t_contract = build_flat_terrain(Extent2D(0, 0, 200, 200), resolution_m=20.0)
+
+    # 1. Sealed internal cavity: solid outer ring z=-4..60 surrounding an inner square with TWO disjoint slabs
+    #    z=-4..15 and z=40..60 -> creates a 100% sealed hollow room z=15..40 unreachable from exterior air!
+    outer_ring = Polygon([(40, 40), (100, 40), (100, 100), (40, 100)], holes=[[(60, 60), (80, 60), (80, 80), (60, 80)]])
+    inner_sq = box(60, 60, 80, 80)
+    members_cav = [
+        {"src_id": "wall_ring", "source": "osm_part", "geom": outer_ring, "height_m": 60.0, "is_part": True},
+        {"src_id": "inner_base", "source": "osm_part", "geom": inner_sq, "height_m": 15.0, "is_part": True},
+        {"src_id": "inner_cap", "source": "osm_part", "geom": inner_sq, "height_m": 60.0, "min_height_m": 40.0, "is_part": True},
+    ]
+    res_cav = build_stepped_shell_group(
+        "g_sealed_cavity",
+        members_cav,
+        terrain,
+        repair_policy=GeometryRepairPolicy.urban_explicit(),
+    )
+    assert res_cav.ok and res_cav.artifact is not None
+    assert any(
+        c.operation == "sealed_internal_cavity_filled" and c.changes_physical_connectivity is False
+        for c in res_cav.geometry_changes
+    )
+    out_cav = tmp_path / "cavity_out"
+    write_canonical_artifact_bundle(out_cav, groups=[res_cav.artifact], terrain_surface=terrain, terrain_contract=t_contract)
+    rep_cav = verify_artifact_directory(out_cav, level=VerificationLevel.FULL, check_trimesh=True)
+    assert rep_cav.assessments[AssessmentCategory.GEOMETRY_VALIDITY] == VerificationStatus.PASS
+
+    # 2. Razor-sharp folded hairpin slit (~0.18 deg) quantized on 1/64 m grid:
+    #    MUST be rejected (quarantined) rather than silently emitted as a self-intersecting STL!
+    hairpin_poly = Polygon([(40.0, 40.0), (80.0, 40.0), (80.0, 80.0), (40.0, 80.0), (40.0, 60.0625), (60.0, 60.03125), (40.0, 60.0)])
+    members_hp = [{"src_id": "hp1", "source": "osm", "geom": hairpin_poly, "height_m": 30.0}]
+    res_hp_strict = build_stepped_shell_group(
+        "g_hairpin_strict",
+        members_hp,
+        terrain,
+        repair_policy=GeometryRepairPolicy.urban_explicit(),
+    )
+    assert res_hp_strict.ok is False and "folded_hairpin" in str(res_hp_strict.error)
+
+    # A tiny 0.20 m boundary needle is cleanly simplified & recovered under regional policy and passes verify --full!
+    small_spike = Polygon([(40.0, 40.0), (80.0, 40.0), (80.0, 80.0), (40.0, 80.0), (40.0, 60.03125), (40.20, 60.015625), (40.0, 60.0)])
+    res_hp_reg = build_stepped_shell_group(
+        "g_small_spike",
+        [{"src_id": "hp2", "source": "osm", "geom": small_spike, "height_m": 30.0}],
+        terrain,
+        repair_policy=GeometryRepairPolicy.regional(),
+    )
+    assert res_hp_reg.ok and res_hp_reg.artifact is not None
+    out_hp = tmp_path / "hairpin_out"
+    write_canonical_artifact_bundle(out_hp, groups=[res_hp_reg.artifact], terrain_surface=terrain, terrain_contract=t_contract)
+    rep_hp = verify_artifact_directory(out_hp, level=VerificationLevel.FULL, check_trimesh=True)
+    assert rep_hp.assessments[AssessmentCategory.GEOMETRY_VALIDITY] == VerificationStatus.PASS

@@ -220,7 +220,7 @@ def verify_artifact_directory(
     check_trimesh: bool = False,
     check_self_intersection: bool = True,
     quick_sample_limit: int = 2000,
-    max_self_intersection_tris: int = 250_000,
+    max_self_intersection_tris: int = 1_000_000,
 ) -> VerificationReport:
     """Run independent verification on a Geo2CFD canonical artifact directory."""
     t0 = time.perf_counter()

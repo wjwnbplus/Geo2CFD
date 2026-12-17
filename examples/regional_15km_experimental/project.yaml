@@ -1,0 +1,41 @@
+# Geo2CFD v0.1.0 — Experimental Regional Showcase (15 km x 15 km, Overture Maps Cloud Parquet)
+#
+# Status: EXPERIMENTAL (opt-in regional thinning + residual-only Macdonald morphological roughness).
+# Uses Overture Maps STAC/S3 range requests (avoiding public Overpass crawling on >10 km domains).
+# Public characterization: "Residual-only morphological roughness with explicit/removed building
+# inventory separation." Drag equivalence to full explicit CFD requires aerodynamic validation.
+name: regional_15km_experimental
+profile: regional
+output_dir: output
+
+aoi:
+  lon_min: 114.2200
+  lat_min: 22.5400
+  lon_max: 114.3700
+  lat_max: 22.6800
+  acquisition_halo_m: 200.0
+  boundary_clip_policy: clip_to_delivered_inset
+
+coordinates:
+  horizontal_crs: auto
+  origin: domain_center
+  vertical_offset_m: 0.0
+
+terrain:
+  mode: flat
+  constant_elevation_m: 0.0
+  resolution_m: 50.0
+  ground_reference_method: constant
+
+fetch:
+  overpass_enabled: false
+  overture_enabled: true
+  overture_fetch_parts: false
+  copernicus_dsm_enabled: false
+  cache_dir: cache
+
+heights:
+  unresolved_policy: configured_prior
+  min_height_m: 3.0
+  height_plausibility_max_m: 700.0
+  floor_height_profile: global_default_v01

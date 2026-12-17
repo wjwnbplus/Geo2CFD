@@ -1,0 +1,51 @@
+# Geo2CFD v0.1.0 — Terrain Suitability Guardrail Showcase: Hong Kong Central–Admiralty
+#
+# IMPORTANT TERRAIN SUITABILITY NOTICE (Astra Audit §1.1 & §9):
+#   This showcase deliberately combines OSM explicit buildings with Copernicus GLO-30 DSM
+#   under `experimental_dsm_override: true` to demonstrate how Geo2CFD separates geometric
+#   validity (watertight stepped shells, exact grounding, zero self-intersections) from
+#   terrain suitability (`terrain_suitability: INCONCLUSIVE / unvalidated`).
+#   Note also that Hong Kong Lands Department's 5 m public DTM explicitly documents that
+#   it can retain elevated roads, bridges, and vegetation (+/- 5 m accuracy), so it cannot
+#   automatically serve as bare-earth ground truth either.
+name: hongkong_central_admiralty
+profile: regional
+output_dir: output
+
+aoi:
+  lon_min: 114.1560
+  lat_min: 22.2755
+  lon_max: 114.1665
+  lat_max: 22.2830
+  acquisition_halo_m: 150.0
+  boundary_clip_policy: preserve_intersecting_groups
+
+coordinates:
+  horizontal_crs: auto
+  origin: domain_center
+  vertical_offset_m: 0.0
+
+terrain:
+  mode: dsm
+  resolution_m: 30.0
+  elevation_units: m
+  vertical_reference:
+    kind: orthometric
+    crs: EPSG:3855
+  nodata_policy: error
+  experimental_dsm_override: true
+  ground_reference_method: sample_median
+  pit_repair:
+    enabled: false
+
+fetch:
+  overpass_enabled: true
+  overture_enabled: false
+  copernicus_dsm_enabled: true
+  cache_dir: cache
+
+heights:
+  unresolved_policy: configured_prior
+  min_height_m: 3.0
+  height_plausibility_max_m: 600.0
+  floor_height_profile: global_default_v01

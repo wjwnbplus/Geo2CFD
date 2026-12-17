@@ -1,0 +1,20 @@
+{
+  "showcase": "futian_cbd_public",
+  "recipe": "examples/futian_cbd_public/project.yaml",
+  "groups_built": 46,
+  "groups_quarantined": 1,
+  "total_triangles": 6464,
+  "build_elapsed_s": 0.53,
+  "verify_elapsed_s": 1.0219,
+  "assessments": {
+    "geometry_validity": "PASS",
+    "terrain_suitability": "PASS",
+    "input_completeness": "PASS",
+    "modeling_fidelity": "PASS",
+    "solver_acceptance": "NOT_APPLICABLE"
+  },
+  "terrain_mode": "flat",
+  "terrain_suitability": "flat_idealized",
+  "geometry_changes_count": 2,
+  "total_elapsed_s": 1.56
+}

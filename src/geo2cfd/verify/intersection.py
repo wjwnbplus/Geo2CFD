@@ -254,11 +254,14 @@ def verify_self_intersections(
     topo: MeshTopology,
     *,
     check_name: str = "buildings_self_intersection",
-    max_triangles_exhaustive: int = 250_000,
+    max_triangles_exhaustive: int = 1_000_000,
     max_reported_pairs: int = 20,
     eps: float = 1e-8,
 ) -> CheckResult:
-    """Exhaustive 3D AABB sweep-and-prune + exact adjacency-aware triangle intersection check."""
+    """Exhaustive 3D AABB broad-phase (GEOS STRtree XY + vectorized Z) + exact 3D triangle intersection check."""
+    import shapely
+    from shapely.strtree import STRtree
+
     faces = topo.faces
     verts = topo.unique_vertices_f64
     n_tris = len(faces)
@@ -268,7 +271,7 @@ def verify_self_intersections(
             category=AssessmentCategory.GEOMETRY_VALIDITY,
             status=VerificationStatus.PASS,
             coverage=CoverageInfo(tested=n_tris, total=n_tris, sampling=False),
-            metrics={"triangles": n_tris, "candidate_pairs": 0, "intersecting_pairs": 0},
+            metrics={"triangles": n_tris, "candidate_aabb_pairs": 0, "intersecting_pairs": 0},
         )
 
     if n_tris > max_triangles_exhaustive:
@@ -289,53 +292,168 @@ def verify_self_intersections(
     bmin = tri_verts.min(axis=1) - eps
     bmax = tri_verts.max(axis=1) + eps
 
-    # Choose widest span axis for sweep-and-prune
-    spans = bmax.max(axis=0) - bmin.min(axis=0)
-    axis = int(np.argmax(spans))
-    other = [a for a in (0, 1, 2) if a != axis]
-    a1, a2 = other[0], other[1]
+    # Exact C++ R-tree broad phase in XY followed by vectorized Z-AABB filter (zero false negatives!)
+    xy_boxes = shapely.box(bmin[:, 0], bmin[:, 1], bmax[:, 0], bmax[:, 1])
+    tree = STRtree(xy_boxes)
+    pairs = tree.query(xy_boxes, predicate="intersects")
 
-    order = np.argsort(bmin[:, axis], kind="mergesort")
-    s_min0 = bmin[order, axis]
-    s_max0 = bmax[order, axis]
-    s_min1 = bmin[order, a1]
-    s_max1 = bmax[order, a1]
-    s_min2 = bmin[order, a2]
-    s_max2 = bmax[order, a2]
+    if pairs.shape[1] == 0:
+        return CheckResult(
+            check=check_name,
+            category=AssessmentCategory.GEOMETRY_VALIDITY,
+            status=VerificationStatus.PASS,
+            coverage=CoverageInfo(tested=n_tris, total=n_tris, sampling=False),
+            metrics={"triangles": n_tris, "candidate_aabb_pairs": 0, "intersecting_pairs": 0, "sample_intersecting_pairs": []},
+            tolerances={"eps": eps},
+        )
 
-    candidate_pairs = 0
+    p0 = pairs[0]
+    p1 = pairs[1]
+    keep = (p0 < p1) & (bmin[p0, 2] <= bmax[p1, 2]) & (bmax[p0, 2] >= bmin[p1, 2])
+    c_i = p0[keep]
+    c_j = p1[keep]
+    candidate_pairs = int(len(c_i))
+
+    # Fast vectorized elimination for non-coplanar adjacent triangles sharing 2 vertices (the ~85% common case!)
+    # If two triangles share 2 vertices AND |dot(n1_u, n2_u)| < 1 - 1e-6, they CANNOT intersect except on the shared edge!
+    e1 = tri_verts[:, 1, :] - tri_verts[:, 0, :]
+    e2 = tri_verts[:, 2, :] - tri_verts[:, 0, :]
+    nrm = np.cross(e1, e2)
+    nlen = np.linalg.norm(nrm, axis=1, keepdims=True)
+    n_u = nrm / np.where(nlen > 1e-12, nlen, 1.0)
+
+    # Count shared vertex IDs vectorized: (K, 3, 1) == (K, 1, 3) -> sum -> (K,)
+    fi = faces[c_i]
+    fj = faces[c_j]
+    n_shared = np.sum(fi[:, :, None] == fj[:, None, :], axis=(1, 2))
+    ndot = np.einsum("ij,ij->i", n_u[c_i], n_u[c_j])
+    ndot_abs = np.abs(ndot)
+
+    # 1. Skip duplicate faces (n_shared == 3) and valid non-coplanar edge-adjacent pairs
+    need_exact = ~((n_shared == 3) | ((n_shared == 2) & (ndot_abs < 1.0 - 1e-6)))
+
+    # 2. Exact vectorized coplanar edge-adjacent test: consistent opposite shared-edge winding
+    #    with parallel same-sign normals (dot > 1 - 1e-6) mathematically guarantees opposite half-planes.
+    copl2 = need_exact & (n_shared == 2) & (ndot > 1.0 - 1e-6)
+    if np.any(copl2):
+        idx2 = np.nonzero(copl2)[0]
+        a, b = fi[idx2], fj[idx2]
+        opp = np.zeros(len(idx2), dtype=bool)
+        for k in range(3):
+            kn = (k + 1) % 3
+            for m in range(3):
+                mn = (m + 1) % 3
+                opp |= (a[:, k] == b[:, mn]) & (a[:, kn] == b[:, m])
+        need_exact[idx2[opp]] = False
+
+    # 3. Exact vectorized half-space separation for 0- and 1-shared-vertex pairs
+    for k_sh in (0, 1):
+        m_sh = need_exact & (n_shared == k_sh)
+        if not np.any(m_sh):
+            continue
+        idx = np.nonzero(m_sh)[0]
+        oi, oj = c_i[idx], c_j[idx]
+        d2 = np.einsum("ijk,ik->ij", tri_verts[oj] - tri_verts[oi, 0:1, :], n_u[oi])
+        d1 = np.einsum("ijk,ik->ij", tri_verts[oi] - tri_verts[oj, 0:1, :], n_u[oj])
+        if k_sh == 0:
+            sep = (
+                np.all(d2 > eps, axis=1)
+                | np.all(d2 < -eps, axis=1)
+                | np.all(d1 > eps, axis=1)
+                | np.all(d1 < -eps, axis=1)
+            )
+        else:
+            # 2 non-shared vertices strictly on same side of opposite plane => intersection is ONLY {v_shared}
+            sep = (
+                (np.sum(d2 > eps, axis=1) == 2)
+                | (np.sum(d2 < -eps, axis=1) == 2)
+                | (np.sum(d1 > eps, axis=1) == 2)
+                | (np.sum(d1 < -eps, axis=1) == 2)
+            )
+        need_exact[idx[sep]] = False
+
+    # 4. Exact vectorized Möller (1997) intersection-line interval test for remaining non-coplanar pairs
+    non_copl = need_exact & (ndot_abs < 1.0 - 1e-6)
+    if np.any(non_copl):
+        idx = np.nonzero(non_copl)[0]
+        oi, oj = c_i[idx], c_j[idx]
+        ti, tj = tri_verts[oi], tri_verts[oj]
+        dir_l = np.cross(n_u[oi], n_u[oj])
+        dir_l /= np.maximum(np.linalg.norm(dir_l, axis=1, keepdims=True), 1e-15)
+        di = np.einsum("ijk,ik->ij", ti - tj[:, 0:1, :], n_u[oj])
+        dj = np.einsum("ijk,ik->ij", tj - ti[:, 0:1, :], n_u[oi])
+        pi = np.einsum("ijk,ik->ij", ti, dir_l)
+        pj = np.einsum("ijk,ik->ij", tj, dir_l)
+
+        def _plane_cut_interval(p_v: np.ndarray, d_v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            lo = np.full(len(p_v), np.inf, dtype=np.float64)
+            hi = np.full(len(p_v), -np.inf, dtype=np.float64)
+            on_p = np.abs(d_v) <= eps
+            for k in range(3):
+                lo = np.where(on_p[:, k], np.minimum(lo, p_v[:, k]), lo)
+                hi = np.where(on_p[:, k], np.maximum(hi, p_v[:, k]), hi)
+            for a, b in ((0, 1), (1, 2), (2, 0)):
+                cross = (d_v[:, a] * d_v[:, b]) < 0.0
+                denom = np.where(cross, d_v[:, a] - d_v[:, b], 1.0)
+                t = np.where(cross, p_v[:, a] + (p_v[:, b] - p_v[:, a]) * (d_v[:, a] / denom), 0.0)
+                lo = np.where(cross, np.minimum(lo, t), lo)
+                hi = np.where(cross, np.maximum(hi, t), hi)
+            return lo, hi
+
+        loi, hii = _plane_cut_interval(pi, di)
+        loj, hij = _plane_cut_interval(pj, dj)
+        sh1 = n_shared[idx] == 1
+        disj = (hii < loj - eps) | (hij < loi - eps) | (sh1 & ((hii <= loj + eps) | (hij <= loi + eps)))
+        need_exact[idx[disj]] = False
+
+    # 5. Exact vectorized 2D Separating Axis Theorem (SAT) for remaining coplanar 0- and 1-shared-vertex pairs
+    copl01 = need_exact & (ndot_abs >= 1.0 - 1e-6) & ((n_shared == 0) | (n_shared == 1))
+    if np.any(copl01):
+        idx = np.nonzero(copl01)[0]
+        oi, oj = c_i[idx], c_j[idx]
+        ti, tj = tri_verts[oi], tri_verts[oj]
+        # Drop dominant normal component per pair to project faithfully into 2D
+        drop = np.argmax(np.abs(n_u[oi]), axis=1)
+        ax0 = np.where(drop == 0, 1, 0)
+        ax1 = np.where(drop == 2, 1, 2)
+        rows_ar = np.arange(len(idx))[:, None]
+        ai = np.stack([ti[rows_ar, np.arange(3), ax0[:, None]], ti[rows_ar, np.arange(3), ax1[:, None]]], axis=-1)
+        bj = np.stack([tj[rows_ar, np.arange(3), ax0[:, None]], tj[rows_ar, np.arange(3), ax1[:, None]]], axis=-1)
+
+        # Ensure both 2D triangles are CCW
+        det_a = (ai[:, 1, 0] - ai[:, 0, 0]) * (ai[:, 2, 1] - ai[:, 0, 1]) - (ai[:, 1, 1] - ai[:, 0, 1]) * (ai[:, 2, 0] - ai[:, 0, 0])
+        ai = np.where(det_a[:, None, None] < 0.0, ai[:, [0, 2, 1], :], ai)
+        det_b = (bj[:, 1, 0] - bj[:, 0, 0]) * (bj[:, 2, 1] - bj[:, 0, 1]) - (bj[:, 1, 1] - bj[:, 0, 1]) * (bj[:, 2, 0] - bj[:, 0, 0])
+        bj = np.where(det_b[:, None, None] < 0.0, bj[:, [0, 2, 1], :], bj)
+
+        sh0 = n_shared[idx] == 0
+        sh1 = n_shared[idx] == 1
+        separated = np.zeros(len(idx), dtype=bool)
+        for src_tri, dst_tri in ((ai, bj), (bj, ai)):
+            for k in range(3):
+                kn = (k + 1) % 3
+                ex = src_tri[:, kn, 0] - src_tri[:, k, 0]
+                ey = src_tri[:, kn, 1] - src_tri[:, k, 1]
+                elen = np.maximum(np.hypot(ex, ey), 1e-15)
+                # Signed perpendicular distance of dst_tri's 3 vertices to CCW edge (positive = inside src_tri)
+                sd = (ex[:, None] * (dst_tri[:, :, 1] - src_tri[:, k : k + 1, 1]) - ey[:, None] * (dst_tri[:, :, 0] - src_tri[:, k : k + 1, 0])) / elen[:, None]
+                # For 0-shared: all 3 strictly outside (< -eps).
+                # For 1-shared: 2 vertices strictly outside (< -eps) and 3rd <= +eps => touches ONLY at shared vertex!
+                separated |= sh0 & np.all(sd < -eps, axis=1)
+                separated |= sh1 & (np.sum(sd < -eps, axis=1) >= 2) & np.all(sd <= eps, axis=1)
+        need_exact[idx[separated]] = False
+
+    exact_indices = np.nonzero(need_exact)[0]
     intersecting_pairs = 0
     sample_pairs: list[list[int]] = []
 
-    for i_pos in range(n_tris - 1):
-        max0_i = s_max0[i_pos]
-        # Binary search right end of active interval on primary axis
-        hi = int(np.searchsorted(s_min0, max0_i, side="right"))
-        if hi <= i_pos + 1:
-            continue
-
-        # Vectorized filter on the other 2 axes
-        j_slice = slice(i_pos + 1, hi)
-        mask = (
-            (s_min1[j_slice] <= s_max1[i_pos])
-            & (s_max1[j_slice] >= s_min1[i_pos])
-            & (s_min2[j_slice] <= s_max2[i_pos])
-            & (s_max2[j_slice] >= s_min2[i_pos])
-        )
-        hits = np.nonzero(mask)[0]
-        if len(hits) == 0:
-            continue
-
-        ti = int(order[i_pos])
-        t1 = tri_verts[ti]
-        f1 = faces[ti]
-        for off in hits:
-            tj = int(order[i_pos + 1 + int(off)])
-            candidate_pairs += 1
-            if _triangle_pair_intersects_3d(t1, tri_verts[tj], f1, faces[tj], eps=eps):
-                intersecting_pairs += 1
-                if len(sample_pairs) < max_reported_pairs:
-                    sample_pairs.append([min(ti, tj), max(ti, tj)])
+    for pos in exact_indices:
+        ti = int(c_i[int(pos)])
+        tj = int(c_j[int(pos)])
+        if _triangle_pair_intersects_3d(tri_verts[ti], tri_verts[tj], faces[ti], faces[tj], eps=eps):
+            intersecting_pairs += 1
+            if len(sample_pairs) < max_reported_pairs:
+                sample_pairs.append([ti, tj])
 
     passed = intersecting_pairs == 0
     findings: list[str] = []
@@ -353,6 +471,7 @@ def verify_self_intersections(
         metrics={
             "triangles": n_tris,
             "candidate_aabb_pairs": candidate_pairs,
+            "exact_pairs_evaluated": int(len(exact_indices)),
             "intersecting_pairs": intersecting_pairs,
             "sample_intersecting_pairs": sample_pairs,
         },

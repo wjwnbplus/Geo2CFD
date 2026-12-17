@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use Geo2CFD in academic or engineering work, please cite it using the metadata below."
+title: "Geo2CFD: Open geodata to verified watertight building shells and terrain-aware CFD geometry"
+version: "0.1.0"
+date-released: "2026-12-17"
+repository-code: "https://github.com/wjwnbplus/Geo2CFD"
+license: MIT
+type: software
+abstract: >-
+  Geo2CFD is an open-source, solver-independent Python toolkit and CLI that transforms open
+  geodata (OpenStreetMap, Overture Maps, and user-supplied bare-earth DTMs) into quantized,
+  topology-verified watertight 2.5D stepped building shells, terrain-consistent grounding,
+  above-ground feature lines, and auditable geometry-transformation ledgers from neighborhood
+  to regional scales.
+keywords:
+  - computational fluid dynamics
+  - urban physics
+  - urban wind modeling
+  - watertight geometry
+  - openstreetmap
+  - overture maps
+  - digital terrain model
+  - stl
+authors:
+  - name: "Geo2CFD Contributors"

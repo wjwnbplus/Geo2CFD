@@ -1,0 +1,20 @@
+{
+  "showcase": "manhattan_midtown",
+  "recipe": "examples/manhattan_midtown/project.yaml",
+  "groups_built": 79,
+  "groups_quarantined": 2,
+  "total_triangles": 34448,
+  "build_elapsed_s": 5.029,
+  "verify_elapsed_s": 2.2473,
+  "assessments": {
+    "geometry_validity": "PASS",
+    "terrain_suitability": "PASS",
+    "input_completeness": "PASS",
+    "modeling_fidelity": "PASS",
+    "solver_acceptance": "NOT_APPLICABLE"
+  },
+  "terrain_mode": "flat",
+  "terrain_suitability": "flat_idealized",
+  "geometry_changes_count": 91,
+  "total_elapsed_s": 7.28
+}

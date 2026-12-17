@@ -1,0 +1,60 @@
+# Geo2CFD v0.1.0 — Advanced Regional Reference Recipe: Shenzhen 90 km x 52 km Metropolitan Domain
+#
+# WARNING — RESOURCE REQUIREMENTS & DATA LICENSING:
+#   - Domain: 90 km x 52 km (~570k building groups, ~17M full triangles / ~3.9M thinned triangles).
+#   - Recommended hardware: >= 32 GB RAM, 8+ CPU cores, >= 10 GB free disk.
+#   - Do NOT fetch a 90 km metropolitan domain via public Overpass API; supply a local OSM PBF
+#     or pre-extracted regional snapshot + local Overture GeoParquet + local bare-earth DTM.
+#   - FABDEM V1-2 is licensed CC BY-NC-SA 4.0 (non-commercial). Check license compatibility before
+#     redistributing any derived fused catalog (see DATA_LICENSES.md).
+name: shenzhen_90km_regional_reference
+profile: regional
+output_dir: output
+
+aoi:
+  lon_min: 113.7450
+  lat_min: 22.4050
+  lon_max: 114.6250
+  lat_max: 22.8750
+  acquisition_halo_m: 500.0
+  boundary_clip_policy: clip_to_delivered_inset
+
+coordinates:
+  horizontal_crs: EPSG:32649
+  origin: explicit
+  explicit_origin_en: [782500.0, 2480000.0]
+  vertical_offset_m: 0.0
+
+terrain:
+  mode: dtm
+  path: /path/to/local/fabdem_v1_2_shenzhen_mosaic.tif
+  resolution_m: 50.0
+  elevation_units: m
+  vertical_reference:
+    kind: orthometric
+    crs: EPSG:3855
+  nodata_policy: error
+  ground_reference_method: sample_median
+  pit_repair:
+    enabled: false
+
+inputs:
+  osm_json: /path/to/local/shenzhen_90km_osm_extract.json
+  overture_buildings: /path/to/local/shenzhen_90km_overture_buildings.parquet
+
+regional_experimental:
+  enabled: true
+  soft_triangle_target: 3950000
+  perimeter_clearance_m: 200.0
+  tile_size_m: 250.0
+  coastal_belt_m: 300.0
+  z0_land_background_m: 0.03
+  z0_water_background_m: 0.0005
+  anchors_local_xy_r_m:
+    futian_cbd: [31288.4, 15423.8, 2200.0]
+    houhai_szbay: [19819.7, 13008.3, 2200.0]
+    luohu_caiwuwei: [36895.1, 16322.0, 2200.0]
+    nanshan_hitech_south: [19862.5, 15510.1, 2200.0]
+    qianhai_cbd: [18150.0, 12650.0, 2200.0]
+    station_59493: [29200.0, 14650.0, 3000.0]
+    station_ZGSZ: [9500.0, 25300.0, 3000.0]
