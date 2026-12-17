@@ -19,8 +19,8 @@
     "worst_roof_pierce_m": 0.0,
     "min_roof_clearance_above_terrain_m": 3.3
   },
-  "build_elapsed_s": 71.512,
-  "verify_elapsed_s": 48.8784,
+  "build_elapsed_s": 68.087,
+  "verify_elapsed_s": 58.5804,
   "overall_acceptance": "PASS",
   "assessments": {
     "geometry_validity": "PASS",
@@ -36,11 +36,26 @@
     "incomplete_relations_total": 0,
     "incomplete_relations_in_domain": 0
   },
-  "total_elapsed_s": 120.47,
+  "total_elapsed_s": 126.77,
   "regional_experimental": {
     "status": "experimental",
     "characterization": "Residual-only morphological roughness with explicit/removed building inventory separation.",
     "model_variant": "macdonald_1998_grimmond_oke_residual_v01",
+    "macdonald_params": {
+      "alpha": 4.43,
+      "beta": 1.0,
+      "cd": 1.2,
+      "kappa": 0.41,
+      "lambda_p_clip": 0.9,
+      "lambda_f_clip": 0.35,
+      "d_ratio_clip": 0.92,
+      "free_area_min_frac": 0.25,
+      "use_total_land_area_denom": false,
+      "z0_land_background_m": 0.03,
+      "z0_water_background_m": 0.0005,
+      "z0_policy_cap_m": null,
+      "tile_size_m": 250.0
+    },
     "direction_convention": {
       "sector_azimuths_deg": [
         0.0,
@@ -82,13 +97,18 @@
       "full_groups": 26377,
       "retained_groups": 7470,
       "removed_groups": 18907,
+      "duplicate_ids_full": 0,
+      "duplicate_ids_retained": 0,
+      "duplicate_ids_removed": 0,
       "overlap_groups": 0,
       "missing_groups": 0,
       "extra_groups": 0,
+      "attribute_mismatches": 0,
       "retained_oob_spans": 0,
       "retained_overlapping_triangles": 0,
       "retained_uncovered_triangles": 0,
       "retained_byte_mismatches": 0,
+      "retained_role_mismatches": 0,
       "perimeter_clearance_violations": 0,
       "zero_removed_roughness_violations": 0
     }

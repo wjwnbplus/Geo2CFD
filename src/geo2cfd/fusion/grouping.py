@@ -57,6 +57,7 @@ def build_group_plans(
         gc = orig_g.intersection(clip_box)
         if not gc.is_valid:
             gc = make_valid(gc)
+        ps_all = extract_polygons(gc, min_area=1e-6)
         ps = extract_polygons(gc, min_area=4.0)
         if not ps:
             if dropped_clip_slivers is not None:
@@ -70,6 +71,19 @@ def build_group_plans(
                     }
                 )
             return
+        if len(ps_all) > len(ps) and dropped_clip_slivers is not None:
+            dropped_sliver_area = sum(float(p.area) for p in ps_all if float(p.area) < 4.0)
+            dropped_clip_slivers.append(
+                {
+                    "src_id": item.record.src_id,
+                    "source": item.record.source,
+                    "reason": "boundary_clip_partial_sliver_dropped_below_min_area_4m2",
+                    "area_before_m2": round(float(orig_g.area), 3),
+                    "area_after_clip_m2": round(float(sum(p.area for p in ps)), 4),
+                    "dropped_sliver_count": len(ps_all) - len(ps),
+                    "dropped_sliver_area_m2": round(dropped_sliver_area, 4),
+                }
+            )
         res_union = ps[0] if len(ps) == 1 else unary_union(ps)
         a_before = float(orig_g.area)
         a_after = float(res_union.area)

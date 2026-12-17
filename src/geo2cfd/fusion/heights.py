@@ -25,7 +25,11 @@ from scipy.spatial import cKDTree
 
 from geo2cfd.ingest.schema import NormalizedBuildingRecord
 from geo2cfd.ingest.units import FloorHeightModel
-from geo2cfd.policies.repair import normalize_declared_min_height
+from geo2cfd.policies.repair import (
+    DeclaredIntervalStatus,
+    classify_declared_interval,
+    normalize_declared_min_height,
+)
 from geo2cfd.policies.trust import SourceTrustPolicy
 
 
@@ -416,17 +420,27 @@ def fuse_building_heights(
     for idx, rec in enumerate(all_records):
         h_origin = rec.height_origin_source or rec.source
         origin_is_low_trust = tp.rank_of(h_origin) <= tp.low_trust_max_rank
+        raw_top_cand = rec.raw_top_height_m if rec.raw_top_height_m is not None else rec.h_exact_m
+        raw_bot_cand = rec.raw_min_height_m if rec.raw_min_height_m > 0.0 else rec.min_height_m
         # Reject flagged low-trust height anomalies from explicit Tier 1/2 (fall back to levels/donor/prior)
-        allow_explicit = (
-            rec.h_exact_m is not None
-            and rec.h_exact_m >= min_height_m
-            and not (rec.plausibility_flagged and origin_is_low_trust)
+        if rec.plausibility_flagged and origin_is_low_trust:
+            raw_top_eff: float | None = None
+        else:
+            raw_top_eff = raw_top_cand
+
+        iv_decl = classify_declared_interval(
+            raw_top_m=raw_top_eff,
+            raw_bottom_m=raw_bot_cand,
+            top_origin=rec.top_origin,
+            bottom_origin=rec.bottom_origin,
+            min_ground_building_height_m=min_height_m,
         )
-        if allow_explicit:
-            assert rec.h_exact_m is not None
+
+        if iv_decl.status in (DeclaredIntervalStatus.EXPLICIT_GROUNDED, DeclaredIntervalStatus.EXPLICIT_ELEVATED):
+            assert iv_decl.accepted_top_m is not None
             tier = "Tier1_explicit_part" if rec.is_part else "Tier2_explicit_height"
-            h_val = float(rec.h_exact_m)
-            mh = normalize_declared_min_height(rec.min_height_m, h_val)
+            h_val = float(iv_decl.accepted_top_m)
+            mh = float(iv_decl.accepted_min_height_m)
             detail_prefix = "enriched" if h_origin != rec.source else "explicit"
             prelim[idx] = ResolvedBuildingRecord(
                 record=rec,
@@ -438,7 +452,8 @@ def fuse_building_heights(
                 height_origin_source=h_origin,
             )
             if (
-                (not rec.is_part)
+                iv_decl.status == DeclaredIntervalStatus.EXPLICIT_GROUNDED
+                and (not rec.is_part)
                 and (rec.src_id not in rejected)
                 and (not rec.plausibility_flagged)
                 and (not origin_is_low_trust)
@@ -450,9 +465,34 @@ def fuse_building_heights(
                 donor_cls_l.append(rec.func_cls)
                 donor_q_l.append(1.0)
                 donor_par_l.append(rec.parent_id or rec.osm_key or rec.src_id)
+        elif iv_decl.status == DeclaredIntervalStatus.TOO_THIN_ELEVATED:
+            # Preserve explicit thin elevated top/bottom so geometry policy explicitly quarantines
+            # (urban_explicit) or grounds with audit (regional) instead of donor-inflating height.
+            assert iv_decl.raw_top_m is not None
+            tier = "Tier1_explicit_part" if rec.is_part else "Tier2_explicit_height"
+            prelim[idx] = ResolvedBuildingRecord(
+                record=rec,
+                height_m=float(iv_decl.raw_top_m),
+                min_height_m=0.0,
+                height_source_tier=tier,
+                height_source_detail=f"thin_elevated_explicit:{h_origin}",
+                height_supported=(not rec.plausibility_flagged) and (not origin_is_low_trust),
+                height_origin_source=h_origin,
+            )
+        elif iv_decl.status == DeclaredIntervalStatus.INVALID_INTERVAL:
+            prelim[idx] = ResolvedBuildingRecord(
+                record=rec,
+                height_m=float(iv_decl.raw_top_m or 0.0),
+                min_height_m=float(iv_decl.raw_min_height_m),
+                height_source_tier="Invalid_interval_quarantined",
+                height_source_detail=f"invalid_declared_vertical_interval:{iv_decl.reason}",
+                height_supported=False,
+                height_origin_source=h_origin,
+                quarantined_unresolved=True,
+            )
         elif rec.levels is not None and rec.levels >= 1.0:
             h_val = max(min_height_m, float(rec.levels) * fhm.floor_height_m(rec.func_cls))
-            mh = normalize_declared_min_height(rec.min_height_m, h_val)
+            mh = normalize_declared_min_height(raw_bot_cand, h_val)
             prelim[idx] = ResolvedBuildingRecord(
                 record=rec,
                 height_m=h_val,
@@ -470,6 +510,19 @@ def fuse_building_heights(
                 donor_cls_l.append(rec.func_cls)
                 donor_q_l.append(0.85)
                 donor_par_l.append(rec.parent_id or rec.osm_key or rec.src_id)
+        elif iv_decl.status == DeclaredIntervalStatus.TOO_LOW_GROUNDED:
+            # Explicit grounded height below min_height_m without levels: quarantine instead of
+            # silently fabricating a tall building from neighboring donors.
+            prelim[idx] = ResolvedBuildingRecord(
+                record=rec,
+                height_m=float(iv_decl.raw_top_m or 0.0),
+                min_height_m=0.0,
+                height_source_tier="Low_height_quarantined",
+                height_source_detail=f"explicit_grounded_height_below_min:{iv_decl.reason}",
+                height_supported=False,
+                height_origin_source=h_origin,
+                quarantined_unresolved=True,
+            )
 
     donor_pts = np.asarray(donor_pts_l, dtype=np.float64) if donor_pts_l else np.empty((0, 2), dtype=np.float64)
     donor_hs = np.asarray(donor_hs_l, dtype=np.float64)
@@ -515,7 +568,10 @@ def fuse_building_heights(
     for idx, rec in enumerate(all_records):
         item = prelim[idx]
         if item is not None:
-            res.resolved.append(item)
+            if item.quarantined_unresolved:
+                res.quarantined_unresolved.append(item)
+            else:
+                res.resolved.append(item)
             tier_counts[item.height_source_tier] += 1
             continue
 

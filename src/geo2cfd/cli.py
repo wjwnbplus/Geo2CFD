@@ -59,7 +59,7 @@ def verify_cmd(
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
     payload = report.to_dict()
-    text = json.dumps(payload, indent=2, ensure_ascii=False)
+    text = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False)
     if out_json is not None:
         out_json.parent.mkdir(parents=True, exist_ok=True)
         out_json.write_text(text + "\n", encoding="utf-8")

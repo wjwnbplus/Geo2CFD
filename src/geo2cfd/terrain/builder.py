@@ -98,12 +98,18 @@ def build_flat_terrain(
     *,
     resolution_m: float = 30.0,
     constant_elevation_m: float = 0.0,
+    vertical_offset_m: float = 0.0,
     water_state: np.ndarray | None = None,
     name: str = "flat_terrain",
 ) -> tuple[TerrainSurface, TerrainContract]:
-    """Build a stable, verified flat terrain surface (default v0.1.0 quickstart mode)."""
+    """Build a stable, verified flat terrain surface (default v0.1.x quickstart mode).
+
+    Applies the same ``z_local = z_world - vertical_offset_m`` vertical transform used by
+    ``build_terrain_from_raster`` so flat and raster terrain modes obey a single datum contract.
+    """
     nx, ny, _, _, x_arr, y_arr, _ = make_exact_affine_grid(extent_local, resolution_m)
-    z_grid = np.full((ny, nx), float(constant_elevation_m), dtype=np.float32)
+    z_local = float(constant_elevation_m) - float(vertical_offset_m)
+    z_grid = np.full((ny, nx), z_local, dtype=np.float32)
     surf = TerrainSurface(x_arr, y_arr, z_grid, water_state=water_state, name=name)
     contract = TerrainContract(
         mode=TerrainMode.FLAT,
@@ -113,7 +119,10 @@ def build_flat_terrain(
         experimental_dsm_override=False,
         ground_reference_method=GroundReferenceMethod.CONSTANT,
         content_sha256=surf.content_sha256,
-        notes=f"Idealized constant-elevation terrain at z = {constant_elevation_m:.3f} m.",
+        notes=(
+            f"Idealized constant-elevation terrain at z_world = {constant_elevation_m:.3f} m "
+            f"(vertical_offset_m = {vertical_offset_m:.3f} m, z_local = {z_local:.3f} m)."
+        ),
     )
     return surf, contract
 
@@ -311,6 +320,7 @@ def build_terrain_from_raster(
         "affine_roundtrip_max_err_m": float(rt_err),
         "z_min_m": float(surf.z.min()),
         "z_max_m": float(surf.z.max()),
+        "vertical_offset_m": float(local_tf.vertical_offset_m),
         "nodata_pixels": float(n_missing),
         "domain_valid_pixel_fraction": float((z_su.size - n_missing) / max(z_su.size, 1)),
         **band_audit,

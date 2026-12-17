@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-PACKAGE_VERSION = "0.1.4"
+PACKAGE_VERSION = "0.1.5"
 MANIFEST_SCHEMA_VERSION = PACKAGE_VERSION
 REPORT_SCHEMA_VERSION = PACKAGE_VERSION
 OUTPUT_DIR_MARKER = ".geo2cfd_output_dir"
@@ -59,6 +59,9 @@ DEFAULT_NORMAL_LEN_TOL = 1e-2
 DEFAULT_EMBED_TARGET_M = 4.0
 DEFAULT_MIN_ACCEPTABLE_EMBED_M = 2.5
 DEFAULT_FEATURE_CLEARANCE_TOL_M = 2e-3
+
+# Optional terrain water-state sidecar emitted whenever water_state is not constant LAND
+TERRAIN_WATER_STATE_FILE = "terrain.water_state.uint8"
 
 # Canonical artifact filenames
 CANONICAL_FILES = {

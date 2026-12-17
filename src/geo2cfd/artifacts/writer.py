@@ -32,6 +32,7 @@ from geo2cfd.constants import (
     STL_DTYPE,
     STL_HEADER_BYTES,
     STL_MAX_UINT32_TRIS,
+    TERRAIN_WATER_STATE_FILE,
 )
 from geo2cfd.contracts.buildings import GeometryChangeRecord
 from geo2cfd.contracts.domain import DomainSpec
@@ -129,11 +130,13 @@ def _write_members_parquet(
             ("raw_height_str", pa.string()),
             ("height_parse_status", pa.string()),
             ("height_m", pa.float64()),
+            ("raw_top_height_m", pa.float64()),
             ("min_height_m", pa.float64()),
             ("raw_min_height_m", pa.float64()),
             ("is_part", pa.bool_()),
             ("height_source_tier", pa.string()),
             ("height_source_detail", pa.string()),
+            ("height_supported", pa.bool_()),
             ("height_plausibility_flagged", pa.bool_()),
             ("donor_count_effective", pa.float64()),
             ("donor_q10_m", pa.float64()),
@@ -168,6 +171,7 @@ def write_canonical_artifact_bundle(
     extra_hashed_files: Sequence[tuple[str, pathlib.Path]] = (),
     sort_groups_deterministically: bool = True,
     write_manifest: bool = True,
+    bundle_kind: str = "canonical",
 ) -> dict[str, Any]:
     """Stream canonical Geo2CFD artifacts to ``out_dir`` and return the written manifest dict."""
     out_dir = pathlib.Path(out_dir)
@@ -189,8 +193,18 @@ def write_canonical_artifact_bundle(
     features_path = out_dir / CANONICAL_FILES["features_obj"]
     manifest_path = out_dir / CANONICAL_FILES["manifest"]
 
-    # 1. Write terrain.stl
+    # 1. Write terrain.stl (and optional water_state sidecar when non-constant-land)
     n_terrain_tris = int(terrain_surface.write_stl(terrain_path, terrain_header))
+    ws_arr = getattr(terrain_surface, "water_state", None)
+    terrain_ws_path = out_dir / TERRAIN_WATER_STATE_FILE
+    water_state_mode = "constant_land"
+    grid_shape = [int(getattr(terrain_surface, "ny", 0)), int(getattr(terrain_surface, "nx", 0))]
+    if ws_arr is not None:
+        ws_u8 = np.ascontiguousarray(ws_arr, dtype=np.uint8)
+        grid_shape = [int(ws_u8.shape[0]), int(ws_u8.shape[1])]
+        if bool(np.any(ws_u8 != 0)):
+            terrain_ws_path.write_bytes(ws_u8.tobytes())
+            water_state_mode = "sidecar"
 
     # 2. Stream buildings.stl and buildings.roles.uint8 simultaneously in deterministic order
     hdr_bytes = stl_header.encode("ascii", errors="replace")[:STL_HEADER_BYTES].ljust(STL_HEADER_BYTES, b" ")
@@ -248,6 +262,7 @@ def write_canonical_artifact_bundle(
             )
             for mr in g.member_records:
                 ver_raw = mr.get("source_version")
+                raw_top_v = mr.get("raw_top_height_m")
                 q10_raw = mr.get("donor_q10_m")
                 q90_raw = mr.get("donor_q90_m")
                 lin_raw = mr.get("source_lineage")
@@ -262,11 +277,13 @@ def write_canonical_artifact_bundle(
                         "raw_height_str": str(mr.get("raw_height_str") or ""),
                         "height_parse_status": str(mr.get("height_parse_status") or ""),
                         "height_m": float(mr.get("height_m", 0.0)),
+                        "raw_top_height_m": float(raw_top_v) if raw_top_v is not None else None,
                         "min_height_m": float(mr.get("min_height_m", 0.0) or 0.0),
                         "raw_min_height_m": float(mr.get("raw_min_height_m", mr.get("min_height_m", 0.0)) or 0.0),
                         "is_part": bool(mr.get("is_part", False)),
                         "height_source_tier": str(mr.get("height_source_tier") or ""),
                         "height_source_detail": str(mr.get("height_source_detail") or ""),
+                        "height_supported": bool(mr.get("height_supported", True)),
                         "height_plausibility_flagged": bool(mr.get("height_plausibility_flagged", False)),
                         "donor_count_effective": float(mr.get("donor_count_effective", 0.0) or 0.0),
                         "donor_q10_m": float(q10_raw) if q10_raw is not None else None,
@@ -339,6 +356,8 @@ def write_canonical_artifact_bundle(
         artifact_hashes[p.name] = _sha256_file(p)
     if features_path.exists():
         artifact_hashes[features_path.name] = _sha256_file(features_path)
+    if water_state_mode == "sidecar" and terrain_ws_path.exists():
+        artifact_hashes[terrain_ws_path.name] = _sha256_file(terrain_ws_path)
     for rel_key, fpath in extra_hashed_files:
         fp = pathlib.Path(fpath)
         if fp.exists() and fp.is_file():
@@ -351,12 +370,15 @@ def write_canonical_artifact_bundle(
 
     terrain_dict = terrain_contract.to_dict()
     terrain_dict["triangles"] = n_terrain_tris
+    terrain_dict["grid_shape"] = grid_shape
+    terrain_dict["water_state_mode"] = water_state_mode
     terrain_dict["stl_sha256"] = artifact_hashes[terrain_path.name]
     terrain_dict["content_sha256"] = terrain_contract.content_sha256 or artifact_hashes[terrain_path.name]
 
     manifest: dict[str, Any] = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "geo2cfd_version": PACKAGE_VERSION,
+        "bundle_kind": str(bundle_kind),
         "geometry_contract": contract_dict["geometry_contract"],
         "length_unit": contract_dict["length_unit"],
         "buildings": {

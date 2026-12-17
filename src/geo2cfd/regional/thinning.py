@@ -597,6 +597,7 @@ def run_experimental_regional_thinning(
     d_res = np.where(is_water_tile | (n_rem_t == 0), 0.0, d_res)
 
     tile_rows = []
+    af_rem_iso = af_rem_16.mean(axis=1)
     for tid in range(n_tiles):
         ty, tx = divmod(tid, nx_t)
         tile_rows.append(
@@ -604,22 +605,26 @@ def run_experimental_regional_thinning(
                 "tile_id": tid,
                 "tx_idx": tx,
                 "ty_idx": ty,
-                "cx_local_m": round(float(tile_cx[tid]), 3),
-                "cy_local_m": round(float(tile_cy[tid]), 3),
-                "tile_area_m2": round(float(tile_areas[tid]), 2),
-                "water_frac": round(float(water_frac[tid]), 4),
-                "unknown_frac": round(float(unknown_frac[tid]), 4),
+                "cx_local_m": float(tile_cx[tid]),
+                "cy_local_m": float(tile_cy[tid]),
+                "tile_area_m2": float(tile_areas[tid]),
+                "water_frac": float(water_frac[tid]),
+                "unknown_frac": float(unknown_frac[tid]),
                 "n_kept_groups": int(n_kept_t[tid]),
                 "n_removed_groups": int(n_rem_t[tid]),
-                "area_removed_m2": round(float(a_rem[tid]), 3),
-                "volume_removed_m3": round(float(v_rem[tid]), 3),
-                "lambda_p_removed": round(float(lp_rem[tid]), 6),
-                "lambda_f_removed_iso": round(float(lf_rem_iso[tid]), 6),
-                "h_removed_mean_m": round(float(h_rem[tid]), 3),
-                "z0_building_raw_m": round(float(z0_bldg_raw[tid]), 6),
-                "z0_macdonald_raw_m": round(float(z0_total_raw[tid]), 6),
-                "z0_policy_capped_m": round(float(z0_policy_capped[tid]), 6),
-                "d_residual_diag_m": round(float(d_res[tid]), 4),
+                "area_kept_m2": float(a_kept[tid]),
+                "area_full_m2": float(a_full[tid]),
+                "area_denom_m2": float(a_denom[tid]),
+                "area_removed_m2": float(a_rem[tid]),
+                "volume_removed_m3": float(v_rem[tid]),
+                "frontal_area_removed_iso_m2": float(af_rem_iso[tid]),
+                "lambda_p_removed": float(lp_rem[tid]),
+                "lambda_f_removed_iso": float(lf_rem_iso[tid]),
+                "h_removed_mean_m": float(h_rem[tid]),
+                "z0_building_raw_m": float(z0_bldg_raw[tid]),
+                "z0_macdonald_raw_m": float(z0_total_raw[tid]),
+                "z0_policy_capped_m": float(z0_policy_capped[tid]),
+                "d_residual_diag_m": float(d_res[tid]),
             }
         )
     pq.write_table(pa.Table.from_pylist(tile_rows), tiles_path)
@@ -633,6 +638,21 @@ def run_experimental_regional_thinning(
         "status": "experimental",
         "characterization": "Residual-only morphological roughness with explicit/removed building inventory separation.",
         "model_variant": MODEL_VARIANT_ID,
+        "macdonald_params": {
+            "alpha": float(MAC_ALPHA),
+            "beta": float(MAC_BETA),
+            "cd": float(MAC_CD),
+            "kappa": float(KAPPA),
+            "lambda_p_clip": 0.90,
+            "lambda_f_clip": 0.35,
+            "d_ratio_clip": 0.92,
+            "free_area_min_frac": float(cfg.free_area_min_frac),
+            "use_total_land_area_denom": bool(cfg.use_total_land_area_denom),
+            "z0_land_background_m": float(cfg.z0_land_background_m),
+            "z0_water_background_m": float(cfg.z0_water_background_m),
+            "z0_policy_cap_m": float(cfg.z0_policy_cap_m) if cfg.z0_policy_cap_m is not None else None,
+            "tile_size_m": float(cfg.tile_size_m),
+        },
         "direction_convention": {
             "sector_azimuths_deg": SECTOR_DEGS.tolist(),
             "reference": "clockwise from grid north, meteorological wind-from direction",

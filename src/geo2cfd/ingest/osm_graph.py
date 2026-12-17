@@ -27,9 +27,9 @@ from shapely.ops import unary_union
 from geo2cfd.contracts.buildings import UndergroundState
 from geo2cfd.contracts.domain import DomainSpec
 from geo2cfd.geometry.primitives import extract_polygons
-from geo2cfd.ingest.schema import NormalizedBuildingRecord, classify_underground_osm
+from geo2cfd.ingest.schema import NormalizedBuildingRecord, classify_underground_osm, infer_negative_kind
 from geo2cfd.ingest.units import FloorHeightModel, classify_function, parse_height_m, parse_numeric_scalar
-from geo2cfd.policies.repair import normalize_declared_min_height
+from geo2cfd.policies.repair import DeclaredIntervalStatus, classify_declared_interval
 
 
 @dataclass
@@ -144,32 +144,36 @@ def _rings_to_projected_polygons(
     unit_to_m: float = 1.0,
     dropped_inner_counter: list[int] | None = None,
 ) -> list[Polygon]:
-    """Project stitched lon/lat rings to local metric coords and assign holes to containing shells."""
-    def _proj_ring(ring_ll: list[tuple[float, float]]) -> Polygon | None:
+    """Project stitched lon/lat rings to local metric coords, preserving ALL valid make_valid components."""
+    def _proj_ring(ring_ll: list[tuple[float, float]]) -> list[Polygon]:
         arr = np.asarray(ring_ll, dtype=np.float64)
         if len(arr) < 4:
-            return None
+            return []
         e, n = transformer.transform(arr[:, 0], arr[:, 1])
         xy = np.column_stack([e * unit_to_m - origin_e, n * unit_to_m - origin_n])
         if not np.allclose(xy[0], xy[-1], rtol=0.0, atol=1e-9):
-            return None
+            return []
         try:
             p = Polygon(xy)
             if not p.is_valid:
                 p = make_valid(p)
             ps = extract_polygons(p, min_area=min_area_m2)
-            return max(ps, key=lambda q: q.area) if ps else None
+            # Deterministic component ordering: (minx, miny, maxx, maxy, -area, wkb)
+            ps.sort(key=lambda q: (round(q.bounds[0], 4), round(q.bounds[1], 4), round(q.bounds[2], 4), round(q.bounds[3], 4), -round(q.area, 6), q.wkb))
+            return ps
         except Exception:
-            return None
+            return []
 
-    outers = [p for r in outer_rings_ll if (p := _proj_ring(r)) is not None]
+    outers: list[Polygon] = []
+    for r in outer_rings_ll:
+        outers.extend(_proj_ring(r))
     if not outers:
         return []
     inners: list[Polygon] = []
     for r in inner_rings_ll:
-        p = _proj_ring(r)
-        if p is not None:
-            inners.append(p)
+        ps_in = _proj_ring(r)
+        if ps_in:
+            inners.extend(ps_in)
         elif dropped_inner_counter is not None:
             dropped_inner_counter[0] += 1
     if not inners:
@@ -179,11 +183,16 @@ def _rings_to_projected_polygons(
     outers.sort(key=lambda p: p.area)
     holes_by_outer: dict[int, list[Polygon]] = defaultdict(list)
     for hp in inners:
-        rp = hp.representative_point()
+        assigned = False
         for idx, op in enumerate(outers):
-            if op.contains(rp) and op.area > hp.area:
+            # Require full containment (not merely representative_point) so out-of-bounds inner rings
+            # cannot silently carve away valid outer area.
+            if op.area > hp.area and op.covers(hp):
                 holes_by_outer[idx].append(hp)
+                assigned = True
                 break
+        if not assigned and dropped_inner_counter is not None:
+            dropped_inner_counter[0] += 1
 
     result: list[Polygon] = []
     for idx, op in enumerate(outers):
@@ -193,11 +202,24 @@ def _rings_to_projected_polygons(
         else:
             diff = op.difference(unary_union(hs))
             result.extend(extract_polygons(diff, min_area=min_area_m2))
+    result.sort(key=lambda q: (round(q.bounds[0], 4), round(q.bounds[1], 4), round(q.bounds[2], 4), round(q.bounds[3], 4), -round(q.area, 6), q.wkb))
     return result
 
 
+def _aux_missing(mapping: dict[str, Any], key: str) -> bool:
+    """Return True only if ``key`` is genuinely absent/None/empty (NEVER treats numeric 0.0 as missing)."""
+    if key not in mapping:
+        return True
+    v = mapping[key]
+    if v is None:
+        return True
+    if isinstance(v, (list, tuple, dict, str)) and len(v) == 0:
+        return True
+    return False
+
+
 def merge_two_osm_elements(prev: dict[str, Any], el: dict[str, Any]) -> dict[str, Any]:
-    """Merge two snapshots of the same OSM element without letting skeletons strip tags/members."""
+    """Merge two snapshots of the same OSM element without letting skeletons strip tags/members or overwrite 0.0 coords."""
     ver_new = int(el.get("version") or 0)
     ver_old = int(prev.get("version") or 0)
     aux_keys = ("nodes", "geometry", "members", "lat", "lon", "center", "bounds")
@@ -207,14 +229,14 @@ def merge_two_osm_elements(prev: dict[str, Any], el: dict[str, Any]) -> dict[str
         if not cand.get("tags") and prev.get("tags") and ("tags" not in el):
             cand["tags"] = dict(prev["tags"])
         for aux_k in aux_keys:
-            if not cand.get(aux_k) and prev.get(aux_k):
+            if _aux_missing(cand, aux_k) and not _aux_missing(prev, aux_k):
                 cand[aux_k] = prev[aux_k]
         return cand
 
     if ver_new < ver_old:
         cand = dict(prev)
         for aux_k in aux_keys:
-            if not cand.get(aux_k) and el.get(aux_k):
+            if _aux_missing(cand, aux_k) and not _aux_missing(el, aux_k):
                 cand[aux_k] = el[aux_k]
         return cand
 
@@ -242,7 +264,7 @@ def merge_two_osm_elements(prev: dict[str, Any], el: dict[str, Any]) -> dict[str
     if merged_tags:
         cand["tags"] = merged_tags
     for aux_k in aux_keys:
-        if not cand.get(aux_k) and loser.get(aux_k):
+        if _aux_missing(cand, aux_k) and not _aux_missing(loser, aux_k):
             cand[aux_k] = loser[aux_k]
     return cand
 
@@ -308,8 +330,9 @@ def parse_osm_object_graph(
         if geom_pts:
             pts = []
             for p in geom_pts:
-                if p is None or p.get("lon") is None or p.get("lat") is None:
-                    continue
+                if not isinstance(p, dict) or p.get("lon") is None or p.get("lat") is None:
+                    # Incomplete inline geometry: fail closed rather than fabricating a chord edge
+                    return []
                 lon, lat = float(p["lon"]), float(p["lat"])
                 pts.append((_node_key_from_lonlat(lon, lat), (lon, lat)))
             return pts
@@ -324,11 +347,13 @@ def parse_osm_object_graph(
                     return ch
             geom_pts = mem.get("geometry") or []
             if geom_pts:
-                return [
-                    (_node_key_from_lonlat(float(p["lon"]), float(p["lat"])), (float(p["lon"]), float(p["lat"])))
-                    for p in geom_pts
-                    if p is not None and p.get("lon") is not None and p.get("lat") is not None
-                ]
+                pts = []
+                for p in geom_pts:
+                    if not isinstance(p, dict) or p.get("lon") is None or p.get("lat") is None:
+                        return []
+                    lon, lat = float(p["lon"]), float(p["lat"])
+                    pts.append((_node_key_from_lonlat(lon, lat), (lon, lat)))
+                return pts
         return []
 
     # 3. Geometry builder for any Way or Multipolygon Relation (with strict relation member auditing)
@@ -445,6 +470,7 @@ def parse_osm_object_graph(
     n_building_rels = 0
     n_multipolygon_rels = 0
     mp_outer_rel_info: dict[int, list[tuple[int, bool]]] = defaultdict(list)
+    mp_outer_way_refs_by_rel: dict[int, list[int]] = defaultdict(list)
 
     for (etype, eid), el in by_key.items():
         if etype != "relation":
@@ -461,7 +487,9 @@ def parse_osm_object_graph(
                     if mem.get("type") == "way" and mem.get("ref") is not None:
                         mrole_mp = str(mem.get("role") or "outer").strip().lower()
                         if mrole_mp in ("outer", ""):
-                            mp_outer_rel_info[int(mem["ref"])].append((int(eid), mp_is_part))
+                            wref = int(mem["ref"])
+                            mp_outer_rel_info[wref].append((int(eid), mp_is_part))
+                            mp_outer_way_refs_by_rel[int(eid)].append(wref)
             continue
         if rtype != "building":
             continue
@@ -609,23 +637,48 @@ def parse_osm_object_graph(
                     )
             continue
 
-        ug_state, ug_reason = classify_underground_osm(tags, is_part=is_part)
+        # Inherit unambiguous height/levels from superseded single outer way when multipolygon relation lacks them
+        inherited_outer_lineage: list[dict[str, Any]] = []
+        if etype == "relation" and str(tags.get("type") or "").strip().lower() == "multipolygon":
+            outer_wrefs = mp_outer_way_refs_by_rel.get(eid, [])
+            if len(outer_wrefs) == 1:
+                ow_el = by_key.get(("way", outer_wrefs[0]))
+                if isinstance(ow_el, dict):
+                    ow_tags = ow_el.get("tags") or {}
+                    ow_has_bldg = bool(ow_tags.get("building")) and str(ow_tags.get("building")).strip().lower() != "no"
+                    ow_has_part = bool(ow_tags.get("building:part")) and str(ow_tags.get("building:part")).strip().lower() != "no"
+                    ow_is_part = ow_has_part and not ow_has_bldg
+                    if (ow_has_bldg or ow_has_part) and bool(ow_is_part) == bool(is_part):
+                        inherited_keys = []
+                        for k_inh in ("height", "building:levels", "min_height", "building:min_level"):
+                            if (k_inh not in tags or not tags.get(k_inh)) and ow_tags.get(k_inh):
+                                tags[k_inh] = ow_tags[k_inh]
+                                inherited_keys.append(k_inh)
+                        if inherited_keys:
+                            inherited_outer_lineage.append(
+                                {
+                                    "role": "multipolygon_outer_attribute_inheritance",
+                                    "dataset": "OpenStreetMap",
+                                    "record_id": f"way/{outer_wrefs[0]}",
+                                    "inherited_tags": inherited_keys,
+                                }
+                            )
 
-        # Parse height and min_height (NEVER add height + min_height)
+        ug_state, ug_reason = classify_underground_osm(tags, is_part=is_part)
+        neg_kind = infer_negative_kind(ug_reason) if ug_state == UndergroundState.UNDERGROUND_TOMBSTONE else "legacy_unspecified"
+
+        # Parse height, levels, min_height, min_level FIRST, then classify via single-source policy
         h_q = parse_height_m(tags.get("height"))
         if h_q.status == "ambiguous":
             ambiguous_heights += 1
-        h_exact = h_q.value
+        raw_top_h = h_q.value
         p_flag = False
         p_reason = ""
-        if h_exact is not None:
-            if h_exact < height_min_m:
-                h_exact = None
-            elif h_exact > height_plausibility_max_m:
-                # Preserve credible measured heights with explicit review flag
-                p_flag = True
-                p_reason = f"exceeds_plausibility_max_m({height_plausibility_max_m})"
-                plausibility_flagged += 1
+        if raw_top_h is not None and raw_top_h > height_plausibility_max_m:
+            # Preserve credible measured heights with explicit review flag
+            p_flag = True
+            p_reason = f"exceeds_plausibility_max_m({height_plausibility_max_m})"
+            plausibility_flagged += 1
 
         lv_q = parse_numeric_scalar(tags.get("building:levels"))
         levels = lv_q.value if (lv_q.value is not None and 1.0 <= lv_q.value <= 200.0) else None
@@ -633,14 +686,26 @@ def parse_osm_object_graph(
 
         mh_q = parse_height_m(tags.get("min_height"))
         raw_mh = float(mh_q.value) if (mh_q.value is not None and mh_q.value > 0.0) else 0.0
+        bot_origin = "explicit_min_height" if raw_mh > 0.0 else "ground"
         if raw_mh == 0.0:
             min_lv_q = parse_numeric_scalar(tags.get("building:min_level"))
             if min_lv_q.value is not None and min_lv_q.value >= 1.0:
                 raw_mh = float(min_lv_q.value) * fhm.floor_height_m(func_cls)
-        h_ref_est = h_exact if h_exact is not None else (
+                bot_origin = "explicit_min_level"
+
+        top_origin = "explicit_height" if raw_top_h is not None else ("explicit_levels" if levels is not None else "missing")
+        est_top_for_cls = raw_top_h if raw_top_h is not None else (
             levels * fhm.floor_height_m(func_cls) if levels is not None else None
         )
-        mh = normalize_declared_min_height(raw_mh, h_ref_est)
+        iv_cls = classify_declared_interval(
+            raw_top_m=est_top_for_cls,
+            raw_bottom_m=raw_mh if raw_mh > 0.0 else None,
+            top_origin=top_origin,
+            bottom_origin=bot_origin,
+            min_ground_building_height_m=height_min_m,
+        )
+        h_exact = iv_cls.accepted_top_m if raw_top_h is not None else None
+        mh = iv_cls.accepted_min_height_m
 
         osm_key = f"{etype}/{eid}"
         src_label = part_source_name if is_part else source_name
@@ -648,10 +713,20 @@ def parse_osm_object_graph(
         ver = int(el["version"]) if el.get("version") is not None else None
         name = str(tags.get("name") or tags.get("name:en") or "").strip()
 
+        cached_all_polys = geom_cache.get((etype, eid)) or polys
+        total_valid_area_el = sum(float(p.area) for p in cached_all_polys)
+        kept_area_el = sum(float(p.area) for p in polys)
+        if len(cached_all_polys) > len(polys):
+            dropped_below_min_area += (len(cached_all_polys) - len(polys))
+
         recs_for_el: list[NormalizedBuildingRecord] = []
         for p_idx, poly in enumerate(polys):
             if not poly.intersects(halo_poly):
                 continue
+            comp_share_area = float(poly.area) if len(polys) > 1 else total_valid_area_el
+            lineage_list: list[dict[str, Any]] = [{"dataset": "OpenStreetMap", "record_id": osm_key, "version": ver}]
+            if inherited_outer_lineage:
+                lineage_list.extend(dict(x) for x in inherited_outer_lineage)
             rec = NormalizedBuildingRecord(
                 src_id=f"{src_label}:{osm_key}" if len(polys) == 1 else f"{src_label}:{osm_key}#{p_idx}",
                 source=src_label,
@@ -664,6 +739,7 @@ def parse_osm_object_graph(
                 name=name,
                 func_cls=func_cls,
                 h_exact_m=h_exact,
+                raw_top_height_m=raw_top_h,
                 h_raw=h_q.raw,
                 h_unit=h_q.unit,
                 h_parse_status=h_q.status,
@@ -672,9 +748,17 @@ def parse_osm_object_graph(
                 min_height_m=mh,
                 raw_min_height_m=raw_mh,
                 min_height_raw=mh_q.raw,
+                vertical_evidence_status=iv_cls.status.value,
+                top_origin=top_origin,
+                bottom_origin=bot_origin,
                 underground_state=ug_state,
                 underground_reason=ug_reason,
-                source_lineage=[{"dataset": "OpenStreetMap", "record_id": osm_key, "version": ver}],
+                negative_kind=neg_kind,
+                source_object_id=osm_key,
+                component_index=p_idx,
+                osm_candidate_keys=(osm_key,),
+                input_valid_area_m2=comp_share_area,
+                source_lineage=lineage_list,
                 is_osm_derived=True,
                 plausibility_flagged=p_flag,
                 plausibility_reason=p_reason,

@@ -33,10 +33,7 @@ def extract_polygons(geom, min_area: float = 0.01) -> list[Polygon]:
     if gt == "GeometryCollection":
         out: list[Polygon] = []
         for g in geom.geoms:
-            if g.geom_type == "Polygon" and g.area >= min_area:
-                out.append(g)
-            elif g.geom_type == "MultiPolygon":
-                out.extend([p for p in g.geoms if p.area >= min_area])
+            out.extend(extract_polygons(g, min_area=min_area))
         return out
     return []
 
@@ -453,7 +450,12 @@ def _assemble_clean_polygon_once(
         cands = extract_polygons(ext_poly, min_area)
         if not cands:
             return None
-        ext_poly = max(cands, key=lambda p: p.area)
+        total_cand_area = sum(float(p.area) for p in cands)
+        best_cand = max(cands, key=lambda p: p.area)
+        # Refuse silent area loss if make_valid splits exterior into multiple substantial pieces
+        if len(cands) > 1 and (total_cand_area - float(best_cand.area)) / max(total_cand_area, 1e-9) > 0.01:
+            return None
+        ext_poly = best_cand
         ext = clean_ring_coords(np.asarray(ext_poly.exterior.coords), min_edge=min(0.25, min_edge), xy_scale=xy_scale)
         if ext is None or len(ext) < 3:
             return None
@@ -540,7 +542,11 @@ def prepare_clean_polygon(
     raw_polys = extract_polygons(raw_valid, min_area=1e-6)
     if not raw_polys:
         return None
+    total_raw_area = sum(float(p.area) for p in raw_polys)
     raw_ref = max(raw_polys, key=lambda p: p.area)
+    # Single-polygon cleaner must not silently discard secondary valid components from self-intersection
+    if len(raw_polys) > 1 and (total_raw_area - float(raw_ref.area)) / max(total_raw_area, 1e-9) > 0.01:
+        return None
     orig_area = float(raw_ref.area)
     if orig_area < min_area:
         return None

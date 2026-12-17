@@ -26,6 +26,7 @@ class NormalizedBuildingRecord:
     name: str = ""
     func_cls: str = "unknown"
     h_exact_m: float | None = None
+    raw_top_height_m: float | None = None
     h_raw: str = ""
     h_unit: str | None = None
     h_parse_status: str = "empty"
@@ -34,13 +35,33 @@ class NormalizedBuildingRecord:
     min_height_m: float = 0.0
     raw_min_height_m: float = 0.0
     min_height_raw: str = ""
+    vertical_evidence_status: str = "unspecified"
+    top_origin: str = "missing"
+    bottom_origin: str = "ground"
     underground_state: UndergroundState = UndergroundState.ABOVE_GROUND
     underground_reason: str = "default_keep"
+    negative_kind: str = "legacy_unspecified"
+    source_object_id: str = ""
+    component_index: int = 0
+    osm_candidate_keys: tuple[str, ...] = ()
+    input_valid_area_m2: float | None = None
     source_lineage: list[dict[str, Any]] = field(default_factory=list)
     is_osm_derived: bool = False
     plausibility_flagged: bool = False
     plausibility_reason: str = ""
     tags: dict[str, Any] = field(default_factory=dict)
+
+
+def infer_negative_kind(underground_reason: str) -> str:
+    """Map an underground_reason string to a structured tombstone negative_kind."""
+    r = str(underground_reason or "").strip().lower()
+    if "non_building" in r or "demolished" in r or "rule1" in r:
+        return "demolished_or_nonbuilding"
+    if "zero_levels" in r or "rule4" in r:
+        return "zero_level_underground"
+    if "explicit_underground" in r or "rule3" in r or "underground" in r:
+        return "explicit_underground"
+    return "legacy_unspecified"
 
 
 def classify_underground_osm(tags: dict[str, Any], is_part: bool) -> tuple[UndergroundState, str]:

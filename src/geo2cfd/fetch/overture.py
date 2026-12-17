@@ -188,19 +188,30 @@ class _HTTPRangeFile(io.RawIOBase):
         super().close()
 
 
+def _is_parquet_asset(asset: dict[str, Any]) -> bool:
+    href = str(asset.get("href") or "").strip()
+    if not href:
+        return False
+    path_lower = urlparse(href).path.lower()
+    if path_lower.endswith(".parquet") or ".parquet" in path_lower:
+        return True
+    media_type = str(asset.get("type") or "").strip().lower()
+    if "parquet" in media_type:
+        return True
+    return False
+
+
 def _pick_single_parquet_asset(assets_dict: dict[str, Any]) -> str | None:
-    """Pick one Parquet asset URL per STAC item (preferring AWS S3 to avoid duplicate mirrors)."""
-    if not assets_dict:
+    """Pick one verified Parquet asset URL per STAC item (preferring AWS S3 to avoid duplicate mirrors)."""
+    if not isinstance(assets_dict, dict) or not assets_dict:
         return None
     for pref in ("aws", "data", "parquet"):
-        if pref in assets_dict:
-            href = str(assets_dict[pref].get("href") or "")
-            if href:
-                return _normalize_asset_href(href)
+        asset = assets_dict.get(pref)
+        if isinstance(asset, dict) and _is_parquet_asset(asset):
+            return _normalize_asset_href(str(asset.get("href") or ""))
     for asset in assets_dict.values():
-        href = str(asset.get("href") or "")
-        if href.endswith(".parquet") or "parquet" in str(asset.get("type", "")).lower():
-            return _normalize_asset_href(href)
+        if isinstance(asset, dict) and _is_parquet_asset(asset):
+            return _normalize_asset_href(str(asset.get("href") or ""))
     return None
 
 OVERTURE_BUILDING_COLUMNS = [
@@ -294,20 +305,42 @@ def discover_overture_stac_assets(
         raise RuntimeError(f"Could not find `buildings` theme under {rel_url}")
 
     theme_cat = get_fn(theme_url, headers=headers, timeout=timeout_s).json()
-    col_url = None
-    for lk in theme_cat.get("links") or []:
+    target_ft = str(feature_type).strip().lower()
+    if target_ft not in ("building", "building_part"):
+        raise ValueError(f"Unsupported Overture buildings feature_type={feature_type!r} (expected 'building' or 'building_part').")
+
+    def _matches_exact_collection(lk: dict[str, Any]) -> bool:
+        if lk.get("rel") != "child":
+            return False
         href = str(lk.get("href") or "")
-        if lk.get("rel") == "child" and f"/{feature_type}/" in f"/{href.strip('/')}/":
-            col_url = urljoin(theme_url, href)
-            break
-    if col_url is None:
-        for lk in theme_cat.get("links") or []:
-            href = str(lk.get("href") or "")
-            if lk.get("rel") == "child" and feature_type in href:
-                col_url = urljoin(theme_url, href)
-                break
-    if col_url is None:
-        raise RuntimeError(f"Could not find collection `{feature_type}` under {theme_url}")
+        segs = [s.lower() for s in urlparse(href).path.split("/") if s and s not in (".", "..")]
+        # Exact path segment match (e.g. "building/collection.json", "type=building/catalog.json")
+        for seg in segs:
+            if seg == target_ft or seg == f"type={target_ft}":
+                return True
+            if seg.endswith(".json") and seg[:-5] == target_ft:
+                return True
+        title = str(lk.get("title") or "").strip().lower()
+        if title == target_ft:
+            return True
+        return False
+
+    matched_col_urls: list[str] = []
+    for lk in theme_cat.get("links") or []:
+        if isinstance(lk, dict) and _matches_exact_collection(lk):
+            matched_col_urls.append(urljoin(theme_url, str(lk["href"])))
+
+    if len(matched_col_urls) > 1:
+        raise RuntimeError(
+            f"Ambiguous Overture STAC collection match for exact feature_type={target_ft!r} under {theme_url}: "
+            f"{matched_col_urls}"
+        )
+    if not matched_col_urls:
+        raise RuntimeError(
+            f"Could not find exact STAC collection `{target_ft}` under {theme_url} "
+            f"(substring fallback is disabled to prevent building/building_part cross-binding)."
+        )
+    col_url = matched_col_urls[0]
 
     col = get_fn(col_url, headers=headers, timeout=timeout_s).json()
     assets: list[str] = []
@@ -319,7 +352,10 @@ def discover_overture_stac_assets(
         if ib and len(ib) >= 4:
             if not _bboxes_overlap((float(ib[0]), float(ib[1]), float(ib[2]), float(ib[3])), aoi_lonlat):
                 return None
-        return _pick_single_parquet_asset(item.get("assets") or {})
+        picked_item = _pick_single_parquet_asset(item.get("assets") or {})
+        if picked_item is None:
+            raise RuntimeError(f"Overlapping Overture STAC item {item_url} has no valid Parquet asset.")
+        return picked_item
 
     if item_urls:
         if http_get is None and len(item_urls) > 8:
@@ -335,12 +371,15 @@ def discover_overture_stac_assets(
                 hit = _inspect_item(u, get_fn)
                 if hit:
                     assets.append(hit)
-
-    # Direct collection assets fallback
-    if not assets:
+    else:
+        # Direct collection assets fallback ONLY when no STAC items exist
         picked = _pick_single_parquet_asset(col.get("assets") or {})
         if picked:
             assets.append(picked)
+        else:
+            raise RuntimeError(
+                f"Overture STAC collection {col_url} exposes neither STAC items nor direct Parquet assets."
+            )
 
     return str(target_release), assets
 
@@ -481,14 +520,34 @@ def extract_overture_parquet_subset(
     if tables:
         combined = pa.concat_tables(tables, promote_options="default")
     else:
-        combined = pa.table({"id": pa.array([], type=pa.string()), "geometry": pa.array([], type=pa.binary())})
+        empty_cols: dict[str, pa.Array] = {
+            "id": pa.array([], type=pa.string()),
+            "geometry": pa.array([], type=pa.binary()),
+            "height": pa.array([], type=pa.float64()),
+            "num_floors": pa.array([], type=pa.int64()),
+            "min_height": pa.array([], type=pa.float64()),
+            "min_floor": pa.array([], type=pa.int64()),
+            "is_underground": pa.array([], type=pa.bool_()),
+            "level": pa.array([], type=pa.int64()),
+        }
+        if feature_type == "building_part":
+            empty_cols["building_id"] = pa.array([], type=pa.string())
+        else:
+            empty_cols["class"] = pa.array([], type=pa.string())
+            empty_cols["subtype"] = pa.array([], type=pa.string())
+        combined = pa.table(empty_cols)
 
     tmp = out_parquet_path.with_suffix(".tmp")
     pq.write_table(combined, tmp)
     tmp.replace(out_parquet_path)
 
     schema_fp = sha256_bytes(str(combined.schema).encode("utf-8"))[:16]
-    req_params = {"feature_type": feature_type, "aoi_lonlat": list(aoi_lonlat), "release": release}
+    req_params = {
+        "feature_type": feature_type,
+        "aoi_lonlat": list(aoi_lonlat),
+        "release": release,
+        "coverage_result": "empty" if len(combined) == 0 else "non_empty",
+    }
     entry = LockInputEntry(
         provider="overture_maps",
         dataset=f"overture_{feature_type}",

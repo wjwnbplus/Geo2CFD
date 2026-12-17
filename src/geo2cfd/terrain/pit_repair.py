@@ -86,6 +86,7 @@ def repair_construction_pits_opt_in(
     water_buffer_pixels: int = 2,
     deep_seed_max_z_m: float = -0.5,
     pit_zone_max_z_m: float = 0.25,
+    vertical_offset_m: float = 0.0,
     min_depth_m: float = 2.0,
     max_pit_pixels: int = 250,
     max_rim_iqr_m: float = 6.0,
@@ -121,8 +122,10 @@ def repair_construction_pits_opt_in(
     b_tree = cKDTree(bldg_xy)
     bh_arr = np.asarray(bldg_h, dtype=np.float64) if bldg_h is not None else np.zeros(len(bldg_xy), dtype=np.float64)
 
-    deep_seed = (~water_prot) & built_near & (z_orig < deep_seed_max_z_m)
-    pit_zone = (~water_prot) & (z_orig < pit_zone_max_z_m)
+    deep_seed_max_z_local = float(deep_seed_max_z_m) - float(vertical_offset_m)
+    pit_zone_max_z_local = float(pit_zone_max_z_m) - float(vertical_offset_m)
+    deep_seed = (~water_prot) & built_near & (z_orig < deep_seed_max_z_local)
+    pit_zone = (~water_prot) & (z_orig < pit_zone_max_z_local)
     lbl_z, _ = ndimage.label(pit_zone, structure=struct2)
     seed_lbls = np.unique(lbl_z[deep_seed])
     seed_lbls = seed_lbls[seed_lbls > 0]
@@ -144,6 +147,9 @@ def repair_construction_pits_opt_in(
         rim_mask = ndimage.binary_dilation(m, structure=struct2, iterations=1) & (~m)
         rim_ys, rim_xs = np.nonzero(rim_mask)
         rim_z = z_orig[rim_ys, rim_xs].astype(np.float64)
+        if len(rim_z) == 0:
+            skipped.append({"raw_label": int(lbl_id), "n_pixels": n_px, "reason": "empty_rim"})
+            continue
         rim_q25, rim_q50, rim_q75 = np.quantile(rim_z, [0.25, 0.50, 0.75])
         rim_iqr = float(rim_q75 - rim_q25)
         depth = float(rim_q50 - z_min_p)
@@ -225,6 +231,7 @@ def repair_construction_pits_opt_in(
         audit={
             "repaired_pit_count": len(repaired_pits),
             "skipped_count": len(skipped),
+            "vertical_offset_m": float(vertical_offset_m),
             "protected_water_pixels_modified": water_changed,
             "total_pixels_repaired": int(repair_mask.sum()),
             "total_fill_volume_m3": round(sum(p["fill_volume_m3"] for p in repaired_pits), 2),

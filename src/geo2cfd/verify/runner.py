@@ -8,24 +8,29 @@ Computes five orthogonal assessments:
   5. solver_acceptance
 
 In FULL and PROFILE modes, any missing required artifact, incomplete SHA256 coverage,
-manifest semantic mismatch, unverified regional output, or FAIL / SKIPPED / INCONCLUSIVE
-required check prevents ``overall_acceptance == PASS``.
+manifest semantic mismatch, corrupted binary/Parquet/JSON file, unverified regional output,
+or FAIL / SKIPPED / INCONCLUSIVE required check prevents ``overall_acceptance == PASS``.
 
 Zero runtime imports from geo2cfd production geometry/terrain/fusion/regional modules.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import pathlib
 import time
-from typing import Any
+from typing import Any, Callable, TypeVar
+
+import numpy as np
+import pyarrow.parquet as pq
 
 from geo2cfd.constants import (
     CANONICAL_FILES,
     DEFAULT_EMBED_TARGET_M,
     DEFAULT_MIN_ACCEPTABLE_EMBED_M,
     GEOMETRY_CONTRACT_EMBEDDED_SOLIDS,
+    TERRAIN_WATER_STATE_FILE,
 )
 from geo2cfd.contracts.audit import (
     AssessmentCategory,
@@ -49,6 +54,8 @@ from geo2cfd.verify.stl import sha256_file, verify_stl_structure_and_quality
 from geo2cfd.verify.terrain import verify_terrain_stl
 from geo2cfd.verify.topology import verify_closed_shell_topology, verify_with_trimesh_optional
 
+_T = TypeVar("_T")
+
 SUPPORTED_VERIFICATION_PROFILES = frozenset({"shenzhen-v31", "strict-quality"})
 PIPELINE_AUDIT_JSON_FILES = (
     "underground_audit.json",
@@ -71,12 +78,61 @@ class UnknownVerificationProfileError(ValueError):
     """Raised when an unsupported verification ``--profile`` name is requested."""
 
 
+def _run_checked_stage(
+    check_name: str,
+    category: AssessmentCategory,
+    fn: Callable[[], _T],
+    *,
+    required_for_full: bool = True,
+) -> tuple[_T | None, CheckResult | None]:
+    """Execute a verification stage under a structured exception boundary (never crashes CLI on corrupt artifacts)."""
+    try:
+        return fn(), None
+    except Exception as exc:
+        return (
+            None,
+            CheckResult(
+                check=check_name,
+                category=category,
+                status=VerificationStatus.FAIL,
+                required_for_full=required_for_full,
+                coverage=CoverageInfo(tested=0, total=1, sampling=False),
+                findings=(f"Verification stage '{check_name}' failed with {type(exc).__name__}: {exc}",),
+            ),
+        )
+
+
 def _safe_dict(mapping: dict[str, Any] | None, key: str) -> dict[str, Any]:
     """Return mapping[key] if it is a dict, else an empty dict (never raises AttributeError on bad types)."""
     if not isinstance(mapping, dict):
         return {}
     val = mapping.get(key)
     return val if isinstance(val, dict) else {}
+
+
+def _is_safe_relative_artifact_path(base_dir: pathlib.Path, rel_key: str) -> tuple[pathlib.Path | None, str | None]:
+    """Reject absolute paths, parent traversal ('..'), drive prefixes, backslashes, and symlinks."""
+    if not isinstance(rel_key, str) or not rel_key.strip():
+        return None, f"Empty or non-string artifact path key: {rel_key!r}."
+    if "\\" in rel_key or rel_key.startswith("/") or ":" in rel_key:
+        return None, f"Unsafe or non-POSIX relative artifact path key: {rel_key!r}."
+    p_rel = pathlib.PurePosixPath(rel_key)
+    if p_rel.is_absolute() or any(part in ("..", "") for part in p_rel.parts):
+        return None, f"Path traversal or absolute path disallowed in artifacts_sha256: {rel_key!r}."
+    base_res = base_dir.resolve()
+    cand = base_dir.joinpath(*p_rel.parts)
+    # Check symlink on every component up to cand
+    cur = base_dir
+    for part in p_rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None, f"Symlink artifact path disallowed in artifacts_sha256: {rel_key!r}."
+    try:
+        cand_res = cand.resolve()
+        cand_res.relative_to(base_res)
+    except Exception:
+        return None, f"Artifact path escapes bundle directory: {rel_key!r}."
+    return cand, None
 
 
 def _parse_finite_manifest_number(raw: Any, field_name: str, *, min_val: float | None = None) -> tuple[float | None, str | None]:
@@ -117,9 +173,9 @@ _ALLOWED_TERRAIN_SUITABILITY_BY_MODE: dict[str, frozenset[str]] = {
 }
 
 
-def _check_extent_dict(ext: Any, field_name: str) -> list[str]:
+def _check_extent_dict(ext: Any, field_name: str) -> tuple[dict[str, float] | None, list[str]]:
     if not isinstance(ext, dict):
-        return [f"Manifest field '{field_name}' must be an extent object with xmin/ymin/xmax/ymax."]
+        return None, [f"Manifest field '{field_name}' must be an extent object with xmin/ymin/xmax/ymax."]
     errs: list[str] = []
     vals: dict[str, float] = {}
     for k in ("xmin", "ymin", "xmax", "ymax"):
@@ -133,7 +189,7 @@ def _check_extent_dict(ext: Any, field_name: str) -> list[str]:
             vals[k] = v
     if len(vals) == 4 and (vals["xmax"] <= vals["xmin"] or vals["ymax"] <= vals["ymin"]):
         errs.append(f"Manifest '{field_name}' has degenerate bounds (require xmax > xmin and ymax > ymin).")
-    return errs
+    return (vals if len(vals) == 4 and not errs else None), errs
 
 
 def _validate_manifest_terrain_consistency(terrain_meta: dict[str, Any]) -> list[str]:
@@ -170,6 +226,82 @@ def _validate_manifest_terrain_consistency(terrain_meta: dict[str, Any]) -> list
     if exp_raw is True and mode_str == TerrainMode.FLAT.value:
         errs.append("Manifest terrain.experimental_dsm_override=true is incompatible with mode='flat'.")
     return errs
+
+
+def _recompute_terrain_content_sha256_independent(
+    terrain_mesh: Any,
+    output_dir: pathlib.Path,
+    terrain_meta: dict[str, Any],
+) -> tuple[str | None, list[str]]:
+    """Independently recover (x_f32, y_f32, z_f32, water_state) from terrain.stl + optional sidecar and hash it."""
+    errs: list[str] = []
+    pts_f32 = np.asarray(terrain_mesh.verts, dtype=np.float32).reshape(-1, 3)
+    pts_f32 = np.where(pts_f32 == 0.0, np.float32(0.0), pts_f32)
+    ux = np.unique(pts_f32[:, 0])
+    uy = np.unique(pts_f32[:, 1])
+    nx = int(len(ux))
+    ny = int(len(uy))
+    expected_tris = 2 * max(nx - 1, 0) * max(ny - 1, 0)
+    if nx < 2 or ny < 2 or expected_tris != int(len(terrain_mesh.verts)):
+        return None, [
+            f"Cannot reconstruct regular terrain grid for content_sha256 check "
+            f"(unique_x={nx}, unique_y={ny}, tris={len(terrain_mesh.verts)})."
+        ]
+
+    # Map every STL vertex onto (iy, ix) and verify single-valued Z
+    ix = np.searchsorted(ux, pts_f32[:, 0])
+    iy = np.searchsorted(uy, pts_f32[:, 1])
+    z_grid = np.full((ny, nx), np.nan, dtype=np.float32)
+    z_grid[iy, ix] = pts_f32[:, 2]
+    if not np.all(np.isfinite(z_grid)):
+        return None, ["Reconstructed terrain grid has missing grid nodes."]
+    z_grid = np.where(z_grid == 0.0, np.float32(0.0), z_grid)
+
+    ws_mode = str(terrain_meta.get("water_state_mode") or "constant_land").strip().lower()
+    ws_path = output_dir / TERRAIN_WATER_STATE_FILE
+    if ws_mode == "sidecar":
+        if not ws_path.exists() or not ws_path.is_file():
+            return None, [f"Manifest declares terrain.water_state_mode='sidecar', but {TERRAIN_WATER_STATE_FILE} is missing."]
+        raw_ws = ws_path.read_bytes()
+        if len(raw_ws) != ny * nx:
+            return None, [
+                f"{TERRAIN_WATER_STATE_FILE} length ({len(raw_ws)}) != terrain grid nodes ({ny * nx})."
+            ]
+        ws = np.frombuffer(raw_ws, dtype=np.uint8).reshape((ny, nx))
+    elif ws_mode == "constant_land":
+        if ws_path.exists():
+            errs.append(f"Unexpected {TERRAIN_WATER_STATE_FILE} present while terrain.water_state_mode='constant_land'.")
+        ws = np.zeros((ny, nx), dtype=np.uint8)
+    else:
+        return None, [f"Unknown terrain.water_state_mode={ws_mode!r} (expected 'constant_land' or 'sidecar')."]
+
+    # Optional grid_shape check
+    gs = terrain_meta.get("grid_shape")
+    if gs is not None and gs != [ny, nx]:
+        errs.append(f"Manifest terrain.grid_shape ({gs}) disagrees with reconstructed grid [{ny}, {nx}].")
+
+    # Optional resolution_m check against grid spacing
+    res_decl = terrain_meta.get("resolution_m")
+    if res_decl is not None:
+        rv, rerr = _parse_finite_manifest_number(res_decl, "terrain.resolution_m")
+        if rerr:
+            errs.append(rerr)
+        elif rv is not None and rv > 0.0:
+            dx = float(np.median(np.diff(ux.astype(np.float64))))
+            dy = float(np.median(np.diff(uy.astype(np.float64))))
+            if abs(dx - rv) > 1e-2 or abs(dy - rv) > 1e-2:
+                errs.append(
+                    f"Manifest terrain.resolution_m ({rv}) disagrees with terrain.stl grid spacing (dx={dx:.4f}, dy={dy:.4f})."
+                )
+        else:
+            errs.append(f"Manifest terrain.resolution_m must be > 0, got {res_decl!r}.")
+
+    h = hashlib.sha256()
+    h.update(np.ascontiguousarray(ux, dtype=np.float32).tobytes())
+    h.update(np.ascontiguousarray(uy, dtype=np.float32).tobytes())
+    h.update(np.ascontiguousarray(z_grid, dtype=np.float32).tobytes())
+    h.update(np.ascontiguousarray(ws, dtype=np.uint8).tobytes())
+    return h.hexdigest(), errs
 
 
 def _load_manifest(output_dir: pathlib.Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -280,7 +412,7 @@ def _evaluate_contract_and_completeness(
     manifest: dict[str, Any] | None,
     manifest_err: str | None,
     actual_hashes: dict[str, str],
-) -> tuple[CheckResult, CheckResult, CheckResult, CheckResult]:
+) -> tuple[CheckResult, CheckResult, CheckResult, CheckResult, bool]:
     """Check canonical artifact presence, complete SHA256 coverage, source relation integrity, and contract."""
     required_files = [
         CANONICAL_FILES["terrain_stl"],
@@ -295,13 +427,22 @@ def _evaluate_contract_and_completeness(
     if features_declared:
         required_files.append(CANONICAL_FILES["features_obj"])
 
-    if bool((manifest or {}).get("pipeline_audits_required", False)):
+    terrain_meta = _safe_dict(manifest, "terrain")
+    if str(terrain_meta.get("water_state_mode") or "").strip().lower() == "sidecar":
+        required_files.append(TERRAIN_WATER_STATE_FILE)
+
+    # Detect pipeline bundle via explicit flag, bundle_kind, OR presence of any pipeline audit file on disk (H17)
+    any_pipeline_audit_on_disk = any((output_dir / af).exists() for af in PIPELINE_AUDIT_JSON_FILES)
+    bundle_kind_raw = (manifest or {}).get("bundle_kind")
+    flag_pipeline = bool((manifest or {}).get("pipeline_audits_required", False))
+    is_pipeline_bundle = flag_pipeline or (str(bundle_kind_raw or "").strip().lower() == "pipeline") or any_pipeline_audit_on_disk
+    if is_pipeline_bundle:
         required_files.extend(PIPELINE_AUDIT_JSON_FILES)
 
     reg_meta = _safe_dict(manifest, "regional_experimental")
-    reg_enabled = reg_meta.get("enabled") is True
+    reg_enabled = (reg_meta.get("enabled") is True) or (output_dir / "regional_experimental").exists()
     reg_zero_retained = (
-        reg_enabled
+        reg_meta.get("enabled") is True
         and reg_meta.get("retained_groups") == 0
         and reg_meta.get("retained_triangles") == 0
     )
@@ -313,7 +454,7 @@ def _evaluate_contract_and_completeness(
         if not fp.exists() or not fp.is_file():
             return False
         if reg_zero_retained and rel_f == "regional_experimental/buildings_retained.roles.uint8":
-            return True  # 0-byte role sidecar is valid when 0 triangles are retained
+            return True
         return fp.stat().st_size > 0
 
     present = [f for f in required_files if _file_present_ok(f)]
@@ -329,7 +470,7 @@ def _evaluate_contract_and_completeness(
         findings=tuple(f"Missing or empty required artifact: {m}" for m in missing),
     )
 
-    # Full manifest artifacts_sha256 integrity check: ALL required non-manifest files MUST be covered!
+    # Full manifest artifacts_sha256 integrity check with strict path containment & symlink rejection (H18)
     required_hashed = [f for f in required_files if f != CANONICAL_FILES["manifest"]]
     declared_hashes = (manifest or {}).get("artifacts_sha256")
     if manifest is None:
@@ -354,8 +495,12 @@ def _evaluate_contract_and_completeness(
         missing_from_hash_map = [f for f in required_hashed if f not in declared_hashes]
         missing_declared: list[str] = []
         mismatched_declared: list[str] = []
+        unsafe_paths: list[str] = []
         for fname, exp_sha in sorted(declared_hashes.items()):
-            p = output_dir / str(fname)
+            p, path_err = _is_safe_relative_artifact_path(output_dir, str(fname))
+            if path_err or p is None:
+                unsafe_paths.append(path_err or str(fname))
+                continue
             if not p.exists() or not p.is_file():
                 missing_declared.append(str(fname))
                 continue
@@ -364,6 +509,8 @@ def _evaluate_contract_and_completeness(
             if str(exp_sha).lower() != act_sha.lower():
                 mismatched_declared.append(str(fname))
         h_findings: list[str] = []
+        for up in unsafe_paths:
+            h_findings.append(up)
         for uh in missing_from_hash_map:
             h_findings.append(f"Required artifact is absent from manifest.artifacts_sha256: {uh}")
         for mf in missing_declared:
@@ -376,13 +523,14 @@ def _evaluate_contract_and_completeness(
             status=VerificationStatus.PASS if not h_findings else VerificationStatus.FAIL,
             required_for_full=True,
             coverage=CoverageInfo(
-                tested=len(declared_hashes) - len(missing_declared),
+                tested=max(0, len(declared_hashes) - len(missing_declared) - len(unsafe_paths)),
                 total=max(len(declared_hashes), len(required_hashed)),
                 sampling=False,
             ),
             metrics={
                 "declared_artifacts": len(declared_hashes),
                 "required_hashed_artifacts": len(required_hashed),
+                "unsafe_paths": unsafe_paths,
                 "missing_from_hash_map": missing_from_hash_map,
                 "missing_declared": missing_declared,
                 "mismatched_sha256": mismatched_declared,
@@ -390,7 +538,7 @@ def _evaluate_contract_and_completeness(
             findings=tuple(h_findings),
         )
 
-    # Source OSM relation completeness check (missing relation members in delivered domain)
+    # Source OSM relation completeness check
     src_int = (manifest or {}).get("source_integrity")
     src_findings: list[str] = []
     inc_in_domain = 0
@@ -413,17 +561,35 @@ def _evaluate_contract_and_completeness(
             or raw_inc_tot < 0
         ):
             src_findings.append("manifest.source_integrity counts must be non-negative integers.")
+        elif raw_inc_dom > raw_inc_tot:
+            src_findings.append(
+                f"manifest.source_integrity.incomplete_relations_in_domain ({raw_inc_dom}) > "
+                f"incomplete_relations_total ({raw_inc_tot})."
+            )
         else:
             src_tested = 1
             inc_in_domain = raw_inc_dom
             inc_total = raw_inc_tot
-            inc_list = src_int.get("incomplete_relations") or []
-            if inc_in_domain > 0:
-                sample_ids = [str(item.get("relation_id", "?")) for item in inc_list[:10] if isinstance(item, dict)]
+            inc_list = src_int.get("incomplete_relations")
+            if inc_list is not None and not isinstance(inc_list, list):
+                src_findings.append("manifest.source_integrity.incomplete_relations must be a JSON list.")
+            elif isinstance(inc_list, list):
+                if inc_total <= 200 and len(inc_list) != inc_total:
+                    src_findings.append(
+                        f"manifest.source_integrity.incomplete_relations length ({len(inc_list)}) != "
+                        f"incomplete_relations_total ({inc_total})."
+                    )
+                if inc_in_domain > 0:
+                    sample_ids = [str(item.get("relation_id", "?")) for item in inc_list[:10] if isinstance(item, dict)]
+                    src_findings.append(
+                        f"{inc_in_domain} OSM building/multipolygon relation(s) inside the requested AOI have missing or "
+                        f"unreconstructable members ({sample_ids}); cannot emit an unconditional completeness PASS."
+                    )
+            elif inc_in_domain > 0:
                 src_findings.append(
-                    f"{inc_in_domain} OSM building/multipolygon relation(s) inside the requested AOI have missing or "
-                    f"unreconstructable members ({sample_ids}); cannot emit an unconditional completeness PASS."
+                    f"{inc_in_domain} OSM building/multipolygon relation(s) inside the requested AOI have missing members."
                 )
+
     source_rel_check = CheckResult(
         check="source_relation_integrity",
         category=AssessmentCategory.INPUT_COMPLETENESS,
@@ -460,6 +626,22 @@ def _evaluate_contract_and_completeness(
                 f"Unsupported or invalid manifest length_unit={length_unit!r} (delivered meshes must be in meters 'm')."
             )
 
+        # Enforce bundle_kind vs pipeline_audits_required consistency (H17)
+        if bundle_kind_raw is not None:
+            bk = str(bundle_kind_raw).strip().lower()
+            if bk not in ("pipeline", "canonical"):
+                findings.append(f"Manifest bundle_kind must be 'pipeline' or 'canonical', got {bundle_kind_raw!r}.")
+            elif bk == "pipeline" and not flag_pipeline:
+                findings.append("Manifest bundle_kind='pipeline' contradicts pipeline_audits_required=false.")
+            elif bk == "canonical" and (flag_pipeline or any_pipeline_audit_on_disk):
+                findings.append(
+                    "Manifest bundle_kind='canonical' contradicts presence of pipeline audit files or pipeline_audits_required=true."
+                )
+        elif any_pipeline_audit_on_disk and not flag_pipeline:
+            findings.append(
+                "Pipeline audit JSON files are present on disk, but manifest.pipeline_audits_required is not true."
+            )
+
         sections: dict[str, dict[str, Any]] = {}
         for sec_name in _MANIFEST_REQUIRED_SECTIONS:
             sec_val = manifest.get(sec_name)
@@ -468,7 +650,6 @@ def _evaluate_contract_and_completeness(
             else:
                 sections[sec_name] = sec_val
 
-        # Declarative exact contract field checks (strict type-aware equality)
         for sec_name, fld_name, expected_val, desc in _MANIFEST_EXACT_FIELD_RULES:
             sec_dict = sections.get(sec_name)
             if sec_dict is None:
@@ -501,8 +682,11 @@ def _evaluate_contract_and_completeness(
                 if isinstance(seg_v, bool) or not isinstance(seg_v, int) or seg_v < 0:
                     findings.append(f"Manifest features.segments must be a non-negative integer, got {seg_v!r}.")
 
-        # Domain section is mandatory for pipeline outputs AND validated whenever explicitly non-null
-        domain_required = bool(manifest.get("pipeline_audits_required", False))
+        # Regional directory present without enabled=true is a manifest contradiction
+        if (output_dir / "regional_experimental").exists() and reg_meta.get("enabled") is not True:
+            findings.append("regional_experimental directory exists on disk, but manifest.regional_experimental.enabled is not true.")
+
+        domain_required = is_pipeline_bundle
         dom_raw = manifest.get("domain")
         if domain_required or (dom_raw is not None):
             if not isinstance(dom_raw, dict) or not dom_raw:
@@ -515,8 +699,31 @@ def _evaluate_contract_and_completeness(
                     hcrs = lt_m.get("horizontal_crs")
                     if not isinstance(hcrs, str) or not hcrs.strip():
                         findings.append("Manifest domain.local_transform.horizontal_crs must be a non-empty string.")
-                findings.extend(_check_extent_dict(dom_raw.get("requested_aoi_local"), "domain.requested_aoi_local"))
-                findings.extend(_check_extent_dict(dom_raw.get("delivered_domain_local"), "domain.delivered_domain_local"))
+                    for nf in ("origin_easting_m", "origin_northing_m", "vertical_offset_m"):
+                        if nf in lt_m:
+                            _, nerr = _parse_finite_manifest_number(lt_m[nf], f"domain.local_transform.{nf}")
+                            if nerr:
+                                findings.append(nerr)
+                    if "horizontal_unit_to_m" in lt_m:
+                        hu, herr = _parse_finite_manifest_number(lt_m["horizontal_unit_to_m"], "domain.local_transform.horizontal_unit_to_m")
+                        if herr:
+                            findings.append(herr)
+                        elif hu is not None and hu <= 0.0:
+                            findings.append(f"Manifest domain.local_transform.horizontal_unit_to_m must be > 0, got {hu}.")
+                req_vals, req_errs = _check_extent_dict(dom_raw.get("requested_aoi_local"), "domain.requested_aoi_local")
+                del_vals, del_errs = _check_extent_dict(dom_raw.get("delivered_domain_local"), "domain.delivered_domain_local")
+                findings.extend(req_errs)
+                findings.extend(del_errs)
+                if req_vals is not None and del_vals is not None:
+                    if (
+                        req_vals["xmin"] < del_vals["xmin"] - 1e-2
+                        or req_vals["ymin"] < del_vals["ymin"] - 1e-2
+                        or req_vals["xmax"] > del_vals["xmax"] + 1e-2
+                        or req_vals["ymax"] > del_vals["ymax"] + 1e-2
+                    ):
+                        findings.append(
+                            "Manifest domain.requested_aoi_local extends outside domain.delivered_domain_local."
+                        )
 
         contract_check = CheckResult(
             check="geometry_contract_manifest",
@@ -528,7 +735,147 @@ def _evaluate_contract_and_completeness(
             findings=tuple(findings),
         )
 
-    return comp_check, hash_check, source_rel_check, contract_check
+    return comp_check, hash_check, source_rel_check, contract_check, is_pipeline_bundle
+
+
+def _cross_check_pipeline_audits(
+    output_dir: pathlib.Path,
+    manifest: dict[str, Any],
+    *,
+    actual_groups: int | None,
+    catalog_group_ids: set[str] | None,
+) -> CheckResult:
+    """Validate pipeline audit JSONs and cross-check source_integrity, quarantine_audit, fusion_audit, attribution."""
+    audit_findings: list[str] = []
+    audit_tested = 0
+    expected_roots = {
+        "underground_audit.json": dict,
+        "fusion_and_height_audit.json": dict,
+        "quarantine_audit.json": dict,
+        "attribution_report.json": list,
+    }
+    parsed_audits: dict[str, Any] = {}
+    for af_name, exp_type in expected_roots.items():
+        af_p = output_dir / af_name
+        if not af_p.exists():
+            audit_findings.append(f"Required pipeline audit file missing: {af_name}")
+            continue
+        try:
+            parsed = json.loads(af_p.read_text(encoding="utf-8"))
+            audit_tested += 1
+            if not isinstance(parsed, exp_type):
+                audit_findings.append(
+                    f"Audit file {af_name} root must be {exp_type.__name__}, got {type(parsed).__name__}."
+                )
+            else:
+                parsed_audits[af_name] = parsed
+        except Exception as exc:
+            audit_findings.append(f"Audit file {af_name} is not valid JSON: {exc}")
+
+    # Cross-check attribution_report.json against manifest.attribution
+    if "attribution_report.json" in parsed_audits and "attribution" in manifest:
+        if manifest.get("attribution") != parsed_audits["attribution_report.json"]:
+            audit_findings.append("manifest.attribution disagrees with attribution_report.json.")
+
+    # Cross-check quarantine_audit.json internal consistency, built/quarantined disjointness, and source_integrity
+    qa = parsed_audits.get("quarantine_audit.json")
+    src_int = _safe_dict(manifest, "source_integrity")
+    if isinstance(qa, dict):
+        q_groups = qa.get("quarantined_groups")
+        if not isinstance(q_groups, list):
+            audit_findings.append("quarantine_audit.json 'quarantined_groups' must be a list.")
+        else:
+            if qa.get("groups_quarantined") != len(q_groups):
+                audit_findings.append(
+                    f"quarantine_audit.groups_quarantined ({qa.get('groups_quarantined')}) != len(quarantined_groups) ({len(q_groups)})."
+                )
+            if actual_groups is not None and qa.get("groups_built") != actual_groups:
+                audit_findings.append(
+                    f"quarantine_audit.groups_built ({qa.get('groups_built')}) != actual catalog groups ({actual_groups})."
+                )
+            # Recompute quarantine summary totals
+            q_area_sum = 0.0
+            q_vol_sum = 0.0
+            q_max_h = 0.0
+            q_gids: set[str] = set()
+            for qg in q_groups:
+                if not isinstance(qg, dict):
+                    audit_findings.append("quarantine_audit.quarantined_groups contains non-object entry.")
+                    continue
+                q_gids.add(str(qg.get("group_id", "")))
+                try:
+                    qa_i = float(qg.get("area_m2", 0.0))
+                    qv_i = float(qg.get("estimated_volume_m3", 0.0))
+                    qh_i = float(qg.get("max_height_m", 0.0))
+                    if not (math.isfinite(qa_i) and math.isfinite(qv_i) and math.isfinite(qh_i)):
+                        audit_findings.append("quarantine_audit.quarantined_groups contains non-finite impact metrics.")
+                    else:
+                        q_area_sum += qa_i
+                        q_vol_sum += qv_i
+                        if qh_i > q_max_h:
+                            q_max_h = qh_i
+                except (TypeError, ValueError):
+                    audit_findings.append("quarantine_audit.quarantined_groups contains non-numeric impact metrics.")
+            if catalog_group_ids is not None:
+                overlap_bq = catalog_group_ids & q_gids
+                if overlap_bq:
+                    audit_findings.append(
+                        f"Group IDs appear in BOTH built catalog and quarantine_audit: {sorted(overlap_bq)[:10]}."
+                    )
+            for k_sum, exp_v in (
+                ("quarantined_total_area_m2", q_area_sum),
+                ("quarantined_total_estimated_volume_m3", q_vol_sum),
+                ("quarantined_max_height_m", q_max_h),
+            ):
+                if k_sum in qa:
+                    v_decl, verr = _parse_finite_manifest_number(qa[k_sum], f"quarantine_audit.{k_sum}", min_val=0.0)
+                    if verr:
+                        audit_findings.append(verr)
+                    elif v_decl is not None and abs(v_decl - exp_v) > max(0.05, 1e-3 * max(exp_v, 1.0)):
+                        audit_findings.append(
+                            f"quarantine_audit.{k_sum} ({v_decl}) disagrees with recomputed total ({exp_v:.3f})."
+                        )
+
+        # Cross-check incomplete_relations full list against manifest.source_integrity
+        qa_inc_list = qa.get("incomplete_relations")
+        if isinstance(qa_inc_list, list):
+            qa_inc_tot = len(qa_inc_list)
+            qa_inc_dom = sum(1 for item in qa_inc_list if isinstance(item, dict) and item.get("in_requested_aoi"))
+            if "incomplete_relations_total" in src_int and src_int["incomplete_relations_total"] != qa_inc_tot:
+                audit_findings.append(
+                    f"manifest.source_integrity.incomplete_relations_total ({src_int['incomplete_relations_total']}) "
+                    f"disagrees with quarantine_audit.json incomplete_relations count ({qa_inc_tot})."
+                )
+            if "incomplete_relations_in_domain" in src_int and src_int["incomplete_relations_in_domain"] != qa_inc_dom:
+                audit_findings.append(
+                    f"manifest.source_integrity.incomplete_relations_in_domain ({src_int['incomplete_relations_in_domain']}) "
+                    f"disagrees with quarantine_audit.json in-domain count ({qa_inc_dom})."
+                )
+            if "incomplete_relations_in_domain" in qa and qa["incomplete_relations_in_domain"] != qa_inc_dom:
+                audit_findings.append(
+                    f"quarantine_audit.incomplete_relations_in_domain ({qa['incomplete_relations_in_domain']}) "
+                    f"disagrees with list count ({qa_inc_dom})."
+                )
+
+    # Cross-check fusion_and_height_audit.json ingest_stats.osm.incomplete_relations
+    fa = parsed_audits.get("fusion_and_height_audit.json")
+    if isinstance(fa, dict):
+        osm_st = _safe_dict(_safe_dict(fa, "ingest_stats"), "osm")
+        if "incomplete_relations" in osm_st and "incomplete_relations_total" in src_int:
+            if osm_st["incomplete_relations"] != src_int["incomplete_relations_total"]:
+                audit_findings.append(
+                    f"fusion_and_height_audit ingest_stats.osm.incomplete_relations ({osm_st['incomplete_relations']}) "
+                    f"disagrees with manifest.source_integrity.incomplete_relations_total ({src_int['incomplete_relations_total']})."
+                )
+
+    return CheckResult(
+        check="pipeline_audit_json_validity",
+        category=AssessmentCategory.INPUT_COMPLETENESS,
+        status=VerificationStatus.PASS if (not audit_findings and audit_tested == len(expected_roots)) else VerificationStatus.FAIL,
+        required_for_full=True,
+        coverage=CoverageInfo(tested=audit_tested, total=len(expected_roots), sampling=False),
+        findings=tuple(audit_findings),
+    )
 
 
 def _compute_overall_acceptance(
@@ -608,13 +955,13 @@ def verify_artifact_directory(
     checks: list[CheckResult] = []
     hashes: dict[str, str] = {}
 
-    for key, fname in CANONICAL_FILES.items():
+    for _key, fname in CANONICAL_FILES.items():
         p = output_dir / fname
-        if p.exists() and p.is_file():
+        if p.exists() and p.is_file() and not p.is_symlink():
             hashes[fname] = sha256_file(p)
 
     manifest, manifest_err = _load_manifest(output_dir)
-    comp_check, hash_check, source_rel_check, contract_check = _evaluate_contract_and_completeness(
+    comp_check, hash_check, source_rel_check, contract_check, is_pipeline_bundle = _evaluate_contract_and_completeness(
         output_dir, manifest, manifest_err, hashes
     )
     checks.append(comp_check)
@@ -624,48 +971,14 @@ def verify_artifact_directory(
     terrain_suit_check = _evaluate_terrain_suitability(manifest)
     checks.append(terrain_suit_check)
 
-    # Validate pipeline audit JSON files are actually parseable JSON with expected root types
-    if manifest is not None and bool(manifest.get("pipeline_audits_required", False)):
-        audit_json_findings: list[str] = []
-        audit_tested = 0
-        expected_roots = {
-            "underground_audit.json": dict,
-            "fusion_and_height_audit.json": dict,
-            "quarantine_audit.json": dict,
-            "attribution_report.json": list,
-        }
-        for af_name, exp_type in expected_roots.items():
-            af_p = output_dir / af_name
-            if not af_p.exists():
-                continue
-            try:
-                parsed = json.loads(af_p.read_text(encoding="utf-8"))
-                audit_tested += 1
-                if not isinstance(parsed, exp_type):
-                    audit_json_findings.append(
-                        f"Audit file {af_name} root must be {exp_type.__name__}, got {type(parsed).__name__}."
-                    )
-            except Exception as exc:
-                audit_json_findings.append(f"Audit file {af_name} is not valid JSON: {exc}")
-        checks.append(
-            CheckResult(
-                check="pipeline_audit_json_validity",
-                category=AssessmentCategory.INPUT_COMPLETENESS,
-                status=VerificationStatus.PASS if (not audit_json_findings and audit_tested == len(expected_roots)) else VerificationStatus.FAIL,
-                required_for_full=True,
-                coverage=CoverageInfo(tested=audit_tested, total=len(expected_roots), sampling=False),
-                findings=tuple(audit_json_findings),
-            )
-        )
-
     # Extract embedding & terrain mode from manifest with strict finite numeric validation
     emb_meta = (manifest or {}).get("embedding")
     req_embed_val = DEFAULT_EMBED_TARGET_M
     min_acc_embed_val = DEFAULT_MIN_ACCEPTABLE_EMBED_M
     emb_valid = True
     if isinstance(emb_meta, dict):
-        rv, rerr = _parse_finite_manifest_number(emb_meta.get("requested_depth_m"), "embedding.requested_depth_m", min_val=0.0)
-        mv, merr = _parse_finite_manifest_number(emb_meta.get("min_acceptable_depth_m"), "embedding.min_acceptable_depth_m", min_val=0.0)
+        rv, _ = _parse_finite_manifest_number(emb_meta.get("requested_depth_m"), "embedding.requested_depth_m", min_val=0.0)
+        mv, _ = _parse_finite_manifest_number(emb_meta.get("min_acceptable_depth_m"), "embedding.min_acceptable_depth_m", min_val=0.0)
         if rv is not None:
             req_embed_val = rv
         else:
@@ -681,135 +994,164 @@ def verify_artifact_directory(
     terrain_meta = (manifest or {}).get("terrain")
     terrain_mode_str = str(terrain_meta.get("mode", "")).lower() if isinstance(terrain_meta, dict) else ""
     raw_dsm_override = terrain_meta.get("experimental_dsm_override", False) if isinstance(terrain_meta, dict) else False
-    # Require BOTH mode == "dsm" AND explicit boolean True override before tolerating roof overlap
     is_dsm_override = (terrain_mode_str == TerrainMode.DSM.value) and (raw_dsm_override is True)
 
-    # 1. Terrain STL
+    # 1. Terrain STL (wrapped under structured exception boundary)
     terrain_path = output_dir / CANONICAL_FILES["terrain_stl"]
-    terrain_check, terrain_mesh = verify_terrain_stl(terrain_path)
-    checks.append(terrain_check)
-
-    # 2. Buildings STL structure & quality (strict-quality profile enforces AR/angle gate!)
-    buildings_path = output_dir / CANONICAL_FILES["buildings_stl"]
-    bld_struct_check, bld_stl = verify_stl_structure_and_quality(
-        buildings_path,
-        enforce_quality_gate=(profile == "strict-quality"),
+    t_res, t_err = _run_checked_stage(
+        "terrain_stl_integrity",
+        AssessmentCategory.GEOMETRY_VALIDITY,
+        lambda: verify_terrain_stl(terrain_path),
     )
-    checks.append(bld_struct_check)
+    if t_err is not None or t_res is None:
+        checks.append(t_err or CheckResult(
+            check="terrain_stl_integrity",
+            category=AssessmentCategory.GEOMETRY_VALIDITY,
+            status=VerificationStatus.FAIL,
+            coverage=CoverageInfo(tested=0, total=1, sampling=False),
+            findings=("Terrain STL verification failed unexpectedly.",),
+        ))
+        terrain_mesh = None
+    else:
+        terrain_check, terrain_mesh = t_res
+        checks.append(terrain_check)
+
+    # 2. Buildings STL structure & quality (wrapped under structured exception boundary)
+    buildings_path = output_dir / CANONICAL_FILES["buildings_stl"]
+    b_res, b_err = _run_checked_stage(
+        "buildings_stl_structure_and_quality",
+        AssessmentCategory.GEOMETRY_VALIDITY,
+        lambda: verify_stl_structure_and_quality(
+            buildings_path,
+            enforce_quality_gate=(profile == "strict-quality"),
+        ),
+    )
+    if b_err is not None or b_res is None:
+        checks.append(b_err or CheckResult(
+            check="buildings_stl_structure_and_quality",
+            category=AssessmentCategory.GEOMETRY_VALIDITY,
+            status=VerificationStatus.FAIL,
+            coverage=CoverageInfo(tested=0, total=1, sampling=False),
+            findings=("Buildings STL verification failed unexpectedly.",),
+        ))
+        bld_stl = None
+    else:
+        bld_struct_check, bld_stl = b_res
+        checks.append(bld_struct_check)
 
     # 3. Buildings topology, self-intersection, role sidecar, catalog, grounding, and above-ground features
     is_quick = level == VerificationLevel.QUICK
     roles_arr = None
+    actual_groups: int | None = None
+    catalog_group_ids: set[str] | None = None
+    catalog_path = output_dir / CANONICAL_FILES["buildings_catalog"]
+    members_path = output_dir / CANONICAL_FILES["building_members"]
+    changes_path = output_dir / CANONICAL_FILES["geometry_changes"]
+
     try:
         if bld_stl is not None and bld_stl.n_triangles > 0:
-            topo_check, topo = verify_closed_shell_topology(bld_stl)
-            checks.append(topo_check)
+            topo_res, topo_err = _run_checked_stage(
+                "buildings_closed_shell_topology",
+                AssessmentCategory.GEOMETRY_VALIDITY,
+                lambda: verify_closed_shell_topology(bld_stl),
+            )
+            if topo_err is not None or topo_res is None:
+                checks.append(topo_err)
+                topo = None
+            else:
+                topo_check, topo = topo_res
+                checks.append(topo_check)
 
-            if check_self_intersection and not is_quick:
-                checks.append(
-                    verify_self_intersections(
+            if check_self_intersection and not is_quick and topo is not None:
+                si_res, si_err = _run_checked_stage(
+                    "buildings_self_intersection",
+                    AssessmentCategory.GEOMETRY_VALIDITY,
+                    lambda: verify_self_intersections(
                         topo,
                         max_triangles_exhaustive=max_self_intersection_tris,
-                    )
+                    ),
                 )
+                checks.append(si_err if si_err is not None else si_res)
             else:
                 checks.append(
                     CheckResult(
                         check="buildings_self_intersection",
                         category=AssessmentCategory.GEOMETRY_VALIDITY,
-                        status=VerificationStatus.SKIPPED,
+                        status=VerificationStatus.SKIPPED if (is_quick or not check_self_intersection) else VerificationStatus.INCONCLUSIVE,
                         required_for_full=True,
                         coverage=CoverageInfo(tested=0, total=bld_stl.n_triangles, sampling=True),
-                        findings=("Self-intersection check skipped in quick mode or disabled by flag.",),
+                        findings=(
+                            "Self-intersection check skipped in quick mode or disabled by flag."
+                            if (is_quick or not check_self_intersection)
+                            else "Cannot evaluate self-intersections because topology stage failed.",
+                        ),
                     )
                 )
 
             if check_trimesh:
-                checks.append(verify_with_trimesh_optional(buildings_path))
+                tm_res, tm_err = _run_checked_stage(
+                    "buildings_trimesh_crosscheck",
+                    AssessmentCategory.GEOMETRY_VALIDITY,
+                    lambda: verify_with_trimesh_optional(buildings_path),
+                    required_for_full=False,
+                )
+                checks.append(tm_err if tm_err is not None else tm_res)
 
             roles_path = output_dir / CANONICAL_FILES["buildings_roles"]
-            role_check, roles_arr = verify_roles_sidecar(bld_stl, roles_path)
-            checks.append(role_check)
-
-            catalog_path = output_dir / CANONICAL_FILES["buildings_catalog"]
-            cat_check = verify_catalog_and_group_volumes(
-                bld_stl,
-                catalog_path,
-                roles=roles_arr,
-                require_planar_evidence=(not is_quick),
+            role_res, role_err = _run_checked_stage(
+                "buildings_role_sidecar",
+                AssessmentCategory.GEOMETRY_VALIDITY,
+                lambda: verify_roles_sidecar(bld_stl, roles_path),
             )
-            checks.append(cat_check)
+            if role_err is not None or role_res is None:
+                checks.append(role_err)
+                roles_arr = None
+            else:
+                role_check, roles_arr = role_res
+                checks.append(role_check)
 
-            checks.append(
-                verify_members_and_changes_parquets(
-                    output_dir / CANONICAL_FILES["building_members"],
-                    output_dir / CANONICAL_FILES["geometry_changes"],
+            cat_res, cat_err = _run_checked_stage(
+                "buildings_catalog_byte_spans_and_volumes",
+                AssessmentCategory.GEOMETRY_VALIDITY,
+                lambda: verify_catalog_and_group_volumes(
+                    bld_stl,
+                    catalog_path,
+                    roles=roles_arr,
+                    members_path=members_path,
+                    require_planar_evidence=(not is_quick),
+                    check_footprints=(not is_quick),
+                ),
+            )
+            if cat_err is not None or cat_res is None:
+                checks.append(cat_err)
+                actual_groups = None
+            else:
+                checks.append(cat_res)
+                actual_groups = int(cat_res.metrics.get("total_groups", 0))
+                try:
+                    ct_ids = pq.read_table(catalog_path, columns=["group_id"])
+                    catalog_group_ids = {str(x) for x in ct_ids["group_id"].to_pylist()}
+                except Exception:
+                    catalog_group_ids = None
+
+            mc_res, mc_err = _run_checked_stage(
+                "parquet_provenance_and_changes_integrity",
+                AssessmentCategory.INPUT_COMPLETENESS,
+                lambda: verify_members_and_changes_parquets(
+                    members_path,
+                    changes_path,
                     catalog_path,
                     manifest=manifest,
                     quarantine_audit_path=output_dir / "quarantine_audit.json",
-                )
+                ),
             )
-
-            # Manifest semantic count cross-checks against verified binary/Parquet artifacts
-            if manifest is not None:
-                sem_findings: list[str] = []
-                b_meta = manifest.get("buildings")
-                t_meta = manifest.get("terrain")
-                actual_groups = int(cat_check.metrics.get("total_groups", 0))
-                tested_counts = 0
-
-                if not isinstance(b_meta, dict) or "groups" not in b_meta:
-                    sem_findings.append("Manifest missing required integer 'buildings.groups'.")
-                elif isinstance(b_meta["groups"], bool) or not isinstance(b_meta["groups"], int):
-                    sem_findings.append(f"Manifest buildings.groups must be an integer, got {b_meta['groups']!r}.")
-                else:
-                    tested_counts += 1
-                    if b_meta["groups"] != actual_groups:
-                        sem_findings.append(
-                            f"Manifest buildings.groups ({b_meta['groups']}) disagrees with buildings_catalog.parquet ({actual_groups})."
-                        )
-
-                if not isinstance(b_meta, dict) or "triangles" not in b_meta:
-                    sem_findings.append("Manifest missing required integer 'buildings.triangles'.")
-                elif isinstance(b_meta["triangles"], bool) or not isinstance(b_meta["triangles"], int):
-                    sem_findings.append(f"Manifest buildings.triangles must be an integer, got {b_meta['triangles']!r}.")
-                else:
-                    tested_counts += 1
-                    if b_meta["triangles"] != bld_stl.n_triangles:
-                        sem_findings.append(
-                            f"Manifest buildings.triangles ({b_meta['triangles']}) disagrees with buildings.stl ({bld_stl.n_triangles})."
-                        )
-
-                if not isinstance(t_meta, dict) or "triangles" not in t_meta:
-                    sem_findings.append("Manifest missing required integer 'terrain.triangles'.")
-                elif isinstance(t_meta["triangles"], bool) or not isinstance(t_meta["triangles"], int):
-                    sem_findings.append(f"Manifest terrain.triangles must be an integer, got {t_meta['triangles']!r}.")
-                elif terrain_mesh is not None:
-                    tested_counts += 1
-                    if t_meta["triangles"] != len(terrain_mesh.verts):
-                        sem_findings.append(
-                            f"Manifest terrain.triangles ({t_meta['triangles']}) disagrees with terrain.stl ({len(terrain_mesh.verts)})."
-                        )
-
-                checks.append(
-                    CheckResult(
-                        check="manifest_semantic_counts",
-                        category=AssessmentCategory.MODELING_FIDELITY,
-                        status=VerificationStatus.PASS if (not sem_findings and tested_counts == 3) else VerificationStatus.FAIL,
-                        required_for_full=True,
-                        coverage=CoverageInfo(tested=tested_counts, total=3, sampling=False),
-                        metrics={
-                            "actual_building_groups": actual_groups,
-                            "actual_building_triangles": bld_stl.n_triangles,
-                            "actual_terrain_triangles": len(terrain_mesh.verts) if terrain_mesh is not None else None,
-                        },
-                        findings=tuple(sem_findings),
-                    )
-                )
+            checks.append(mc_err if mc_err is not None else mc_res)
 
             if terrain_mesh is not None:
-                checks.append(
-                    verify_building_grounding(
+                gnd_res, gnd_err = _run_checked_stage(
+                    "buildings_grounding_exact_overlay",
+                    AssessmentCategory.GEOMETRY_VALIDITY,
+                    lambda: verify_building_grounding(
                         bld_stl,
                         terrain_mesh,
                         roles=roles_arr,
@@ -817,17 +1159,21 @@ def verify_artifact_directory(
                         min_acceptable_embed_m=min_acc_embed_m,
                         allow_dsm_roof_overlap=is_dsm_override,
                         sample_limit=quick_sample_limit if is_quick else None,
-                    )
+                    ),
                 )
+                checks.append(gnd_err if gnd_err is not None else gnd_res)
                 if catalog_path.exists():
-                    checks.append(
-                        verify_catalog_footprint_grounding(
+                    cfg_res, cfg_err = _run_checked_stage(
+                        "catalog_footprint_grounding",
+                        AssessmentCategory.GEOMETRY_VALIDITY,
+                        lambda: verify_catalog_footprint_grounding(
                             catalog_path,
                             terrain_mesh,
                             min_acceptable_embed_m=min_acc_embed_m,
                             sample_limit=quick_sample_limit if is_quick else None,
-                        )
+                        ),
                     )
+                    checks.append(cfg_err if cfg_err is not None else cfg_res)
             else:
                 checks.append(
                     CheckResult(
@@ -839,6 +1185,117 @@ def verify_artifact_directory(
                         findings=("Cannot evaluate grounding because terrain.stl failed validation.",),
                     )
                 )
+
+        # Manifest semantic counts, terrain hashes, and domain-vs-terrain geometry cross-checks
+        if manifest is not None:
+            sem_findings: list[str] = []
+            b_meta = manifest.get("buildings")
+            t_meta = manifest.get("terrain")
+            tested_counts = 0
+
+            if not isinstance(b_meta, dict) or "groups" not in b_meta:
+                sem_findings.append("Manifest missing required integer 'buildings.groups'.")
+            elif isinstance(b_meta["groups"], bool) or not isinstance(b_meta["groups"], int):
+                sem_findings.append(f"Manifest buildings.groups must be an integer, got {b_meta['groups']!r}.")
+            elif actual_groups is not None:
+                tested_counts += 1
+                if b_meta["groups"] != actual_groups:
+                    sem_findings.append(
+                        f"Manifest buildings.groups ({b_meta['groups']}) disagrees with buildings_catalog.parquet ({actual_groups})."
+                    )
+
+            if not isinstance(b_meta, dict) or "triangles" not in b_meta:
+                sem_findings.append("Manifest missing required integer 'buildings.triangles'.")
+            elif isinstance(b_meta["triangles"], bool) or not isinstance(b_meta["triangles"], int):
+                sem_findings.append(f"Manifest buildings.triangles must be an integer, got {b_meta['triangles']!r}.")
+            elif bld_stl is not None:
+                tested_counts += 1
+                if b_meta["triangles"] != bld_stl.n_triangles:
+                    sem_findings.append(
+                        f"Manifest buildings.triangles ({b_meta['triangles']}) disagrees with buildings.stl ({bld_stl.n_triangles})."
+                    )
+
+            if not isinstance(t_meta, dict) or "triangles" not in t_meta:
+                sem_findings.append("Manifest missing required integer 'terrain.triangles'.")
+            elif isinstance(t_meta["triangles"], bool) or not isinstance(t_meta["triangles"], int):
+                sem_findings.append(f"Manifest terrain.triangles must be an integer, got {t_meta['triangles']!r}.")
+            elif terrain_mesh is not None:
+                tested_counts += 1
+                if t_meta["triangles"] != len(terrain_mesh.verts):
+                    sem_findings.append(
+                        f"Manifest terrain.triangles ({t_meta['triangles']}) disagrees with terrain.stl ({len(terrain_mesh.verts)})."
+                    )
+
+            # Terrain STL SHA256 and independent content_sha256 cross-checks (P1-05)
+            if isinstance(t_meta, dict):
+                act_t_sha = hashes.get(CANONICAL_FILES["terrain_stl"])
+                decl_t_stl_sha = t_meta.get("stl_sha256")
+                if decl_t_stl_sha is not None and act_t_sha is not None:
+                    if str(decl_t_stl_sha).lower() != act_t_sha.lower():
+                        sem_findings.append(
+                            f"Manifest terrain.stl_sha256 ({decl_t_stl_sha}) disagrees with actual terrain.stl SHA256 ({act_t_sha})."
+                        )
+                decl_t_content_sha = t_meta.get("content_sha256")
+                if decl_t_content_sha is not None and terrain_mesh is not None:
+                    rec_c_sha, c_errs = _recompute_terrain_content_sha256_independent(terrain_mesh, output_dir, t_meta)
+                    sem_findings.extend(c_errs)
+                    if rec_c_sha is not None and str(decl_t_content_sha).lower() != rec_c_sha.lower():
+                        # Allow legacy synthetic fixtures where content_sha256 == stl_sha256 when water_state_mode is absent
+                        if not ("water_state_mode" not in t_meta and act_t_sha and str(decl_t_content_sha).lower() == act_t_sha.lower()):
+                            sem_findings.append(
+                                f"Manifest terrain.content_sha256 ({decl_t_content_sha}) disagrees with independently "
+                                f"reconstructed terrain grid hash ({rec_c_sha})."
+                            )
+
+            # Domain delivered_domain_local vs actual terrain.stl XY bounding box cross-check
+            dom_m = manifest.get("domain")
+            if isinstance(dom_m, dict) and terrain_mesh is not None:
+                dl_vals, _ = _check_extent_dict(dom_m.get("delivered_domain_local"), "domain.delivered_domain_local")
+                if dl_vals is not None:
+                    tx_min = float(terrain_mesh.verts[:, :, 0].min())
+                    tx_max = float(terrain_mesh.verts[:, :, 0].max())
+                    ty_min = float(terrain_mesh.verts[:, :, 1].min())
+                    ty_max = float(terrain_mesh.verts[:, :, 1].max())
+                    if (
+                        abs(dl_vals["xmin"] - tx_min) > 1e-2
+                        or abs(dl_vals["xmax"] - tx_max) > 1e-2
+                        or abs(dl_vals["ymin"] - ty_min) > 1e-2
+                        or abs(dl_vals["ymax"] - ty_max) > 1e-2
+                    ):
+                        sem_findings.append(
+                            f"Manifest domain.delivered_domain_local ({dl_vals}) disagrees with terrain.stl XY bounds "
+                            f"([{tx_min:.3f}, {ty_min:.3f}, {tx_max:.3f}, {ty_max:.3f}])."
+                        )
+
+            checks.append(
+                CheckResult(
+                    check="manifest_semantic_counts",
+                    category=AssessmentCategory.MODELING_FIDELITY,
+                    status=VerificationStatus.PASS if (not sem_findings and tested_counts == 3) else VerificationStatus.FAIL,
+                    required_for_full=True,
+                    coverage=CoverageInfo(tested=tested_counts, total=3, sampling=False),
+                    metrics={
+                        "actual_building_groups": actual_groups,
+                        "actual_building_triangles": bld_stl.n_triangles if bld_stl is not None else None,
+                        "actual_terrain_triangles": len(terrain_mesh.verts) if terrain_mesh is not None else None,
+                    },
+                    findings=tuple(sem_findings),
+                )
+            )
+
+            # Pipeline audit JSON validation & cross-checks
+            if is_pipeline_bundle:
+                pa_res, pa_err = _run_checked_stage(
+                    "pipeline_audit_json_validity",
+                    AssessmentCategory.INPUT_COMPLETENESS,
+                    lambda: _cross_check_pipeline_audits(
+                        output_dir,
+                        manifest,
+                        actual_groups=actual_groups,
+                        catalog_group_ids=catalog_group_ids,
+                    ),
+                )
+                checks.append(pa_err if pa_err is not None else pa_res)
 
         # 4. Above-ground features OBJ (verified against BOTH terrain AND delivered buildings.stl!)
         features_path = output_dir / CANONICAL_FILES["features_obj"]
@@ -852,14 +1309,17 @@ def verify_artifact_directory(
         )
         if features_path.exists():
             if terrain_mesh is not None:
-                checks.append(
-                    verify_above_ground_features(
+                f_res, f_err = _run_checked_stage(
+                    "above_ground_features_exact",
+                    AssessmentCategory.GEOMETRY_VALIDITY,
+                    lambda: verify_above_ground_features(
                         features_path,
                         terrain_mesh,
                         buildings_stl=bld_stl,
                         expected_segments=int(expected_feat_segs) if expected_feat_segs is not None else None,
-                    )
+                    ),
                 )
+                checks.append(f_err if f_err is not None else f_res)
             else:
                 checks.append(
                     CheckResult(
@@ -919,7 +1379,10 @@ def verify_artifact_directory(
                     reg_hash_findings.append("regional_manifest.json is missing non-empty artifacts_sha256.")
                 else:
                     for rf_name, exp_sha in sorted(reg_hashes.items()):
-                        rp_file = reg_dir / str(rf_name)
+                        rp_file, rpath_err = _is_safe_relative_artifact_path(reg_dir, str(rf_name))
+                        if rpath_err or rp_file is None:
+                            reg_hash_findings.append(rpath_err or f"Unsafe regional path: {rf_name}")
+                            continue
                         empty_ok = reg_zero_retained and str(rf_name) == "buildings_retained.roles.uint8"
                         if not rp_file.exists() or (not empty_ok and rp_file.stat().st_size == 0):
                             reg_hash_findings.append(f"Regional artifact missing or empty: {rf_name}")
@@ -947,23 +1410,42 @@ def verify_artifact_directory(
         rem_cat_path = reg_dir / "buildings_removed_catalog.parquet"
         tiles_path = reg_dir / "z0_residual_tiles.parquet"
 
-        ret_struct_check, ret_stl_obj = verify_stl_structure_and_quality(
-            ret_stl_path,
-            check_name="regional_retained_stl_structure_and_quality",
-            enforce_quality_gate=(profile == "strict-quality"),
-            allow_empty=reg_zero_retained,
+        rs_res, rs_err = _run_checked_stage(
+            "regional_retained_stl_structure_and_quality",
+            AssessmentCategory.GEOMETRY_VALIDITY,
+            lambda: verify_stl_structure_and_quality(
+                ret_stl_path,
+                check_name="regional_retained_stl_structure_and_quality",
+                enforce_quality_gate=(profile == "strict-quality"),
+                allow_empty=reg_zero_retained,
+            ),
         )
-        checks.append(ret_struct_check)
+        if rs_err is not None or rs_res is None:
+            checks.append(rs_err)
+            ret_stl_obj = None
+        else:
+            ret_struct_check, ret_stl_obj = rs_res
+            checks.append(ret_struct_check)
+
         try:
             if ret_stl_obj is not None and ret_stl_obj.n_triangles > 0:
-                ret_topo_check, _ = verify_closed_shell_topology(
-                    ret_stl_obj, check_name="regional_retained_closed_shell_topology"
+                rt_res, rt_err = _run_checked_stage(
+                    "regional_retained_closed_shell_topology",
+                    AssessmentCategory.GEOMETRY_VALIDITY,
+                    lambda: verify_closed_shell_topology(
+                        ret_stl_obj, check_name="regional_retained_closed_shell_topology"
+                    ),
                 )
-                checks.append(ret_topo_check)
-                ret_role_check, _ = verify_roles_sidecar(
-                    ret_stl_obj, ret_roles_path, check_name="regional_retained_role_sidecar"
+                checks.append(rt_err if rt_err is not None else rt_res[0])
+
+                rr_res, rr_err = _run_checked_stage(
+                    "regional_retained_role_sidecar",
+                    AssessmentCategory.GEOMETRY_VALIDITY,
+                    lambda: verify_roles_sidecar(
+                        ret_stl_obj, ret_roles_path, check_name="regional_retained_role_sidecar"
+                    ),
                 )
-                checks.append(ret_role_check)
+                checks.append(rr_err if rr_err is not None else rr_res[0])
         finally:
             if ret_stl_obj is not None:
                 ret_stl_obj.close()
@@ -979,18 +1461,24 @@ def verify_artifact_directory(
             else None
         )
         perim_clr = float(reg_man_data.get("perimeter_clearance_m", reg_meta.get("perimeter_clearance_m", 0.0)) or 0.0)
-        checks.append(
-            verify_regional_disjoint_inventory(
+        ri_res, ri_err = _run_checked_stage(
+            "regional_disjoint_inventory",
+            AssessmentCategory.MODELING_FIDELITY,
+            lambda: verify_regional_disjoint_inventory(
                 buildings_path,
                 output_dir / CANONICAL_FILES["buildings_catalog"],
                 ret_stl_path,
                 ret_cat_path,
                 rem_cat_path,
+                full_roles_path=output_dir / CANONICAL_FILES["buildings_roles"],
+                retained_roles_path=ret_roles_path,
                 residual_tiles_path=tiles_path,
+                regional_manifest=reg_man_data if reg_man_data else None,
                 perimeter_clearance_m=perim_clr,
                 domain_bounds_xy=bnds_tuple,
-            )
+            ),
         )
+        checks.append(ri_err if ri_err is not None else ri_res)
 
     # 4b. Profile-specific acceptance checks
     if profile == "shenzhen-v31":

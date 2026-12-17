@@ -464,7 +464,7 @@ def _build_stepped_shell_attempt(
                             holes_after=len(p.interiors),
                             elevation_delta_m=0.0,
                             changes_physical_connectivity=True,
-                            original_wkb=orig_g.wkb,
+                            original_wkb=p_before.wkb,
                             resulting_wkb=p.wkb,
                         )
                     )
@@ -477,6 +477,8 @@ def _build_stepped_shell_attempt(
     if group_union.is_empty:
         return SteppedShellResult(ok=False, error="empty_group_union")
     g_polys = extract_polygons(group_union, min_area=repair_policy.min_member_area_m2)
+    if not g_polys:
+        return SteppedShellResult(ok=False, error="empty_group_union")
     t_mins, t_maxs, t_refs, t_areas = [], [], [], []
     for gp in g_polys:
         st = terrain.polygon_z_extrema(gp, ground_reference_method=ground_reference_method)
@@ -484,9 +486,12 @@ def _build_stepped_shell_attempt(
         t_maxs.append(st.t_max)
         t_refs.append(st.t_ref)
         t_areas.append(float(gp.area))
+    tot_t_area = sum(t_areas)
+    if tot_t_area <= 0.0:
+        return SteppedShellResult(ok=False, error="empty_group_union")
     group_t_min = min(t_mins)
     group_t_max = max(t_maxs)
-    group_t_ref = sum(tr * ta for tr, ta in zip(t_refs, t_areas)) / max(sum(t_areas), 1.0)
+    group_t_ref = sum(tr * ta for tr, ta in zip(t_refs, t_areas)) / tot_t_area
     use_unified_bot = (group_t_max - group_t_min) <= 10.0
     group_z_bot = canon_f32(group_t_min - repair_policy.embed_target_m)
 
@@ -565,19 +570,48 @@ def _build_stepped_shell_attempt(
     if not faces:
         return SteppedShellResult(ok=False, error="empty_planar_partition")
 
-    # Stage 2: Post-planar-partition policy arbitration
+    # Stage 2: Two-pass post-planar-partition policy arbitration
+    # Pass 1 identifies low-trust members that actually competed on a shared face with a higher-trust
+    # member, so ghost-skirt suppression never deletes independent nearby small low-trust buildings.
     active_faces: list[Polygon] = []
     face_intervals: list[list[tuple[float, float]]] = []
     face_t_minmax: list[tuple[float, float]] = []
     face_source_ids: list[tuple[str, ...]] = []
+    face_winner_indices: list[list[int]] = []
     cross_source_contests: list[dict[str, Any]] = []
 
     member_dicts = [mm for mm, _ in snapped_members]
     group_has_high = trust_policy.group_has_high_trust([str(mm.get("source", "")) for mm in member_dicts])
-
+    face_coverings: list[tuple[Polygon, list[int]]] = []
     for f in faces:
         rp_pt = f.representative_point()
         covering = [idx_m for idx_m, (_m, p) in enumerate(snapped_members) if p.covers(rp_pt)]
+        face_coverings.append((f, covering))
+
+    competing_low_trust_indices: set[int] = set()
+    if group_has_high:
+        for f, covering in face_coverings:
+            if len(covering) < 2:
+                continue
+            d_probe = trust_policy.evaluate_atomic_face(
+                f,
+                covering,
+                member_dicts,
+                group_has_high_trust=group_has_high,
+                group_member_count=len(snapped_members),
+                repair_policy=repair_policy,
+                resolved_intervals=member_intervals,
+                competing_low_trust_indices=None,
+            )
+            winners_set = set(d_probe.winner_indices)
+            for idx_m in covering:
+                if (
+                    idx_m not in winners_set
+                    and trust_policy.rank_of(str(member_dicts[idx_m].get("source", ""))) <= trust_policy.low_trust_max_rank
+                ):
+                    competing_low_trust_indices.add(idx_m)
+
+    for f, covering in face_coverings:
         decision = trust_policy.evaluate_atomic_face(
             f,
             covering,
@@ -585,6 +619,8 @@ def _build_stepped_shell_attempt(
             group_has_high_trust=group_has_high,
             group_member_count=len(snapped_members),
             repair_policy=repair_policy,
+            resolved_intervals=member_intervals,
+            competing_low_trust_indices=competing_low_trust_indices,
         )
         if decision.contest_record is not None:
             cross_source_contests.append(decision.contest_record)
@@ -654,6 +690,7 @@ def _build_stepped_shell_attempt(
         face_intervals.append(ivs)
         face_t_minmax.append((f_stats.t_min, f_stats.t_max))
         face_source_ids.append(win_src_ids)
+        face_winner_indices.append(list(decision.winner_indices))
 
     if not active_faces:
         return SteppedShellResult(ok=False, error="no_active_faces")
@@ -1085,33 +1122,44 @@ def _build_stepped_shell_attempt(
     try:
         fp_sym_area = float(fp_union.symmetric_difference(raw_union).area)
     except Exception:
-        fp_sym_area = area_diff
+        try:
+            fp_sym_area = float(make_valid(fp_union).symmetric_difference(make_valid(raw_union)).area)
+        except Exception:
+            return SteppedShellResult(
+                ok=False,
+                error="footprint_fidelity_symdiff_failed",
+                geometry_changes=changes,
+                cross_source_contests=cross_source_contests,
+            )
     fp_sym_frac = fp_sym_area / max(in_area, 1e-9)
 
-    has_auth_area_change = any(
-        c.operation
-        in (
-            "hole_dropped",
-            "ghost_skirt_suppressed",
-            "pinch_relief_cut",
-            "enclosed_void_filled",
-            "footprint_simplified",
-        )
-        for c in changes
+    auth_ops = (
+        "hole_dropped",
+        "ghost_skirt_suppressed",
+        "pinch_relief_cut",
+        "enclosed_void_filled",
+        "footprint_simplified",
     )
+    authorized_area_delta = sum(abs(float(c.area_after_m2) - float(c.area_before_m2)) for c in changes if c.operation in auth_ops)
+    has_auth_area_change = any(c.operation in auth_ops for c in changes)
+    unexplained_area_diff = max(0.0, area_diff - authorized_area_delta)
+    unexplained_sym_area = max(0.0, fp_sym_area - authorized_area_delta)
+    unexplained_drift_frac = unexplained_area_diff / max(in_area, 1e-9)
+    unexplained_sym_frac = unexplained_sym_area / max(in_area, 1e-9)
+
     area_cap = max(repair_policy.max_simplify_area_drift_frac, 0.005)
     sym_cap = max(2.0 * area_cap, 0.015)
     if (
-        not has_auth_area_change
-        and not cross_source_contests
-        and (
-            (area_diff > 0.25 and fp_drift_frac > area_cap)
-            or (fp_sym_area > 0.35 and fp_sym_frac > sym_cap)
-        )
+        (unexplained_area_diff > 0.25 and unexplained_drift_frac > area_cap)
+        or (unexplained_sym_area > 0.35 and unexplained_sym_frac > sym_cap)
     ):
         return SteppedShellResult(
             ok=False,
-            error=f"footprint_fidelity_drift_exceeded(area={fp_drift_frac * 100.0:.2f}%,sym={fp_sym_frac * 100.0:.2f}%)",
+            error=(
+                f"footprint_fidelity_drift_exceeded("
+                f"unexplained_area={unexplained_drift_frac * 100.0:.2f}%,"
+                f"unexplained_sym={unexplained_sym_frac * 100.0:.2f}%)"
+            ),
             geometry_changes=changes,
             cross_source_contests=cross_source_contests,
         )
@@ -1150,12 +1198,18 @@ def _build_stepped_shell_attempt(
         for m in members
     ]
 
-    max_h_group = max((float(m.get("height_m", 0.0)) for m in members), default=0.0)
-    tall_members = [m for m in members if float(m.get("height_m", 0.0)) >= max_h_group - 0.5]
+    # Compute tall_height_supported strictly from members actually contributing to the highest exposed roof
+    contributing_tall_indices: set[int] = set()
+    for f_idx, ivs in enumerate(face_intervals):
+        if any(float(t) >= z_top_max - 0.5 for _b, t in ivs):
+            for k in face_winner_indices[f_idx]:
+                if float(member_intervals[k][1]) >= z_top_max - 0.5:
+                    contributing_tall_indices.add(k)
     tall_supported = any(
-        bool(m.get("height_supported", True)) and not bool(m.get("height_plausibility_flagged", False))
-        for m in tall_members
-    ) if tall_members else False
+        bool(member_dicts[k].get("height_supported", True))
+        and not bool(member_dicts[k].get("height_plausibility_flagged", False))
+        for k in contributing_tall_indices
+    ) if contributing_tall_indices else False
 
     artifact = GroupMeshArtifact(
         group_id=group_id,

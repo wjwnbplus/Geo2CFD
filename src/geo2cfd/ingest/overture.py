@@ -26,9 +26,9 @@ from shapely.geometry import Polygon
 from geo2cfd.contracts.buildings import UndergroundState
 from geo2cfd.contracts.domain import DomainSpec
 from geo2cfd.geometry.primitives import extract_polygons
-from geo2cfd.ingest.schema import NormalizedBuildingRecord, classify_underground_overture
+from geo2cfd.ingest.schema import NormalizedBuildingRecord, classify_underground_overture, infer_negative_kind
 from geo2cfd.ingest.units import FloorHeightModel, classify_function
-from geo2cfd.policies.repair import normalize_declared_min_height
+from geo2cfd.policies.repair import classify_declared_interval
 
 
 @dataclass
@@ -40,10 +40,12 @@ class OvertureLoadResult:
     stats: dict[str, int] = field(default_factory=dict)
 
 
-def normalize_overture_osm_record_id(sources_raw: Any) -> str | None:
-    """Extract canonical ``way/<id>`` or ``relation/<id>`` from Overture ``sources`` list."""
+def normalize_all_overture_osm_record_ids(sources_raw: Any) -> tuple[str, ...]:
+    """Extract all unique canonical ``way/<id>`` or ``relation/<id>`` keys from Overture ``sources``."""
     if not sources_raw:
-        return None
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
     for s in sources_raw:
         if not isinstance(s, dict):
             continue
@@ -53,11 +55,21 @@ def normalize_overture_osm_record_id(sources_raw: Any) -> str | None:
         if not rid:
             continue
         base = rid.split("@", 1)[0]
+        key = None
         if base.startswith("w") and base[1:].isdigit():
-            return f"way/{base[1:]}"
-        if base.startswith("r") and base[1:].isdigit():
-            return f"relation/{base[1:]}"
-    return None
+            key = f"way/{base[1:]}"
+        elif base.startswith("r") and base[1:].isdigit():
+            key = f"relation/{base[1:]}"
+        if key and key not in seen:
+            seen.add(key)
+            out.append(key)
+    return tuple(out)
+
+
+def normalize_overture_osm_record_id(sources_raw: Any) -> str | None:
+    """Extract primary canonical ``way/<id>`` or ``relation/<id>`` from Overture ``sources`` list."""
+    all_keys = normalize_all_overture_osm_record_ids(sources_raw)
+    return all_keys[0] if all_keys else None
 
 
 def _reproject_geom_to_local(
@@ -184,17 +196,22 @@ def load_overture_parquet(
             continue
         rows_intersected += 1
 
-        polys = extract_polygons(g_loc, min_area=min_area_m2)
+        all_valid_polys = extract_polygons(g_loc, min_area=1e-4)
+        total_valid_area = sum(float(p.area) for p in all_valid_polys)
+        polys = [p for p in all_valid_polys if p.area >= min_area_m2]
         if not polys:
             continue
+        polys.sort(key=lambda q: (round(q.bounds[0], 4), round(q.bounds[1], 4), round(q.bounds[2], 4), round(q.bounds[3], 4), -round(q.area, 6), q.wkb))
 
         ug_state, ug_reason = classify_underground_overture(
             is_ug_list[i], floors[i], floors_ug[i], heights[i], levels_tag[i]
         )
+        neg_kind = infer_negative_kind(ug_reason) if ug_state == UndergroundState.UNDERGROUND_TOMBSTONE else "legacy_unspecified"
 
         raw_sources = sources_col[i] or []
         lineage = [dict(s) for s in raw_sources if isinstance(s, dict)]
-        osm_key = normalize_overture_osm_record_id(lineage)
+        osm_cand_keys = normalize_all_overture_osm_record_ids(lineage)
+        osm_key = osm_cand_keys[0] if osm_cand_keys else None
         is_osm_src = (
             any(str(s.get("dataset") or "") == "OpenStreetMap" for s in lineage)
             or is_part_dataset  # Overture building_part originates from OSM per Overture docs (§4.3)
@@ -202,16 +219,14 @@ def load_overture_parquet(
         source_name = "overture_osm" if is_osm_src else "overture_ml"
 
         h_v = heights[i]
-        h_exact = None
+        raw_top_h = None
         p_flag = False
         p_reason = ""
-        if h_v is not None and isinstance(h_v, (int, float, np.number)) and np.isfinite(h_v):
-            hf = float(h_v)
-            if hf >= height_min_m:
-                h_exact = hf
-                if hf > height_plausibility_max_m:
-                    p_flag = True
-                    p_reason = f"exceeds_plausibility_max_m({height_plausibility_max_m})"
+        if h_v is not None and isinstance(h_v, (int, float, np.number)) and np.isfinite(h_v) and float(h_v) > 0.0:
+            raw_top_h = float(h_v)
+            if raw_top_h > height_plausibility_max_m:
+                p_flag = True
+                p_reason = f"exceeds_plausibility_max_m({height_plausibility_max_m})"
 
         fl_v = floors[i]
         lv = (
@@ -220,7 +235,6 @@ def load_overture_parquet(
             else None
         )
         fcls = classify_function(classes[i], subtypes[i])
-        h_est = h_exact if h_exact is not None else (lv * fhm.floor_height_m(fcls) if lv is not None else None)
 
         mh_v = min_heights[i]
         raw_mh = (
@@ -228,18 +242,31 @@ def load_overture_parquet(
             if (mh_v is not None and isinstance(mh_v, (int, float, np.number)) and np.isfinite(mh_v) and float(mh_v) > 0.0)
             else 0.0
         )
+        bot_origin = "explicit_min_height" if raw_mh > 0.0 else "ground"
         if raw_mh == 0.0 and min_floors[i] is not None and isinstance(min_floors[i], (int, float, np.number)) and np.isfinite(min_floors[i]) and float(min_floors[i]) >= 1.0:
             raw_mh = float(min_floors[i]) * fhm.floor_height_m(fcls)
-        mh = normalize_declared_min_height(raw_mh, h_est)
+            bot_origin = "explicit_min_floor"
+
+        top_origin = "explicit_height" if raw_top_h is not None else ("explicit_levels" if lv is not None else "missing")
+        est_top_for_cls = raw_top_h if raw_top_h is not None else (lv * fhm.floor_height_m(fcls) if lv is not None else None)
+        iv_cls = classify_declared_interval(
+            raw_top_m=est_top_for_cls,
+            raw_bottom_m=raw_mh if raw_mh > 0.0 else None,
+            top_origin=top_origin,
+            bottom_origin=bot_origin,
+            min_ground_building_height_m=height_min_m,
+        )
+        h_exact = iv_cls.accepted_top_m if raw_top_h is not None else None
+        mh = iv_cls.accepted_min_height_m
 
         rec_id = str(ids[i] if ids[i] is not None else i)
+        src_obj_id = f"ov_part:{rec_id}" if is_part_dataset else f"ov:{rec_id}"
         parent_id = f"ov:{bldg_ids[i]}" if (is_part_dataset and bldg_ids[i]) else None
         nm = _extract_primary_name(names_col[i])
 
         for p_idx, poly in enumerate(polys):
-            sid = f"ov_part:{rec_id}" if is_part_dataset else f"ov:{rec_id}"
-            if len(polys) > 1:
-                sid = f"{sid}#{p_idx}"
+            sid = src_obj_id if len(polys) == 1 else f"{src_obj_id}#{p_idx}"
+            comp_share_area = float(poly.area) if len(polys) > 1 else total_valid_area
             rec = NormalizedBuildingRecord(
                 src_id=sid,
                 source=source_name,
@@ -251,17 +278,26 @@ def load_overture_parquet(
                 name=nm,
                 func_cls=fcls,
                 h_exact_m=h_exact,
+                raw_top_height_m=raw_top_h,
                 h_raw="" if h_v is None else str(h_v),
-                h_unit="m" if h_exact is not None else None,
-                h_parse_status="valid" if h_exact is not None else "empty",
+                h_unit="m" if raw_top_h is not None else None,
+                h_parse_status="valid" if h_exact is not None else ("filtered" if raw_top_h is not None else "empty"),
                 height_origin_source=source_name if h_exact is not None else None,
                 levels=lv,
                 min_height_m=mh,
                 raw_min_height_m=raw_mh,
                 min_height_raw="" if mh_v is None else str(mh_v),
+                vertical_evidence_status=iv_cls.status.value,
+                top_origin=top_origin,
+                bottom_origin=bot_origin,
                 underground_state=ug_state,
                 underground_reason=ug_reason,
-                source_lineage=lineage,
+                negative_kind=neg_kind,
+                source_object_id=src_obj_id,
+                component_index=p_idx,
+                osm_candidate_keys=osm_cand_keys,
+                input_valid_area_m2=comp_share_area,
+                source_lineage=[dict(x) for x in lineage],
                 is_osm_derived=is_osm_src,
                 plausibility_flagged=p_flag,
                 plausibility_reason=p_reason,

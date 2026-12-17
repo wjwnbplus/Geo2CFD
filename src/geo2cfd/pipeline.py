@@ -142,6 +142,33 @@ def _load_and_verify_lockfile(cfg: ProjectConfig) -> tuple[dict[str, Any], dict[
                 f"Lockfile input '{key}' is marked incomplete/failed (status={c_status!r}, failures={c_fails})."
             )
 
+        entry_aoi = entry.get("aoi_lonlat")
+        if entry_aoi is not None:
+            if not isinstance(entry_aoi, list) or len(entry_aoi) != 4:
+                raise LockfileVerificationError(
+                    f"Lockfile input '{key}' has malformed 'aoi_lonlat': {entry_aoi!r}."
+                )
+            try:
+                ea_f = [float(x) for x in entry_aoi]
+            except (TypeError, ValueError) as exc:
+                raise LockfileVerificationError(
+                    f"Lockfile input '{key}' has non-numeric 'aoi_lonlat': {entry_aoi!r}."
+                ) from exc
+            if not all(math.isfinite(x) for x in ea_f):
+                raise LockfileVerificationError(
+                    f"Lockfile input '{key}' has non-finite 'aoi_lonlat': {entry_aoi!r}."
+                )
+            # Entry AOI must cover the configured project AOI (within 1e-6 deg)
+            if (
+                ea_f[0] > cfg_aoi[0] + 1e-6
+                or ea_f[1] > cfg_aoi[1] + 1e-6
+                or ea_f[2] < cfg_aoi[2] - 1e-6
+                or ea_f[3] < cfg_aoi[3] - 1e-6
+            ):
+                raise LockfileVerificationError(
+                    f"Lockfile input '{key}' AOI {ea_f} does not cover project AOI {cfg_aoi}."
+                )
+
         raw_path = entry.get("path")
         if not raw_path:
             raise LockfileVerificationError(f"Lockfile input '{key}' is missing required 'path'.")
@@ -367,6 +394,10 @@ def _member_to_shell_dict(m: ResolvedBuildingRecord) -> dict[str, Any]:
         "height_m": m.height_m,
         "min_height_m": m.min_height_m,
         "raw_min_height_m": m.record.raw_min_height_m,
+        "raw_top_height_m": m.record.raw_top_height_m,
+        "vertical_evidence_status": m.record.vertical_evidence_status,
+        "source_object_id": m.record.source_object_id or m.record.src_id,
+        "component_index": m.record.component_index,
         "is_part": m.record.is_part,
         "height_source_tier": m.height_source_tier,
         "height_source_detail": m.height_source_detail,
@@ -575,14 +606,21 @@ def build_project(
     )
 
     # 2. Terrain construction (with DSM guardrail & strict nodata policy)
+    v_off_m = float(domain_spec.local_transform.vertical_offset_m)
     if cfg.terrain.mode == TerrainMode.FLAT:
         terrain_surf, terrain_contract = build_flat_terrain(
             domain_spec.requested_aoi_local,
             resolution_m=cfg.terrain.resolution_m,
             constant_elevation_m=cfg.terrain.constant_elevation_m,
+            vertical_offset_m=v_off_m,
             name=f"{cfg.name}_flat",
         )
-        terrain_metrics: dict[str, Any] = {"mode": "flat", "constant_elevation_m": cfg.terrain.constant_elevation_m}
+        terrain_metrics: dict[str, Any] = {
+            "mode": "flat",
+            "constant_elevation_m": cfg.terrain.constant_elevation_m,
+            "vertical_offset_m": v_off_m,
+            "z_local_m": float(cfg.terrain.constant_elevation_m) - v_off_m,
+        }
     else:
         t_path, t_sha = _resolve_input_path(cfg, cfg.terrain.path, verified_lock, "terrain")
         if t_path is None:
@@ -621,7 +659,8 @@ def build_project(
         terrain_contract = replace(terrain_contract, content_sha256=terrain_surf.content_sha256)
         terrain_metrics["water_source"] = "water_polygons_geojson"
     elif cfg.terrain.fabdem_water_profile and cfg.terrain.mode != TerrainMode.FLAT:
-        ws = classify_fabdem_zero_ocean_profile(terrain_surf.z)
+        # Evaluate FABDEM zero-elevation coastal sea-level heuristic in world elevation
+        ws = classify_fabdem_zero_ocean_profile(terrain_surf.z + v_off_m)
         terrain_surf = TerrainSurface(
             terrain_surf.x_f32,
             terrain_surf.y_f32,
@@ -719,7 +758,13 @@ def build_project(
 
     # 4. Underground tombstone suppression + trust-ordered dedup + adaptive height fusion
     dedup_res = deduplicate_sources_with_tombstones(
-        pri_b, pri_p, sec_b, sec_p, tombstones, trust_policy=tp
+        pri_b,
+        pri_p,
+        sec_b,
+        sec_p,
+        tombstones,
+        trust_policy=tp,
+        floor_height_model=fhm,
     )
     height_res = fuse_building_heights(
         dedup_res.kept_buildings,
@@ -751,6 +796,7 @@ def build_project(
             terrain_surf.water_state,
             bldg_xy=b_xy,
             bldg_h=b_h,
+            vertical_offset_m=v_off_m,
         )
         terrain_surf = TerrainSurface(
             terrain_surf.x_f32,
@@ -942,6 +988,7 @@ def build_project(
             attribution=attribution,
             source_integrity=source_integrity,
             write_manifest=False,
+            bundle_kind="pipeline",
         )
         manifest["pipeline_audits_required"] = True
 
@@ -995,6 +1042,13 @@ def build_project(
                 "domain_bounds_xy": [float(dl.xmin), float(dl.ymin), float(dl.xmax), float(dl.ymax)],
                 "hard_triangle_budget": cfg.regional_experimental.hard_triangle_budget,
                 "soft_triangle_target": int(cfg.regional_experimental.soft_triangle_target),
+                "tile_size_m": float(cfg.regional_experimental.tile_size_m),
+                "z0_policy_cap_m": (
+                    float(cfg.regional_experimental.z0_policy_cap_m)
+                    if cfg.regional_experimental.z0_policy_cap_m is not None
+                    else None
+                ),
+                "macdonald_params": regional_summary.get("macdonald_params", {}),
                 "summary": regional_summary,
                 "artifacts_sha256": reg_hashes,
             }
@@ -1046,8 +1100,9 @@ def build_project(
             "quarantined_total_area_m2": round(sum(float(q["area_m2"]) for q in quarantined), 3),
             "quarantined_total_estimated_volume_m3": round(sum(float(q["estimated_volume_m3"]) for q in quarantined), 3),
             "quarantined_max_height_m": round(max((float(q["max_height_m"]) for q in quarantined), default=0.0), 3),
+            "incomplete_relations_total": source_integrity["incomplete_relations_total"],
             "incomplete_relations_in_domain": source_integrity["incomplete_relations_in_domain"],
-            "incomplete_relations": incomplete_relations[:200],
+            "incomplete_relations": incomplete_relations,
             "quarantined_groups": quarantined,
         }
 

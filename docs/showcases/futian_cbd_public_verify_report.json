@@ -1,5 +1,5 @@
 {
-  "schema_version": "0.1.4",
+  "schema_version": "0.1.5",
   "target_dir": "examples/futian_cbd_public/output",
   "level": "full",
   "profile": null,
@@ -12,20 +12,20 @@
     "solver_acceptance": "NOT_APPLICABLE"
   },
   "evidence_hashes": {
-    "buildings.stl": "c3994f285d72ebabc5dbc677bfd05f61ffbdfc5a676c303e4cecca9bc5be2afc",
+    "buildings.stl": "9c8d447687ef3776fc955943d9aa6538783de6e36b6f3534dde57a74cc476fb4",
     "buildings.roles.uint8": "4c5a57ce672f2abd676b05569774f5d3d74cb5b7ea2afb283642c75ae3b1dcca",
     "buildings_catalog.parquet": "d21ca6cc48db847e52f3faa1a77ef92aa6fcc8f31416b7490beffd9a851696ef",
-    "building_members.parquet": "aab7da66abd8ada5a96dec55b564284332563870bc6efa5ca849a178aaaa79ea",
-    "geometry_changes.parquet": "b752c33287b2c0d9f8d9066051413e5e3d4203dc0fd2506f7ff741a225718559",
-    "terrain.stl": "ba7b39247760136957dad86908543936008a9884085067da7be341ad9241bbeb",
-    "buildings_above.obj": "a598e4cfe8434232402a1a9bb8b461df1f37f5639d8a6a0c52d2cc75ad0a14a9",
-    "manifest.json": "a2f4575676265c18da3f82d14ce2a6b922edc73209dc9d9ffd5ac512952e2895",
+    "building_members.parquet": "109af7f8c0f99fe11d6e7736cc67dc4eb3e5367bbfd7a6a9f7dfdf97707fe355",
+    "geometry_changes.parquet": "719733ccc824408a0e8e2644aab6f2bc2c634b10e6386d4758a30bee7d848888",
+    "terrain.stl": "c568665dd2532a8640c76a5cd57417cc719383f9999b72f2d5cec5cd3efa5037",
+    "buildings_above.obj": "f70a4fabf17a35064bfacdc11bd98ea9a17fbe4961fb3208a0398b4d6c6ba37b",
+    "manifest.json": "c8c17880ed311bf3444a938151d6773ab26042d77807f26f01481080e83615d1",
     "attribution_report.json": "9727756f942253d70b6d6302887b8a945cbc41ac839af5fc25024b4979739d63",
-    "fusion_and_height_audit.json": "18c14fba86837c84e2c649e33e1e0b8a3f74d41f50ebf2076f59e1aad0afdbee",
-    "quarantine_audit.json": "73f834bb15fe920080fa62693495641e29d14257a5db28f79a8c50f72d4dc076",
+    "fusion_and_height_audit.json": "7c466e17c2ea7e9b185eaa48f6bf09726c9cb1376620aa3b7ae9c6d433fcafd4",
+    "quarantine_audit.json": "213b9d1aadfe1dc9502fb48e32ebb7feafa673bf72a8e2e9591f799b60a79d26",
     "underground_audit.json": "1c40c04d8730a0da9e24e79fe26894af0a635c936444dd70e740a773fae33c18"
   },
-  "elapsed_s": 1.1295,
+  "elapsed_s": 1.2021,
   "checks": [
     {
       "check": "canonical_artifacts_completeness",
@@ -70,6 +70,7 @@
       "metrics": {
         "declared_artifacts": 11,
         "required_hashed_artifacts": 11,
+        "unsafe_paths": [],
         "missing_from_hash_map": [],
         "missing_declared": [],
         "mismatched_sha256": []
@@ -134,20 +135,6 @@
       "findings": []
     },
     {
-      "check": "pipeline_audit_json_validity",
-      "category": "input_completeness",
-      "status": "PASS",
-      "required_for_full": true,
-      "coverage": {
-        "tested": 4,
-        "total": 4,
-        "sampling": false
-      },
-      "metrics": {},
-      "tolerances": {},
-      "findings": []
-    },
-    {
       "check": "terrain_stl_structure_and_topology",
       "category": "geometry_validity",
       "status": "PASS",
@@ -158,7 +145,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.4 TERRAIN UNITS=m",
+        "header": "GEO2CFD v0.1.5 TERRAIN UNITS=m",
         "file_bytes": 133284,
         "triangles": 2664,
         "nan_or_inf_triangles": 0,
@@ -201,7 +188,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.4 EMBEDDED_SOLIDS UNITS=m",
+        "header": "GEO2CFD v0.1.5 EMBEDDED_SOLIDS UNITS=m",
         "file_bytes": 326284,
         "triangles": 6524,
         "nan_or_inf_triangles": 0,
@@ -355,9 +342,21 @@
         "sha256_mismatches": 0,
         "nonfinite_expected_volumes": 0,
         "per_group_volume_mismatches": 0,
+        "signed_volume_mismatches": 0,
+        "z_extrema_mismatches": 0,
+        "soffit_flag_mismatches": 0,
+        "tall_support_mismatches": 0,
+        "quality_metadata_mismatches": 0,
+        "policy_or_embed_invalid": 0,
+        "footprint_wkb_invalid": 0,
+        "footprint_wkb_mismatches": 0,
+        "footprint_fast_path_groups": 47,
+        "footprint_exact_fallback_groups": 0,
+        "max_footprint_sym_diff_m2": 0.0,
         "planar_evidence_parse_errors": 0,
         "planar_evidence_missing": 0,
         "planar_reference_volume_mismatches": 0,
+        "planar_area_mismatches": 0,
         "max_per_group_rel_vol_err": 0.0,
         "global_stl_volume_m3": 24936568.5601,
         "sum_group_volume_m3": 24936568.5601,
@@ -383,28 +382,13 @@
         "member_rows": 155,
         "change_rows": 65,
         "bad_member_values": 0,
+        "duplicate_member_keys": 0,
         "bad_change_values": 0,
+        "bad_change_wkb": 0,
+        "connectivity_changing_repairs": 0,
         "orphan_member_groups": 0,
         "orphan_change_groups": 0,
         "member_count_mismatches": 0
-      },
-      "tolerances": {},
-      "findings": []
-    },
-    {
-      "check": "manifest_semantic_counts",
-      "category": "modeling_fidelity",
-      "status": "PASS",
-      "required_for_full": true,
-      "coverage": {
-        "tested": 3,
-        "total": 3,
-        "sampling": false
-      },
-      "metrics": {
-        "actual_building_groups": 47,
-        "actual_building_triangles": 6524,
-        "actual_terrain_triangles": 2664
       },
       "tolerances": {},
       "findings": []
@@ -475,6 +459,38 @@
       "findings": [
         "Skipped 1 group(s) with elevated soffits (covered instead by triangle-level grounding)."
       ]
+    },
+    {
+      "check": "manifest_semantic_counts",
+      "category": "modeling_fidelity",
+      "status": "PASS",
+      "required_for_full": true,
+      "coverage": {
+        "tested": 3,
+        "total": 3,
+        "sampling": false
+      },
+      "metrics": {
+        "actual_building_groups": 47,
+        "actual_building_triangles": 6524,
+        "actual_terrain_triangles": 2664
+      },
+      "tolerances": {},
+      "findings": []
+    },
+    {
+      "check": "pipeline_audit_json_validity",
+      "category": "input_completeness",
+      "status": "PASS",
+      "required_for_full": true,
+      "coverage": {
+        "tested": 4,
+        "total": 4,
+        "sampling": false
+      },
+      "metrics": {},
+      "tolerances": {},
+      "findings": []
     },
     {
       "check": "above_ground_features_exact",

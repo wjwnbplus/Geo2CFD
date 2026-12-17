@@ -34,11 +34,26 @@ def export_named_ascii_stl(
     stl_path = canonical_dir / CANONICAL_FILES["buildings_stl"]
     roles_path = canonical_dir / CANONICAL_FILES["buildings_roles"]
     out_ascii_stl = pathlib.Path(out_ascii_stl)
+    if out_ascii_stl.resolve() == stl_path.resolve():
+        raise ValueError(
+            f"Refusing to overwrite input binary STL in place: {out_ascii_stl.resolve()}."
+        )
     out_ascii_stl.parent.mkdir(parents=True, exist_ok=True)
+
+    file_size = stl_path.stat().st_size
+    if file_size < STL_PREFIX_BYTES:
+        raise ValueError(f"Binary STL {stl_path.name} is truncated ({file_size} < {STL_PREFIX_BYTES} bytes).")
 
     with stl_path.open("rb") as f:
         _ = f.read(STL_HEADER_BYTES)
         n_tris = int(struct.unpack("<I", f.read(4))[0])
+
+    expected_size = STL_PREFIX_BYTES + n_tris * int(STL_DTYPE.itemsize)
+    if file_size != expected_size:
+        raise ValueError(
+            f"Binary STL {stl_path.name} size mismatch: actual={file_size} bytes, "
+            f"expected={expected_size} bytes for {n_tris} triangles."
+        )
 
     roles: np.ndarray | None = None
     if split_by_role:

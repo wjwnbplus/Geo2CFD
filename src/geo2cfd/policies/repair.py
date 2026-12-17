@@ -7,6 +7,8 @@ policy authorization and auditable ``geometry_changes.parquet`` logging.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
+import math
 
 from geo2cfd.constants import (
     DEFAULT_AR_LIMIT,
@@ -24,6 +26,56 @@ DEFAULT_MIN_SOFFIT_THICKNESS_M: float = 0.5
 DEFAULT_MIN_GROUNDED_THICKNESS_M: float = 1.5
 DEFAULT_MIN_SOFFIT_TERRAIN_CLEARANCE_M: float = 0.5
 DEFAULT_ATOMIC_SOFFIT_CLEARANCE_M: float = 0.25
+
+
+class VerticalRelation(str, Enum):
+    """3D vertical occupancy relationship between two building/part intervals."""
+
+    DISJOINT = "disjoint"
+    TOUCHING = "touching"
+    OVERLAP = "overlap"
+    UNKNOWN = "unknown"
+    INVALID = "invalid"
+
+
+@dataclass(frozen=True)
+class VerticalEvidence:
+    """Unified vertical occupancy evidence shared across deduplication and atomic-face arbitration."""
+
+    bottom_m: float
+    top_m: float | None
+    bottom_origin: str = "ground"
+    top_origin: str = "missing"
+    reference_frame: str = "agl"  # "agl" or "local_z"
+    is_elevated: bool = False
+    is_explicit: bool = False
+    is_valid: bool = True
+
+
+class DeclaredIntervalStatus(str, Enum):
+    """Canonical classification of raw declared [min_height, height] before height inference."""
+
+    EXPLICIT_GROUNDED = "explicit_grounded"
+    EXPLICIT_ELEVATED = "explicit_elevated"
+    HEIGHT_MISSING = "height_missing"
+    TOO_LOW_GROUNDED = "too_low_grounded"
+    TOO_THIN_ELEVATED = "too_thin_elevated"
+    INVALID_INTERVAL = "invalid_interval"
+    INVALID_NUMERIC = "invalid_numeric"
+
+
+@dataclass(frozen=True)
+class DeclaredIntervalDecision:
+    """Single-source-of-truth classification of raw declared vertical interval."""
+
+    status: DeclaredIntervalStatus
+    accepted_top_m: float | None
+    accepted_min_height_m: float
+    raw_top_m: float | None
+    raw_min_height_m: float
+    top_origin: str
+    bottom_origin: str
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -156,6 +208,56 @@ class GeometryRepairPolicy:
         raise ValueError(f"Unknown GeometryPolicyProfile: {profile!r}")
 
 
+def classify_vertical_relation(
+    a: VerticalEvidence,
+    b: VerticalEvidence,
+    *,
+    tol_m: float = 0.25,
+) -> VerticalRelation:
+    """Single source of truth for classifying 3D vertical occupancy overlap between two records.
+
+    Distinguishes provable separation (DISJOINT), pure contact (TOUCHING), genuine vertical
+    competition (OVERLAP), insufficient/cross-frame evidence (UNKNOWN), and invalid intervals (INVALID).
+    Note: ``tol_m`` is ONLY for competition classification; solid interval merging uses mm-scale tolerances.
+    """
+    if (not a.is_valid) or (not b.is_valid):
+        return VerticalRelation.INVALID
+    if not math.isfinite(a.bottom_m) or not math.isfinite(b.bottom_m):
+        return VerticalRelation.INVALID
+    if a.top_m is not None and (not math.isfinite(a.top_m) or a.top_m <= a.bottom_m):
+        return VerticalRelation.INVALID
+    if b.top_m is not None and (not math.isfinite(b.top_m) or b.top_m <= b.bottom_m):
+        return VerticalRelation.INVALID
+    if a.reference_frame != b.reference_frame:
+        return VerticalRelation.UNKNOWN
+
+    # One-sided provable disjointness even when the other record's top_m is unknown
+    if a.top_m is not None and (a.top_m - b.bottom_m) < -tol_m:
+        return VerticalRelation.DISJOINT
+    if b.top_m is not None and (b.top_m - a.bottom_m) < -tol_m:
+        return VerticalRelation.DISJOINT
+
+    if a.top_m is not None and b.top_m is not None:
+        overlap = min(a.top_m, b.top_m) - max(a.bottom_m, b.bottom_m)
+        if overlap < -tol_m:
+            return VerticalRelation.DISJOINT
+        if abs(overlap) <= tol_m:
+            return VerticalRelation.TOUCHING
+        return VerticalRelation.OVERLAP
+
+    # At least one top is unknown; check touching if one top sits at the other's bottom
+    if a.top_m is not None and abs(a.top_m - b.bottom_m) <= tol_m:
+        return VerticalRelation.TOUCHING
+    if b.top_m is not None and abs(b.top_m - a.bottom_m) <= tol_m:
+        return VerticalRelation.TOUCHING
+
+    # Ground-based records (both starting at 0 in AGL) with unknown top still compete at ground level
+    if a.reference_frame == "agl" and (not a.is_elevated) and (not b.is_elevated):
+        return VerticalRelation.OVERLAP
+
+    return VerticalRelation.UNKNOWN
+
+
 def vertical_intervals_overlap(
     a_bot: float,
     a_top: float | None,
@@ -164,16 +266,138 @@ def vertical_intervals_overlap(
     *,
     tol_m: float = 0.25,
 ) -> bool:
-    """Single source of truth for 3D vertical-interval overlap checks (shared by dedup and face arbitration).
+    """Boolean convenience wrapper over ``classify_vertical_relation`` (True only when competing)."""
+    rel = classify_vertical_relation(
+        VerticalEvidence(bottom_m=float(a_bot), top_m=None if a_top is None else float(a_top), is_elevated=float(a_bot) > 0.0),
+        VerticalEvidence(bottom_m=float(b_bot), top_m=None if b_top is None else float(b_top), is_elevated=float(b_bot) > 0.0),
+        tol_m=tol_m,
+    )
+    return rel == VerticalRelation.OVERLAP
 
-    Returns ``False`` when two intervals ``[a_bot, a_top]`` and ``[b_bot, b_top]`` are provably
-    vertically disjoint (e.g. a ground-level building [0, 10] beneath an elevated bridge [20, 30]).
+
+def classify_declared_interval(
+    *,
+    raw_top_m: float | None,
+    raw_bottom_m: float | None,
+    top_origin: str = "missing",
+    bottom_origin: str = "ground",
+    min_ground_building_height_m: float = 3.0,
+    min_elevated_min_height_m: float = DEFAULT_MIN_ELEVATED_MIN_HEIGHT_M,
+    min_soffit_thickness_m: float = DEFAULT_MIN_SOFFIT_THICKNESS_M,
+) -> DeclaredIntervalDecision:
+    """Single source of truth decoupling ground min-height (3 m), explicit elevated top, and soffit thickness (0.5 m).
+
+    Prevents low elevated slabs (e.g. [2.4, 2.9] or [2.6, 2.9]) from having their explicit top discarded
+    and replaced by a tall neighbor donor during height fusion.
     """
-    if a_top is not None and float(a_top) <= float(b_bot) + tol_m:
-        return False
-    if b_top is not None and float(b_top) <= float(a_bot) + tol_m:
-        return False
-    return True
+    if raw_top_m is not None and (not math.isfinite(float(raw_top_m)) or float(raw_top_m) <= 0.0):
+        return DeclaredIntervalDecision(
+            status=DeclaredIntervalStatus.INVALID_NUMERIC,
+            accepted_top_m=None,
+            accepted_min_height_m=0.0,
+            raw_top_m=raw_top_m,
+            raw_min_height_m=0.0,
+            top_origin=top_origin,
+            bottom_origin=bottom_origin,
+            reason="non_positive_or_non_finite_top_height",
+        )
+    if raw_bottom_m is not None and (not math.isfinite(float(raw_bottom_m)) or float(raw_bottom_m) < 0.0):
+        return DeclaredIntervalDecision(
+            status=DeclaredIntervalStatus.INVALID_NUMERIC,
+            accepted_top_m=None,
+            accepted_min_height_m=0.0,
+            raw_top_m=raw_top_m,
+            raw_min_height_m=0.0,
+            top_origin=top_origin,
+            bottom_origin=bottom_origin,
+            reason="negative_or_non_finite_min_height",
+        )
+
+    top_v = float(raw_top_m) if raw_top_m is not None else None
+    bot_v = float(raw_bottom_m) if (raw_bottom_m is not None and float(raw_bottom_m) > 0.0) else 0.0
+
+    # Any declared positive bottom vs explicit top MUST first satisfy top > bottom
+    if top_v is not None and bot_v > 0.0 and top_v <= bot_v + 1e-9:
+        return DeclaredIntervalDecision(
+            status=DeclaredIntervalStatus.INVALID_INTERVAL,
+            accepted_top_m=None,
+            accepted_min_height_m=0.0,
+            raw_top_m=top_v,
+            raw_min_height_m=bot_v,
+            top_origin=top_origin,
+            bottom_origin=bottom_origin,
+            reason=f"top_le_bottom(top={top_v:.3f},bottom={bot_v:.3f})",
+        )
+
+    # Explicit elevated candidate (bottom >= min_elevated_min_height_m)
+    if bot_v >= min_elevated_min_height_m:
+        if top_v is None:
+            return DeclaredIntervalDecision(
+                status=DeclaredIntervalStatus.HEIGHT_MISSING,
+                accepted_top_m=None,
+                accepted_min_height_m=bot_v,
+                raw_top_m=None,
+                raw_min_height_m=bot_v,
+                top_origin=top_origin,
+                bottom_origin=bottom_origin,
+                reason="elevated_missing_top_height",
+            )
+        thick = top_v - bot_v
+        if thick < min_soffit_thickness_m - 1e-9:
+            return DeclaredIntervalDecision(
+                status=DeclaredIntervalStatus.TOO_THIN_ELEVATED,
+                accepted_top_m=top_v,
+                accepted_min_height_m=0.0,
+                raw_top_m=top_v,
+                raw_min_height_m=bot_v,
+                top_origin=top_origin,
+                bottom_origin=bottom_origin,
+                reason=f"thin_elevated_soffit(top={top_v:.3f},bottom={bot_v:.3f},thick={thick:.3f})",
+            )
+        return DeclaredIntervalDecision(
+            status=DeclaredIntervalStatus.EXPLICIT_ELEVATED,
+            accepted_top_m=top_v,
+            accepted_min_height_m=bot_v,
+            raw_top_m=top_v,
+            raw_min_height_m=bot_v,
+            top_origin=top_origin,
+            bottom_origin=bottom_origin,
+            reason="valid_explicit_elevated_interval",
+        )
+
+    # Ground-based candidate (bottom == 0 or 0 < bottom < min_elevated_min_height_m)
+    if top_v is None:
+        return DeclaredIntervalDecision(
+            status=DeclaredIntervalStatus.HEIGHT_MISSING,
+            accepted_top_m=None,
+            accepted_min_height_m=0.0,
+            raw_top_m=None,
+            raw_min_height_m=bot_v,
+            top_origin=top_origin,
+            bottom_origin=bottom_origin,
+            reason="missing_top_height",
+        )
+    if top_v < float(min_ground_building_height_m) - 1e-9:
+        return DeclaredIntervalDecision(
+            status=DeclaredIntervalStatus.TOO_LOW_GROUNDED,
+            accepted_top_m=None,
+            accepted_min_height_m=0.0,
+            raw_top_m=top_v,
+            raw_min_height_m=bot_v,
+            top_origin=top_origin,
+            bottom_origin=bottom_origin,
+            reason=f"grounded_height_below_min({top_v:.3f}<{min_ground_building_height_m:.3f})",
+        )
+    return DeclaredIntervalDecision(
+        status=DeclaredIntervalStatus.EXPLICIT_GROUNDED,
+        accepted_top_m=top_v,
+        accepted_min_height_m=0.0,
+        raw_top_m=top_v,
+        raw_min_height_m=bot_v,
+        top_origin=top_origin,
+        bottom_origin=bottom_origin,
+        reason="valid_explicit_grounded_interval",
+    )
 
 
 def normalize_declared_min_height(
@@ -233,6 +457,13 @@ def resolve_member_vertical_interval(
     min_elev = float(policy.min_elevated_min_height_m)
     min_thick = float(policy.min_soffit_thickness_m)
     min_clr = float(policy.min_soffit_terrain_clearance_m)
+
+    # Reject inverted or zero-thickness declared intervals (top <= bottom) under ALL profiles
+    if decl_mh > 0.0 and h_m <= decl_mh + 1e-9:
+        return VerticalIntervalDecision(
+            ok=False,
+            error=f"invalid_vertical_interval_top_le_bottom(h={h_m:.3f},min_h={decl_mh:.3f})",
+        )
 
     z_top = float(t_ref + h_m)
     grounded_bot = (

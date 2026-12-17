@@ -2,25 +2,25 @@
   "showcase": "manhattan_midtown",
   "recipe": "examples/manhattan_midtown/project.yaml",
   "groups_built": 78,
-  "groups_quarantined": 2,
-  "quarantined_total_area_m2": 18348.034,
+  "groups_quarantined": 3,
+  "quarantined_total_area_m2": 18360.455,
   "quarantined_max_height_m": 156.0,
-  "total_triangles": 35380,
+  "total_triangles": 35448,
   "quality_metrics": {
-    "bad_quality_union_tris": 968,
+    "bad_quality_union_tris": 966,
     "max_ar": 12275.4224,
     "min_angle_deg": 0.0048,
     "min_edge_len_m": 0.015625
   },
   "roof_clearance_metrics": {
-    "roof_triangles_total": 5846,
+    "roof_triangles_total": 5873,
     "terrain_piercing_roof_triangles": 0,
     "affected_roof_triangle_area_m2": 0.0,
     "worst_roof_pierce_m": 0.0,
     "min_roof_clearance_above_terrain_m": 3.0
   },
-  "build_elapsed_s": 5.149,
-  "verify_elapsed_s": 2.9238,
+  "build_elapsed_s": 5.16,
+  "verify_elapsed_s": 3.4453,
   "overall_acceptance": "PASS",
   "assessments": {
     "geometry_validity": "PASS",
@@ -36,5 +36,5 @@
     "incomplete_relations_total": 0,
     "incomplete_relations_in_domain": 0
   },
-  "total_elapsed_s": 8.08
+  "total_elapsed_s": 8.62
 }

@@ -45,26 +45,24 @@ def fetch_project_inputs(
 
     if cfg.fetch.overture_enabled:
         rel_b, assets_b = discover_overture_stac_assets("building", aoi, release=cfg.fetch.overture_release)
-        if assets_b:
-            _, ov_b_entry = extract_overture_parquet_subset(
-                assets_b,
-                aoi,
-                cache_dir / "overture_buildings.parquet",
-                feature_type="building",
-                release=rel_b,
-            )
-            entries["overture_buildings"] = ov_b_entry
+        _, ov_b_entry = extract_overture_parquet_subset(
+            assets_b,
+            aoi,
+            cache_dir / "overture_buildings.parquet",
+            feature_type="building",
+            release=rel_b,
+        )
+        entries["overture_buildings"] = ov_b_entry
         if cfg.fetch.overture_fetch_parts:
             rel_p, assets_p = discover_overture_stac_assets("building_part", aoi, release=rel_b)
-            if assets_p:
-                _, ov_p_entry = extract_overture_parquet_subset(
-                    assets_p,
-                    aoi,
-                    cache_dir / "overture_parts.parquet",
-                    feature_type="building_part",
-                    release=rel_p,
-                )
-                entries["overture_parts"] = ov_p_entry
+            _, ov_p_entry = extract_overture_parquet_subset(
+                assets_p,
+                aoi,
+                cache_dir / "overture_parts.parquet",
+                feature_type="building_part",
+                release=rel_p,
+            )
+            entries["overture_parts"] = ov_p_entry
 
     if cfg.fetch.copernicus_dsm_enabled:
         _, cop_entry = fetch_copernicus_glo30_dsm(*aoi, cache_dir)
