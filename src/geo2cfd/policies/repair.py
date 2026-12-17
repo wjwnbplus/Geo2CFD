@@ -41,6 +41,8 @@ class GeometryRepairPolicy:
     max_wall_subdiv: int = 48
 
     # Physical-connectivity-modifying repair permissions (strictly gated in urban_explicit!)
+    min_soffit_thickness_m: float = 0.5
+    allow_thin_soffit_grounding: bool = False
     allow_ghost_skirt_suppression: bool = True
     ghost_skirt_min_area_m2: float = 16.0
     ghost_skirt_min_area_perim_ratio_m: float = 0.50
@@ -69,6 +71,8 @@ class GeometryRepairPolicy:
             min_edge_len_m=0.25,
             min_hole_area_m2=4.0,
             max_simplify_area_drift_frac=0.005,
+            min_soffit_thickness_m=0.5,
+            allow_thin_soffit_grounding=False,
             allow_ghost_skirt_suppression=True,
             allow_enclosed_void_fill=False,
             allow_edge_pinch_lowering=False,
@@ -89,6 +93,8 @@ class GeometryRepairPolicy:
             min_edge_len_m=0.50,
             min_hole_area_m2=12.0,
             max_simplify_area_drift_frac=0.02,
+            min_soffit_thickness_m=0.5,
+            allow_thin_soffit_grounding=True,
             allow_ghost_skirt_suppression=True,
             allow_enclosed_void_fill=True,
             allow_edge_pinch_lowering=True,

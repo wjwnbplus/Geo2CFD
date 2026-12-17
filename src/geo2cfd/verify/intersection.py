@@ -455,12 +455,22 @@ def verify_self_intersections(
             if len(sample_pairs) < max_reported_pairs:
                 sample_pairs.append([ti, tj])
 
-    passed = intersecting_pairs == 0
+    # 5. Strictly nested closed-shell containment check (Van Oosterom & Strackee generalized winding number)
+    nested_pairs, sample_nested = _count_nested_shells(
+        faces, verts, tri_verts, max_reported_pairs=max_reported_pairs
+    )
+
+    passed = (intersecting_pairs == 0) and (nested_pairs == 0)
     findings: list[str] = []
     if intersecting_pairs > 0:
         findings.append(
             f"Detected {intersecting_pairs} self-intersecting triangle pairs "
             f"(first examples: {sample_pairs[:5]})."
+        )
+    if nested_pairs > 0:
+        findings.append(
+            f"Detected {nested_pairs} strictly nested closed-shell pair(s) (duplicate interior solid or cavity; "
+            f"first examples: {sample_nested[:5]})."
         )
 
     return CheckResult(
@@ -474,7 +484,109 @@ def verify_self_intersections(
             "exact_pairs_evaluated": int(len(exact_indices)),
             "intersecting_pairs": intersecting_pairs,
             "sample_intersecting_pairs": sample_pairs,
+            "nested_shell_pairs": nested_pairs,
+            "sample_nested_shell_pairs": sample_nested,
         },
         tolerances={"eps": eps},
         findings=tuple(findings),
     )
+
+
+def _winding_number_point_in_shell(point: np.ndarray, shell_tris: np.ndarray) -> float:
+    """Exact generalized winding number (Van Oosterom & Strackee, 1983); ~1.0 inside, ~0.0 outside."""
+    a = shell_tris[:, 0, :] - point
+    b = shell_tris[:, 1, :] - point
+    c = shell_tris[:, 2, :] - point
+    la = np.linalg.norm(a, axis=1)
+    lb = np.linalg.norm(b, axis=1)
+    lc = np.linalg.norm(c, axis=1)
+    num = np.einsum("ij,ij->i", a, np.cross(b, c))
+    den = (
+        la * lb * lc
+        + np.einsum("ij,ij->i", a, b) * lc
+        + np.einsum("ij,ij->i", b, c) * la
+        + np.einsum("ij,ij->i", c, a) * lb
+    )
+    solid_angles = 2.0 * np.arctan2(num, den)
+    return float(np.sum(solid_angles) / (4.0 * np.pi))
+
+
+def _count_nested_shells(
+    faces: np.ndarray,
+    verts: np.ndarray,
+    tri_verts: np.ndarray,
+    *,
+    max_reported_pairs: int = 20,
+    eps: float = 1e-6,
+) -> tuple[int, list[list[int]]]:
+    """Detect closed shells strictly enclosed inside another shell without intersecting faces."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    import shapely
+    from shapely.strtree import STRtree
+
+    n_verts = len(verts)
+    if len(faces) < 8 or n_verts < 8:
+        return 0, []
+
+    rows = np.concatenate([faces[:, 0], faces[:, 1], faces[:, 2]])
+    cols = np.concatenate([faces[:, 1], faces[:, 2], faces[:, 0]])
+    data = np.ones(len(rows), dtype=np.int8)
+    adj = coo_matrix((data, (rows, cols)), shape=(n_verts, n_verts))
+    n_comp, v_labels = connected_components(adj, directed=False)
+    if n_comp < 2:
+        return 0, []
+
+    f_labels = v_labels[faces[:, 0]]
+    # Compute per-shell 3D AABBs vectorized
+    smin = np.full((n_comp, 3), np.inf, dtype=np.float64)
+    smax = np.full((n_comp, 3), -np.inf, dtype=np.float64)
+    np.minimum.at(smin, v_labels, verts)
+    np.maximum.at(smax, v_labels, verts)
+
+    xy_boxes = shapely.box(smin[:, 0] - eps, smin[:, 1] - eps, smax[:, 0] + eps, smax[:, 1] + eps)
+    tree = STRtree(xy_boxes)
+    pairs = tree.query(xy_boxes, predicate="intersects")
+    if pairs.shape[1] == 0:
+        return 0, []
+
+    outer_c = pairs[0]
+    inner_c = pairs[1]
+    cand_mask = (
+        (outer_c != inner_c)
+        & np.all(smin[outer_c] <= smin[inner_c] + eps, axis=1)
+        & np.all(smax[outer_c] >= smax[inner_c] - eps, axis=1)
+    )
+    if not np.any(cand_mask):
+        return 0, []
+
+    # Lazily group triangle indices by shell only when AABB-nested candidates exist
+    order = np.argsort(f_labels, kind="mergesort")
+    f_sorted = f_labels[order]
+    split_pts = np.searchsorted(f_sorted, np.arange(n_comp + 1))
+
+    nested_count = 0
+    sample_nested: list[list[int]] = []
+    seen_unordered: set[tuple[int, int]] = set()
+    for o_id_i, i_id_i in zip(outer_c[cand_mask].tolist(), inner_c[cand_mask].tolist()):
+        uk = (min(o_id_i, i_id_i), max(o_id_i, i_id_i))
+        if uk in seen_unordered:
+            continue
+        o_tris = tri_verts[order[split_pts[o_id_i] : split_pts[o_id_i + 1]]]
+        i_tris = tri_verts[order[split_pts[i_id_i] : split_pts[i_id_i + 1]]]
+        if len(o_tris) < 4 or len(i_tris) < 4:
+            continue
+        # Test up to 3 triangle centroids of inner shell (skip points lying directly on an outer triangle plane)
+        is_inside = False
+        for t_idx in range(min(3, len(i_tris))):
+            pt = i_tris[t_idx].mean(axis=0)
+            w = _winding_number_point_in_shell(pt, o_tris)
+            if abs(w) > 0.5:
+                is_inside = True
+                break
+        if is_inside:
+            seen_unordered.add(uk)
+            nested_count += 1
+            if len(sample_nested) < max_reported_pairs:
+                sample_nested.append([int(o_id_i), int(i_id_i)])
+    return nested_count, sample_nested

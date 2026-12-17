@@ -18,10 +18,10 @@ Before running any offline build when a lockfile is present or declared, `geo2cf
 1. Lockfile contains a valid 4-element finite numeric `aoi_lonlat` list matching `project.yaml` AOI bounds within `1e-6` deg;
 2. Lockfile `inputs` is a non-empty object and every locked entry explicitly declares `completeness.status == "complete"` with zero failures;
 3. Every locked input file exists on disk and its recomputed SHA256 matches the lockfile's 64-hex digest verbatim;
-4. Every explicit YAML input path is pinned in the active lockfile and resolves to the identical file (no unpinned overrides or silent conflicts);
+4. Every explicit YAML input path (including `terrain.water_polygons_geojson`) is pinned in the active lockfile and resolves to the identical file (no unpinned overrides or silent conflicts); when a water mask is attached, `manifest.terrain.content_sha256` reflects the terrain + water-state payload while `manifest.terrain.stl_sha256` records the serialized STL digest;
 5. Missing declared inputs or zero configured building inputs raise an explicit error instead of emitting an empty bundle.
 
-When fetching Overture Maps via `geo2cfd fetch`, explicitly pinning `fetch.overture_release` fails closed if that release is absent from the STAC catalog (it never substitutes a different release). All build outputs (canonical artifacts, audit JSONs, optional `regional_experimental/` directory, and final `manifest.json`) are staged and atomically swapped into the output directory so failed builds or rebuilds never leave mixed stale artifacts behind.
+When fetching Overture Maps via `geo2cfd fetch`, explicitly pinning `fetch.overture_release` matches the STAC catalog by exact title or URL path segment (never substring matching) and fails closed if absent. All build outputs (canonical artifacts, audit JSONs, optional `regional_experimental/` directory, ownership marker `.geo2cfd_output_dir`, and final `manifest.json`) are staged and atomically swapped into the target directory via rename-only commit with backup rollback (no destructive in-place fallback). Before writing or swapping, Geo2CFD rejects symlinks, filesystem roots, the project directory, the current working directory, protected input/cache directories (or their ancestors), directories containing VCS/project files (`.git`, `project.yaml`, `inputs.lock.json`, `pyproject.toml`), and any existing non-empty directory lacking `.geo2cfd_output_dir` or an `embedded_solids` `manifest.json`.
 
 ---
 

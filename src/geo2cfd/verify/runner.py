@@ -16,6 +16,7 @@ Zero runtime imports from geo2cfd production geometry/terrain/fusion/regional mo
 from __future__ import annotations
 
 import json
+import math
 import pathlib
 import time
 from typing import Any
@@ -68,6 +69,18 @@ REGIONAL_REQUIRED_FILES = (
 
 class UnknownVerificationProfileError(ValueError):
     """Raised when an unsupported verification ``--profile`` name is requested."""
+
+
+def _parse_finite_manifest_number(raw: Any, field_name: str, *, min_val: float | None = None) -> tuple[float | None, str | None]:
+    """Strictly parse a JSON number from manifest (rejects bool, strings like 'NaN', None, NaN, Inf)."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None, f"Manifest field '{field_name}' must be a finite JSON number, got {type(raw).__name__}: {raw!r}."
+    val = float(raw)
+    if not math.isfinite(val):
+        return None, f"Manifest field '{field_name}' must be finite, got {raw!r}."
+    if min_val is not None and val < min_val:
+        return None, f"Manifest field '{field_name}' must be >= {min_val}, got {val}."
+    return val, None
 
 
 def _load_manifest(output_dir: pathlib.Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -180,11 +193,25 @@ def _evaluate_contract_and_completeness(
     if bool((manifest or {}).get("pipeline_audits_required", False)):
         required_files.extend(PIPELINE_AUDIT_JSON_FILES)
 
-    reg_enabled = bool(((manifest or {}).get("regional_experimental") or {}).get("enabled", False))
+    reg_meta = (manifest or {}).get("regional_experimental")
+    reg_enabled = isinstance(reg_meta, dict) and bool(reg_meta.get("enabled", False))
+    reg_zero_retained = (
+        reg_enabled
+        and reg_meta.get("retained_groups") == 0
+        and reg_meta.get("retained_triangles") == 0
+    )
     if reg_enabled:
         required_files.extend(REGIONAL_REQUIRED_FILES)
 
-    present = [f for f in required_files if (output_dir / f).exists() and (output_dir / f).stat().st_size > 0]
+    def _file_present_ok(rel_f: str) -> bool:
+        fp = output_dir / rel_f
+        if not fp.exists() or not fp.is_file():
+            return False
+        if reg_zero_retained and rel_f == "regional_experimental/buildings_retained.roles.uint8":
+            return True  # 0-byte role sidecar is valid when 0 triangles are retained
+        return fp.stat().st_size > 0
+
+    present = [f for f in required_files if _file_present_ok(f)]
     missing = [f for f in required_files if f not in present]
 
     comp_check = CheckResult(
@@ -259,23 +286,45 @@ def _evaluate_contract_and_completeness(
         )
 
     # Source OSM relation completeness check (missing relation members in delivered domain)
-    src_int = (manifest or {}).get("source_integrity") or {}
-    inc_in_domain = int(src_int.get("incomplete_relations_in_domain", 0) or 0)
-    inc_total = int(src_int.get("incomplete_relations_total", 0) or 0)
-    inc_list = src_int.get("incomplete_relations") or []
+    src_int = (manifest or {}).get("source_integrity")
     src_findings: list[str] = []
-    if inc_in_domain > 0:
-        sample_ids = [str(item.get("relation_id", "?")) for item in inc_list[:10] if isinstance(item, dict)]
+    inc_in_domain = 0
+    inc_total = 0
+    src_tested = 0
+    if manifest is None or not isinstance(src_int, dict) or "incomplete_relations_in_domain" not in src_int or "incomplete_relations_total" not in src_int:
         src_findings.append(
-            f"{inc_in_domain} OSM building/multipolygon relation(s) inside the requested AOI have missing or "
-            f"unreconstructable members ({sample_ids}); cannot emit an unconditional completeness PASS."
+            "manifest.json is missing required 'source_integrity' section "
+            "('incomplete_relations_in_domain' and 'incomplete_relations_total')."
         )
+    else:
+        raw_inc_dom = src_int.get("incomplete_relations_in_domain")
+        raw_inc_tot = src_int.get("incomplete_relations_total")
+        if (
+            isinstance(raw_inc_dom, bool)
+            or not isinstance(raw_inc_dom, int)
+            or raw_inc_dom < 0
+            or isinstance(raw_inc_tot, bool)
+            or not isinstance(raw_inc_tot, int)
+            or raw_inc_tot < 0
+        ):
+            src_findings.append("manifest.source_integrity counts must be non-negative integers.")
+        else:
+            src_tested = 1
+            inc_in_domain = raw_inc_dom
+            inc_total = raw_inc_tot
+            inc_list = src_int.get("incomplete_relations") or []
+            if inc_in_domain > 0:
+                sample_ids = [str(item.get("relation_id", "?")) for item in inc_list[:10] if isinstance(item, dict)]
+                src_findings.append(
+                    f"{inc_in_domain} OSM building/multipolygon relation(s) inside the requested AOI have missing or "
+                    f"unreconstructable members ({sample_ids}); cannot emit an unconditional completeness PASS."
+                )
     source_rel_check = CheckResult(
         check="source_relation_integrity",
         category=AssessmentCategory.INPUT_COMPLETENESS,
         status=VerificationStatus.PASS if not src_findings else VerificationStatus.FAIL,
         required_for_full=True,
-        coverage=CoverageInfo(tested=1, total=1, sampling=False),
+        coverage=CoverageInfo(tested=src_tested, total=1, sampling=False),
         metrics={
             "incomplete_relations_total": inc_total,
             "incomplete_relations_in_domain": inc_in_domain,
@@ -295,31 +344,55 @@ def _evaluate_contract_and_completeness(
     else:
         gc = manifest.get("geometry_contract")
         length_unit = manifest.get("length_unit")
-        assembly = manifest.get("assembly") or {}
+        assembly = manifest.get("assembly")
+        buildings_m = manifest.get("buildings")
+        terrain_m = manifest.get("terrain")
+        embedding_m = manifest.get("embedding")
+        features_m = manifest.get("features")
         findings: list[str] = []
         if gc != GEOMETRY_CONTRACT_EMBEDDED_SOLIDS:
             findings.append(
                 f"Unsupported or missing geometry_contract={gc!r} (requires {GEOMETRY_CONTRACT_EMBEDDED_SOLIDS!r})."
             )
-        if str(length_unit or "").strip().lower() != "m":
+        if not isinstance(length_unit, str) or length_unit.strip().lower() != "m":
             findings.append(
                 f"Unsupported or invalid manifest length_unit={length_unit!r} (delivered meshes must be in meters 'm')."
             )
-        if assembly.get("closed_fluid_domain") is True:
-            findings.append(
-                "Manifest falsely claims closed_fluid_domain=true under embedded_solids contract."
-            )
-        if assembly.get("conformal") is True:
-            findings.append(
-                "Manifest falsely claims conformal=true under embedded_solids contract."
-            )
+        for sec_name, sec_val in (
+            ("buildings", buildings_m),
+            ("terrain", terrain_m),
+            ("assembly", assembly),
+            ("embedding", embedding_m),
+            ("features", features_m),
+        ):
+            if not isinstance(sec_val, dict):
+                findings.append(f"manifest.json is missing required object section '{sec_name}'.")
+        if bool(manifest.get("pipeline_audits_required", False)) and not isinstance(manifest.get("domain"), dict):
+            findings.append("manifest.json is missing required object section 'domain'.")
+        if isinstance(assembly, dict):
+            if assembly.get("closed_fluid_domain") is not False:
+                findings.append(
+                    f"Manifest assembly.closed_fluid_domain must be boolean false under embedded_solids (got {assembly.get('closed_fluid_domain')!r})."
+                )
+            if assembly.get("conformal") is not False:
+                findings.append(
+                    f"Manifest assembly.conformal must be boolean false under embedded_solids (got {assembly.get('conformal')!r})."
+                )
+        if isinstance(embedding_m, dict):
+            for ef in ("requested_depth_m", "min_acceptable_depth_m"):
+                if ef not in embedding_m:
+                    findings.append(f"manifest.embedding is missing required numeric field '{ef}'.")
+                else:
+                    _, err = _parse_finite_manifest_number(embedding_m[ef], f"embedding.{ef}", min_val=0.0)
+                    if err:
+                        findings.append(err)
         contract_check = CheckResult(
             check="geometry_contract_manifest",
             category=AssessmentCategory.MODELING_FIDELITY,
             status=VerificationStatus.PASS if not findings else VerificationStatus.FAIL,
             required_for_full=True,
             coverage=CoverageInfo(tested=1, total=1, sampling=False),
-            metrics={"geometry_contract": gc, "length_unit": length_unit, "assembly": assembly},
+            metrics={"geometry_contract": gc, "length_unit": length_unit, "assembly": assembly if isinstance(assembly, dict) else None},
             findings=tuple(findings),
         )
 
@@ -419,13 +492,63 @@ def verify_artifact_directory(
     terrain_suit_check = _evaluate_terrain_suitability(manifest)
     checks.append(terrain_suit_check)
 
-    # Extract embedding & terrain mode from manifest if declared
-    emb_meta = (manifest or {}).get("embedding") or {}
-    req_embed_m = float(emb_meta.get("requested_depth_m", DEFAULT_EMBED_TARGET_M))
-    min_acc_embed_m = float(emb_meta.get("min_acceptable_depth_m", DEFAULT_MIN_ACCEPTABLE_EMBED_M))
-    terrain_meta = (manifest or {}).get("terrain") or {}
-    terrain_mode_str = str(terrain_meta.get("mode", "")).lower()
-    raw_dsm_override = terrain_meta.get("experimental_dsm_override", False)
+    # Validate pipeline audit JSON files are actually parseable JSON with expected root types
+    if manifest is not None and bool(manifest.get("pipeline_audits_required", False)):
+        audit_json_findings: list[str] = []
+        audit_tested = 0
+        expected_roots = {
+            "underground_audit.json": dict,
+            "fusion_and_height_audit.json": dict,
+            "quarantine_audit.json": dict,
+            "attribution_report.json": list,
+        }
+        for af_name, exp_type in expected_roots.items():
+            af_p = output_dir / af_name
+            if not af_p.exists():
+                continue
+            try:
+                parsed = json.loads(af_p.read_text(encoding="utf-8"))
+                audit_tested += 1
+                if not isinstance(parsed, exp_type):
+                    audit_json_findings.append(
+                        f"Audit file {af_name} root must be {exp_type.__name__}, got {type(parsed).__name__}."
+                    )
+            except Exception as exc:
+                audit_json_findings.append(f"Audit file {af_name} is not valid JSON: {exc}")
+        checks.append(
+            CheckResult(
+                check="pipeline_audit_json_validity",
+                category=AssessmentCategory.INPUT_COMPLETENESS,
+                status=VerificationStatus.PASS if (not audit_json_findings and audit_tested == len(expected_roots)) else VerificationStatus.FAIL,
+                required_for_full=True,
+                coverage=CoverageInfo(tested=audit_tested, total=len(expected_roots), sampling=False),
+                findings=tuple(audit_json_findings),
+            )
+        )
+
+    # Extract embedding & terrain mode from manifest with strict finite numeric validation
+    emb_meta = (manifest or {}).get("embedding")
+    req_embed_val = DEFAULT_EMBED_TARGET_M
+    min_acc_embed_val = DEFAULT_MIN_ACCEPTABLE_EMBED_M
+    emb_valid = True
+    if isinstance(emb_meta, dict):
+        rv, rerr = _parse_finite_manifest_number(emb_meta.get("requested_depth_m"), "embedding.requested_depth_m", min_val=0.0)
+        mv, merr = _parse_finite_manifest_number(emb_meta.get("min_acceptable_depth_m"), "embedding.min_acceptable_depth_m", min_val=0.0)
+        if rv is not None:
+            req_embed_val = rv
+        else:
+            emb_valid = False
+        if mv is not None:
+            min_acc_embed_val = mv
+        else:
+            emb_valid = False
+    else:
+        emb_valid = False
+    req_embed_m = req_embed_val
+    min_acc_embed_m = min_acc_embed_val
+    terrain_meta = (manifest or {}).get("terrain")
+    terrain_mode_str = str(terrain_meta.get("mode", "")).lower() if isinstance(terrain_meta, dict) else ""
+    raw_dsm_override = terrain_meta.get("experimental_dsm_override", False) if isinstance(terrain_meta, dict) else False
     # Require BOTH mode == "dsm" AND explicit boolean True override before tolerating roof overlap
     is_dsm_override = (terrain_mode_str == TerrainMode.DSM.value) and (raw_dsm_override is True)
 
@@ -491,34 +614,58 @@ def verify_artifact_directory(
                     output_dir / CANONICAL_FILES["geometry_changes"],
                     catalog_path,
                     manifest=manifest,
+                    quarantine_audit_path=output_dir / "quarantine_audit.json",
                 )
             )
 
             # Manifest semantic count cross-checks against verified binary/Parquet artifacts
             if manifest is not None:
                 sem_findings: list[str] = []
-                b_meta = manifest.get("buildings") or {}
-                t_meta = manifest.get("terrain") or {}
+                b_meta = manifest.get("buildings")
+                t_meta = manifest.get("terrain")
                 actual_groups = int(cat_check.metrics.get("total_groups", 0))
-                if "groups" in b_meta and int(b_meta["groups"]) != actual_groups:
-                    sem_findings.append(
-                        f"Manifest buildings.groups ({b_meta['groups']}) disagrees with buildings_catalog.parquet ({actual_groups})."
-                    )
-                if "triangles" in b_meta and int(b_meta["triangles"]) != bld_stl.n_triangles:
-                    sem_findings.append(
-                        f"Manifest buildings.triangles ({b_meta['triangles']}) disagrees with buildings.stl ({bld_stl.n_triangles})."
-                    )
-                if terrain_mesh is not None and "triangles" in t_meta and int(t_meta["triangles"]) != len(terrain_mesh.verts):
-                    sem_findings.append(
-                        f"Manifest terrain.triangles ({t_meta['triangles']}) disagrees with terrain.stl ({len(terrain_mesh.verts)})."
-                    )
+                tested_counts = 0
+
+                if not isinstance(b_meta, dict) or "groups" not in b_meta:
+                    sem_findings.append("Manifest missing required integer 'buildings.groups'.")
+                elif isinstance(b_meta["groups"], bool) or not isinstance(b_meta["groups"], int):
+                    sem_findings.append(f"Manifest buildings.groups must be an integer, got {b_meta['groups']!r}.")
+                else:
+                    tested_counts += 1
+                    if b_meta["groups"] != actual_groups:
+                        sem_findings.append(
+                            f"Manifest buildings.groups ({b_meta['groups']}) disagrees with buildings_catalog.parquet ({actual_groups})."
+                        )
+
+                if not isinstance(b_meta, dict) or "triangles" not in b_meta:
+                    sem_findings.append("Manifest missing required integer 'buildings.triangles'.")
+                elif isinstance(b_meta["triangles"], bool) or not isinstance(b_meta["triangles"], int):
+                    sem_findings.append(f"Manifest buildings.triangles must be an integer, got {b_meta['triangles']!r}.")
+                else:
+                    tested_counts += 1
+                    if b_meta["triangles"] != bld_stl.n_triangles:
+                        sem_findings.append(
+                            f"Manifest buildings.triangles ({b_meta['triangles']}) disagrees with buildings.stl ({bld_stl.n_triangles})."
+                        )
+
+                if not isinstance(t_meta, dict) or "triangles" not in t_meta:
+                    sem_findings.append("Manifest missing required integer 'terrain.triangles'.")
+                elif isinstance(t_meta["triangles"], bool) or not isinstance(t_meta["triangles"], int):
+                    sem_findings.append(f"Manifest terrain.triangles must be an integer, got {t_meta['triangles']!r}.")
+                elif terrain_mesh is not None:
+                    tested_counts += 1
+                    if t_meta["triangles"] != len(terrain_mesh.verts):
+                        sem_findings.append(
+                            f"Manifest terrain.triangles ({t_meta['triangles']}) disagrees with terrain.stl ({len(terrain_mesh.verts)})."
+                        )
+
                 checks.append(
                     CheckResult(
                         check="manifest_semantic_counts",
                         category=AssessmentCategory.MODELING_FIDELITY,
-                        status=VerificationStatus.PASS if not sem_findings else VerificationStatus.FAIL,
+                        status=VerificationStatus.PASS if (not sem_findings and tested_counts == 3) else VerificationStatus.FAIL,
                         required_for_full=True,
-                        coverage=CoverageInfo(tested=3, total=3, sampling=False),
+                        coverage=CoverageInfo(tested=tested_counts, total=3, sampling=False),
                         metrics={
                             "actual_building_groups": actual_groups,
                             "actual_building_triangles": bld_stl.n_triangles,
@@ -620,6 +767,11 @@ def verify_artifact_directory(
         reg_manifest_path = reg_dir / "regional_manifest.json"
         reg_man_data: dict[str, Any] = {}
         reg_hash_findings: list[str] = []
+        reg_zero_retained = (
+            isinstance(reg_meta, dict)
+            and reg_meta.get("retained_groups") == 0
+            and reg_meta.get("retained_triangles") == 0
+        )
         if not reg_manifest_path.exists():
             reg_hash_findings.append("regional_experimental/regional_manifest.json is missing.")
         else:
@@ -631,7 +783,8 @@ def verify_artifact_directory(
                 else:
                     for rf_name, exp_sha in sorted(reg_hashes.items()):
                         rp_file = reg_dir / str(rf_name)
-                        if not rp_file.exists() or rp_file.stat().st_size == 0:
+                        empty_ok = reg_zero_retained and str(rf_name) == "buildings_retained.roles.uint8"
+                        if not rp_file.exists() or (not empty_ok and rp_file.stat().st_size == 0):
                             reg_hash_findings.append(f"Regional artifact missing or empty: {rf_name}")
                             continue
                         act_sha = sha256_file(rp_file)
@@ -661,6 +814,7 @@ def verify_artifact_directory(
             ret_stl_path,
             check_name="regional_retained_stl_structure_and_quality",
             enforce_quality_gate=(profile == "strict-quality"),
+            allow_empty=reg_zero_retained,
         )
         checks.append(ret_struct_check)
         try:
@@ -709,8 +863,17 @@ def verify_artifact_directory(
                 f"shenzhen-v31 profile requires validated bare-earth or flat terrain suitability "
                 f"(got {terrain_suit_check.status.value})."
             )
-        if req_embed_m < 4.0 - 1e-6:
+        if not emb_valid:
+            p_findings.append("shenzhen-v31 profile requires finite numeric embedding thresholds in manifest.embedding.")
+        elif req_embed_m < 4.0 - 1e-6:
             p_findings.append(f"shenzhen-v31 profile requires requested_depth_m >= 4.0 m (got {req_embed_m}).")
+        gnd_chk = next((c for c in checks if c.check == "buildings_grounding_exact_overlay"), None)
+        if gnd_chk is not None:
+            meas_emb = gnd_chk.metrics.get("measured_min_embed_m")
+            if meas_emb is not None and float(meas_emb) < 2.5 - 1e-6:
+                p_findings.append(
+                    f"shenzhen-v31 profile requires measured_min_embed_m >= 2.5 m (got {meas_emb})."
+                )
         checks.append(
             CheckResult(
                 check="profile_shenzhen_v31_acceptance",

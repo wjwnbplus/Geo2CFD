@@ -24,7 +24,7 @@ from shapely.ops import transform as shapely_transform
 
 from geo2cfd.artifacts import GroupMeshArtifact, finalize_manifest, write_canonical_artifact_bundle
 from geo2cfd.config import ProjectConfig
-from geo2cfd.constants import CANONICAL_FILES
+from geo2cfd.constants import CANONICAL_FILES, OUTPUT_DIR_MARKER
 from geo2cfd.contracts.buildings import GeometryChangeRecord
 from geo2cfd.contracts.domain import DomainSpec
 from geo2cfd.contracts.terrain import TerrainMode
@@ -51,6 +51,10 @@ from geo2cfd.terrain import (
 
 class LockfileVerificationError(ValueError):
     """Raised when inputs.lock.json fails schema, existence, SHA256, AOI, completeness, or conflict checks."""
+
+
+class OutputDirectorySafetyError(ValueError):
+    """Raised when a configured output_dir would overwrite an unsafe, input, project, or unowned directory."""
 
 
 @dataclass
@@ -159,6 +163,7 @@ def _load_and_verify_lockfile(cfg: ProjectConfig) -> tuple[dict[str, Any], dict[
         "overture_buildings": cfg.inputs.overture_buildings,
         "overture_parts": cfg.inputs.overture_parts,
         "terrain": cfg.terrain.path,
+        "water_polygons": cfg.terrain.water_polygons_geojson,
     }
     for key, exp_str in explicit_map.items():
         if not exp_str:
@@ -301,14 +306,34 @@ def _build_attribution_report(
             }
         )
     if terrain_mode == TerrainMode.DSM:
-        report.append(
-            {
-                "dataset": "Copernicus DEM / Surface Model",
-                "license": "Copernicus Free-Use Terms (check exact raster provenance)",
-                "attribution": "© DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA",
-                "redistribution_note": "DSM is NOT bare-earth terrain; suitability recorded as unvalidated.",
-            }
-        )
+        t_entry = (lock_data.get("inputs") or {}).get("terrain")
+        t_hint = " ".join(
+            str(x or "")
+            for x in (
+                cfg.terrain.path,
+                t_entry.get("provider") if isinstance(t_entry, dict) else "",
+                t_entry.get("dataset") if isinstance(t_entry, dict) else "",
+                t_entry.get("attribution") if isinstance(t_entry, dict) else "",
+            )
+        ).lower()
+        if "copernicus" in t_hint or "glo-30" in t_hint or "glo-90" in t_hint:
+            report.append(
+                {
+                    "dataset": "Copernicus DEM / Surface Model",
+                    "license": "Copernicus Free-Use Terms (check exact raster provenance)",
+                    "attribution": "© DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA",
+                    "redistribution_note": "DSM is not bare-earth terrain; suitability recorded as unvalidated.",
+                }
+            )
+        else:
+            report.append(
+                {
+                    "dataset": "User-Supplied Digital Surface Model (DSM)",
+                    "license": "User-supplied (verify upstream license & provenance)",
+                    "attribution": "Check upstream DSM source metadata for required attribution.",
+                    "redistribution_note": "DSM is not bare-earth terrain; suitability recorded as unvalidated.",
+                }
+            )
     for k, entry in (lock_data.get("inputs") or {}).items():
         if isinstance(entry, dict) and entry.get("license") and k in verified_input_shas:
             report.append(
@@ -340,6 +365,7 @@ def _member_to_shell_dict(m: ResolvedBuildingRecord) -> dict[str, Any]:
         "is_part": m.record.is_part,
         "height_source_tier": m.height_source_tier,
         "height_source_detail": m.height_source_detail,
+        "height_supported": bool(m.height_supported),
         "height_plausibility_flagged": m.record.plausibility_flagged,
         "donor_count_effective": m.donor_count_effective,
         "donor_q10_m": m.donor_q10_m,
@@ -348,7 +374,88 @@ def _member_to_shell_dict(m: ResolvedBuildingRecord) -> dict[str, Any]:
     }
 
 
-def _rename_with_retry(src: pathlib.Path, dst: pathlib.Path, retries: int = 8) -> bool:
+def _is_same_or_ancestor(candidate: pathlib.Path, target: pathlib.Path) -> bool:
+    """Return True if ``candidate`` equals ``target`` or is a parent directory of ``target``."""
+    try:
+        target.relative_to(candidate)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_existing_geo2cfd_output_dir(out_res: pathlib.Path) -> bool:
+    """Return True only if ``out_res`` carries Geo2CFD's ownership marker or embedded_solids manifest."""
+    if (out_res / OUTPUT_DIR_MARKER).is_file():
+        return True
+    man_p = out_res / CANONICAL_FILES["manifest"]
+    if man_p.is_file():
+        try:
+            data = json.loads(man_p.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("geometry_contract") == "embedded_solids":
+                return True
+        except Exception:
+            return False
+    return False
+
+
+def _validate_output_directory_safety(
+    out_dir: pathlib.Path,
+    cfg: ProjectConfig,
+    protected_paths: list[pathlib.Path],
+) -> None:
+    """Refuse to overwrite unsafe, symlinked, project, input, VCS, or unowned non-empty directories."""
+    if out_dir.is_symlink():
+        raise OutputDirectorySafetyError(f"Refusing to write output through symlink directory: {out_dir}")
+
+    out_res = out_dir.resolve()
+    if out_res == out_res.parent:
+        raise OutputDirectorySafetyError(f"Refusing to use filesystem root as output_dir: {out_res}")
+
+    base_res = cfg.base_dir.resolve()
+    if _is_same_or_ancestor(out_res, base_res):
+        raise OutputDirectorySafetyError(
+            f"Refusing unsafe output_dir ({out_res}): equals or contains project directory ({base_res}). "
+            f"Use a dedicated subdirectory such as 'output'."
+        )
+
+    cwd_res = pathlib.Path.cwd().resolve()
+    if _is_same_or_ancestor(out_res, cwd_res):
+        raise OutputDirectorySafetyError(
+            f"Refusing unsafe output_dir ({out_res}): equals or contains current working directory ({cwd_res})."
+        )
+
+    for prot in protected_paths:
+        prot_res = prot.resolve()
+        prot_dir = prot_res.parent if prot_res.is_file() else prot_res
+        if _is_same_or_ancestor(out_res, prot_dir) or _is_same_or_ancestor(out_res, prot_res):
+            raise OutputDirectorySafetyError(
+                f"Refusing unsafe output_dir ({out_res}): equals or contains protected input/cache path ({prot_res})."
+            )
+
+    if not out_res.exists():
+        return
+    if not out_res.is_dir():
+        raise OutputDirectorySafetyError(f"Configured output_dir exists and is not a directory: {out_res}")
+
+    entries = list(out_res.iterdir())
+    if not entries:
+        return
+
+    forbidden_names = {".git", ".hg", ".svn", "project.yaml", "project.yml", "inputs.lock.json", "pyproject.toml"}
+    for ent in entries:
+        if ent.name in forbidden_names:
+            raise OutputDirectorySafetyError(
+                f"Refusing to overwrite directory containing protected file/folder '{ent.name}': {out_res}"
+            )
+
+    if not _is_existing_geo2cfd_output_dir(out_res):
+        raise OutputDirectorySafetyError(
+            f"Refusing to overwrite non-empty directory not created by Geo2CFD: {out_res}. "
+            f"Choose an empty or dedicated output directory (missing {OUTPUT_DIR_MARKER} / manifest.json)."
+        )
+
+
+def _rename_with_retry(src: pathlib.Path, dst: pathlib.Path, retries: int = 12) -> bool:
     """Rename ``src`` to ``dst`` with bounded retry for transient Windows file/indexer locks."""
     for attempt in range(retries):
         try:
@@ -364,41 +471,34 @@ def _rename_with_retry(src: pathlib.Path, dst: pathlib.Path, retries: int = 8) -
     return False
 
 
-def _replace_dir_contents(src: pathlib.Path, dst: pathlib.Path) -> None:
-    dst.mkdir(parents=True, exist_ok=True)
-    for item in list(dst.iterdir()):
-        if item.is_dir():
-            shutil.rmtree(item)
-        else:
-            item.unlink()
-    for item in list(src.iterdir()):
-        target = dst / item.name
-        if not _rename_with_retry(item, target, retries=4):
-            if item.is_dir():
-                shutil.copytree(item, target)
-            else:
-                shutil.copy2(item, target)
-    shutil.rmtree(src, ignore_errors=True)
-
-
 def _commit_staged_output(stage_dir: pathlib.Path, out_dir: pathlib.Path) -> None:
-    """Atomically swap staged output directory into ``out_dir`` without leaving mixed stale artifacts."""
+    """Atomically swap staged output directory into ``out_dir`` with strict rollback on failure.
+
+    Never deletes existing output files prior to successful directory rename; if rename fails,
+    the existing directory is preserved untouched and ``OSError`` is raised.
+    """
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     if not out_dir.exists():
         if not _rename_with_retry(stage_dir, out_dir):
-            _replace_dir_contents(stage_dir, out_dir)
+            raise OSError(
+                f"Failed to atomically commit staged output directory to {out_dir} "
+                f"(directory locked or cross-device rename)."
+            )
         return
 
     backup_dir = out_dir.parent / f".{out_dir.name}.backup_{os.getpid()}_{time.time_ns()}"
     if not _rename_with_retry(out_dir, backup_dir):
-        _replace_dir_contents(stage_dir, out_dir)
-        return
+        raise OSError(
+            f"Cannot atomically replace existing output directory {out_dir} "
+            f"(directory in use or permission denied); previous output preserved untouched."
+        )
 
     if not _rename_with_retry(stage_dir, out_dir):
-        if not out_dir.exists() and backup_dir.exists():
-            _rename_with_retry(backup_dir, out_dir)
-        _replace_dir_contents(stage_dir, out_dir)
-        return
+        restored = _rename_with_retry(backup_dir, out_dir, retries=16) if (not out_dir.exists() and backup_dir.exists()) else False
+        raise OSError(
+            f"Failed to move staged output into {out_dir}; "
+            + ("previous output successfully restored." if restored else f"previous output preserved at {backup_dir}.")
+        )
 
     shutil.rmtree(backup_dir, ignore_errors=True)
 
@@ -428,9 +528,24 @@ def build_project(
     rp = repair_policy or GeometryRepairPolicy.from_profile(cfg.profile)
     tp = trust_policy or SourceTrustPolicy()
 
-    # 0. Strict lockfile integrity check before constructing outputs
+    # 0. Strict lockfile integrity check & output-directory safety check before constructing outputs
     lock_data, verified_lock = _load_and_verify_lockfile(cfg)
     verified_input_shas: dict[str, str] = {}
+
+    protected_paths: list[pathlib.Path] = [p for p, _ in verified_lock.values()]
+    for raw_p in (
+        cfg.inputs.osm_json,
+        cfg.inputs.overture_buildings,
+        cfg.inputs.overture_parts,
+        cfg.inputs.lockfile,
+        cfg.terrain.path,
+        cfg.terrain.water_polygons_geojson,
+        cfg.fetch.cache_dir,
+    ):
+        rp_path = cfg.resolve_path(raw_p)
+        if rp_path is not None:
+            protected_paths.append(rp_path)
+    _validate_output_directory_safety(out_dir, cfg, protected_paths)
 
     # 1. DomainSpec + CRS + float32 precision preflight
     pref_crs = None if cfg.aoi.horizontal_crs.lower() == "auto" else cfg.aoi.horizontal_crs
@@ -481,10 +596,10 @@ def build_project(
         )
 
     # 2b. Optional water-state wiring from GeoJSON polygons or opt-in FABDEM coastal profile
-    if cfg.terrain.water_polygons_geojson:
-        water_path = cfg.resolve_path(cfg.terrain.water_polygons_geojson)
-        if water_path is None or not water_path.exists() or not water_path.is_file():
-            raise FileNotFoundError(f"Configured terrain.water_polygons_geojson not found: {water_path}")
+    water_path, water_sha = _resolve_input_path(cfg, cfg.terrain.water_polygons_geojson, verified_lock, "water_polygons")
+    if water_path is not None:
+        if water_sha:
+            verified_input_shas["water_polygons"] = water_sha
         ws = _load_water_state_from_geojson(water_path, domain_spec, terrain_surf.x, terrain_surf.y)
         terrain_surf = TerrainSurface(
             terrain_surf.x_f32,
@@ -493,6 +608,7 @@ def build_project(
             water_state=ws,
             name=terrain_surf.name,
         )
+        terrain_contract = replace(terrain_contract, content_sha256=terrain_surf.content_sha256)
         terrain_metrics["water_source"] = "water_polygons_geojson"
     elif cfg.terrain.fabdem_water_profile and cfg.terrain.mode != TerrainMode.FLAT:
         ws = classify_fabdem_zero_ocean_profile(terrain_surf.z)
@@ -503,6 +619,7 @@ def build_project(
             water_state=ws,
             name=terrain_surf.name,
         )
+        terrain_contract = replace(terrain_contract, content_sha256=terrain_surf.content_sha256)
         terrain_metrics["water_source"] = "fabdem_zero_ocean_profile"
 
     # 3. Ingestion (OSM object graph + Overture building / building_part)
@@ -912,7 +1029,8 @@ def build_project(
             ap.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             extra_hashed.append((fname, ap))
 
-        # Write final authoritative manifest.json covering ALL canonical, audit, and regional artifacts
+        # Write ownership marker and final authoritative manifest.json covering ALL artifacts
+        (stage_dir / OUTPUT_DIR_MARKER).write_text("geo2cfd-managed-output-dir\n", encoding="utf-8")
         manifest = finalize_manifest(
             stage_dir,
             manifest,
@@ -920,6 +1038,7 @@ def build_project(
             regional_experimental=regional_meta,
         )
 
+        _validate_output_directory_safety(out_dir, cfg, protected_paths)
         _commit_staged_output(stage_dir, out_dir)
     except Exception:
         shutil.rmtree(stage_dir, ignore_errors=True)
@@ -946,4 +1065,4 @@ def build_project(
     )
 
 
-__all__ = ["BuildResult", "LockfileVerificationError", "build_project"]
+__all__ = ["BuildResult", "LockfileVerificationError", "OutputDirectorySafetyError", "build_project"]

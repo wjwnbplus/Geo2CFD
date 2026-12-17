@@ -433,6 +433,7 @@ def parse_osm_object_graph(
     building_rel_specs: list[dict[str, Any]] = []
     n_building_rels = 0
     n_multipolygon_rels = 0
+    mp_outer_rel_info: dict[int, list[tuple[int, bool]]] = defaultdict(list)
 
     for (etype, eid), el in by_key.items():
         if etype != "relation":
@@ -441,6 +442,15 @@ def parse_osm_object_graph(
         rtype = str(tags.get("type") or "").strip().lower()
         if rtype == "multipolygon":
             n_multipolygon_rels += 1
+            mp_has_bldg = bool(tags.get("building")) and str(tags.get("building")).strip().lower() != "no"
+            mp_has_part = bool(tags.get("building:part")) and str(tags.get("building:part")).strip().lower() != "no"
+            if mp_has_bldg or mp_has_part:
+                mp_is_part = mp_has_part and not mp_has_bldg
+                for mem in el.get("members") or []:
+                    if mem.get("type") == "way" and mem.get("ref") is not None:
+                        mrole_mp = str(mem.get("role") or "outer").strip().lower()
+                        if mrole_mp in ("outer", ""):
+                            mp_outer_rel_info[int(mem["ref"])].append((int(eid), mp_is_part))
             continue
         if rtype != "building":
             continue
@@ -495,6 +505,7 @@ def parse_osm_object_graph(
     ambiguous_heights = 0
     plausibility_flagged = 0
     outlines_superseded_by_rel_parts = 0
+    mp_outer_ways_superseded = 0
     incomplete_rel_fallbacks = 0
     deferred_outlines: list[tuple[tuple[str, int], str, list[NormalizedBuildingRecord]]] = []
 
@@ -542,6 +553,31 @@ def parse_osm_object_graph(
         else:
             is_part = False
 
+        # Suppress legacy/redundant building tags placed directly on an outer-ring way of a validly
+        # reconstructed `type=multipolygon` building relation so courtyards are not double-emitted & filled.
+        if (
+            etype == "way"
+            and (eid in mp_outer_rel_info)
+            and mrole != "part"
+        ):
+            superseded_by_mp = False
+            for mp_eid, mp_is_part in mp_outer_rel_info[eid]:
+                if mp_eid in multipolygon_defects:
+                    continue
+                if bool(is_part) != bool(mp_is_part):
+                    continue
+                mp_polys = _reconstruct_polygons("relation", mp_eid, min_area=min_part_area_m2 if mp_is_part else min_bldg_area_m2)
+                if mp_polys and any(p.interiors for p in mp_polys):
+                    superseded_by_mp = True
+                    break
+                if mp_polys:
+                    # Even without inner holes, same-role single-outer multipolygon supersedes its outer way
+                    superseded_by_mp = True
+                    break
+            if superseded_by_mp:
+                mp_outer_ways_superseded += 1
+                continue
+
         min_a = min_part_area_m2 if is_part else min_bldg_area_m2
         polys = _reconstruct_polygons(etype, eid, min_area=min_a)
         if not polys:
@@ -577,11 +613,11 @@ def parse_osm_object_graph(
                 raw_mh = float(min_lv_q.value) * fhm.floor_height_m(func_cls)
         mh = raw_mh if raw_mh >= 1.5 else 0.0
 
-        # Guard: min_height must be strictly below top height (when top height is known)
+        # Guard: min_height must be strictly below top height (allow thin elevated soffits down to 0.5 m)
         h_ref_est = h_exact if h_exact is not None else (
             levels * fhm.floor_height_m(func_cls) if levels is not None else None
         )
-        if mh > 0.0 and h_ref_est is not None and (h_ref_est - mh) < 1.5:
+        if mh > 0.0 and h_ref_est is not None and (h_ref_est - mh) < 0.5:
             mh = 0.0
 
         osm_key = f"{etype}/{eid}"
@@ -681,11 +717,20 @@ def parse_osm_object_graph(
                 if not any_in_req and any(p.intersects(req_aoi_poly) for p in raw_polys):
                     any_in_req = True
 
-        if missing_part_refs:
+        if missing_part_refs or missing_outline_refs:
             pid = spec["parent_id"]
-            incomplete_building_parents.add(pid)
+            if missing_part_refs:
+                incomplete_building_parents.add(pid)
             in_req = any_in_req if any_valid_member else True
             has_def_outline = pid in deferred_by_parent
+            if missing_part_refs:
+                decision = (
+                    "fallback_to_outline_incomplete_parts"
+                    if has_def_outline
+                    else "incomplete_parts_no_outline"
+                )
+            else:
+                decision = "missing_outline_parts_kept"
             res.incomplete_relations.append(
                 {
                     "relation_id": spec["relation_id"],
@@ -700,11 +745,7 @@ def parse_osm_object_graph(
                     "missing_part_refs": missing_part_refs,
                     "missing_outline_refs": missing_outline_refs,
                     "in_requested_aoi": in_req,
-                    "decision": (
-                        "fallback_to_outline_incomplete_parts"
-                        if has_def_outline
-                        else "incomplete_parts_no_outline"
-                    ),
+                    "decision": decision,
                 }
             )
 
@@ -730,6 +771,7 @@ def parse_osm_object_graph(
         "multipolygon_relations": n_multipolygon_rels,
         "building_relations": n_building_rels,
         "outlines_superseded_by_rel_parts": outlines_superseded_by_rel_parts,
+        "mp_outer_ways_superseded": mp_outer_ways_superseded,
         "incomplete_building_relations_fallback_to_outline": incomplete_rel_fallbacks,
         "incomplete_relations_total": len(res.incomplete_relations),
         "incomplete_relations_in_domain": n_inc_in_domain,

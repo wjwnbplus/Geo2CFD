@@ -434,7 +434,17 @@ def test_p1_5_water_geojson_wiring_and_area_weighted_fraction(tmp_path: pathlib.
             }
         ],
     }
-    (proj / "water.geojson").write_text(json.dumps(w_gj), encoding="utf-8")
+    wp = proj / "water.geojson"
+    wp.write_text(json.dumps(w_gj), encoding="utf-8")
+    lp = proj / "synthetic_lock.json"
+    lock_d = json.loads(lp.read_text(encoding="utf-8"))
+    lock_d["inputs"]["water_polygons"] = {
+        "provider": "synthetic_original",
+        "path": "water.geojson",
+        "sha256": _sha256(wp),
+        "completeness": {"status": "complete", "failures": []},
+    }
+    lp.write_text(json.dumps(lock_d, indent=2) + "\n", encoding="utf-8")
     txt = yp.read_text(encoding="utf-8").replace(
         "  nodata_policy: error\n",
         "  nodata_policy: error\n  water_polygons_geojson: water.geojson\n",

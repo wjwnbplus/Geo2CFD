@@ -13,7 +13,7 @@ import json
 import pathlib
 import re
 from typing import Any, Callable
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -263,12 +263,13 @@ def discover_overture_stac_assets(
     available_releases: list[str] = []
     for lk in child_links:
         href = str(lk.get("href") or "")
-        title = str(lk.get("title") or "")
+        title = str(lk.get("title") or "").strip()
+        href_parts = [seg for seg in urlparse(href).path.split("/") if seg]
         if title:
             available_releases.append(title)
-        elif href:
-            available_releases.append(href.strip("/"))
-        if target_release and (target_release in href or target_release == title):
+        elif href_parts:
+            available_releases.append(href_parts[0])
+        if target_release and (title == target_release or target_release in href_parts):
             rel_url = urljoin(stac_root_url, href)
             break
     if rel_url is None and release is not None:

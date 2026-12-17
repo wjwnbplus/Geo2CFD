@@ -160,6 +160,7 @@ def verify_stl_structure_and_quality(
     normal_dot_min: float = DEFAULT_NORMAL_DOT_MIN,
     normal_len_tol: float = DEFAULT_NORMAL_LEN_TOL,
     enforce_quality_gate: bool = False,
+    allow_empty: bool = False,
     chunk_size: int = 500_000,
 ) -> tuple[CheckResult, BinarySTLData | None]:
     """Independently check binary STL framing, finiteness, normals, degeneracy, and triangle quality."""
@@ -180,6 +181,18 @@ def verify_stl_structure_and_quality(
 
     n_tris = stl.n_triangles
     if n_tris == 0:
+        if allow_empty:
+            return (
+                CheckResult(
+                    check=check_name,
+                    category=AssessmentCategory.GEOMETRY_VALIDITY,
+                    status=VerificationStatus.PASS,
+                    coverage=CoverageInfo(tested=0, total=0, sampling=False),
+                    metrics={"triangles": 0, "file_bytes": stl.file_bytes, "empty_allowed": True},
+                    findings=("Binary STL contains zero triangles (explicitly permitted for zero-retained pure-roughness output).",),
+                ),
+                stl,
+            )
         return (
             CheckResult(
                 check=check_name,

@@ -558,6 +558,7 @@ def prepare_clean_polygon(
     attempts = [
         (True, min_edge),
         (False, min(0.05, min_edge)),
+        (False, 1.0 / float(xy_scale)),
     ]
     for allow_simp, try_me in attempts:
         res = _assemble_clean_polygon_once(
@@ -587,8 +588,8 @@ def prepare_clean_polygon(
             sym_area_raw = abs(float(clean_poly.area) - orig_area)
         sym_drift = sym_area_policy / policy_ref_area
 
-        # Allow small absolute quantization tolerance (< 0.15 m^2) on tiny footprints
-        if area_diff <= 0.15 or (area_drift <= drift_cap and sym_drift <= sym_cap):
+        # Allow small absolute quantization tolerance ONLY when BOTH net area and symmetric difference are tiny
+        if (area_diff <= 0.15 and sym_area_policy <= 0.25) or (area_drift <= drift_cap and sym_drift <= sym_cap):
             modified = bool(
                 simplified
                 or n_dropped_holes > 0

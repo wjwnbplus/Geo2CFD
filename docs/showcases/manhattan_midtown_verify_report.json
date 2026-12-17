@@ -1,5 +1,5 @@
 {
-  "schema_version": "0.1.2",
+  "schema_version": "0.1.3",
   "target_dir": "examples/manhattan_midtown/output",
   "level": "full",
   "profile": null,
@@ -12,20 +12,20 @@
     "solver_acceptance": "NOT_APPLICABLE"
   },
   "evidence_hashes": {
-    "buildings.stl": "8bcd7e898054c3f260536ad0ff2ce159ea6b8a6edeb8e7512a7e3ac0e83aa37a",
+    "buildings.stl": "63832571392cfde5c9711a40d095392526a8c06f6e73c04f4f0a1b54e1b11fad",
     "buildings.roles.uint8": "7d17cc0736a729e20610003b5573c0b126b79dde10bf00ee5a756f905f3eda72",
-    "buildings_catalog.parquet": "d85afa05ebe9d5fc08bedd79207c4a30c8e89a354c0cc3cd4ed481e62802ca09",
-    "building_members.parquet": "050e18b20e30bb26be0ff32dcb6e54c93ff996d9a94eff186a330119aacf427d",
-    "geometry_changes.parquet": "859e51277c4cffc54baa86c7cea770e5e3c957fec354a891dcba7b03d8a6f308",
-    "terrain.stl": "4d27b413e34b2776c3c86d72ab0aae994ef98c6696aeccdf90bb68418489120d",
-    "buildings_above.obj": "a2c7ffc6fd3fd60194f9e16126af3f3fc93b1b8ef244055cf3d554df0cb80f5a",
-    "manifest.json": "a07eec98053749c2f45d41b913a1a9e9c569870f9097ef39d64cc0b6fec453cf",
+    "buildings_catalog.parquet": "24f45a1d37e05c6821e1a870fb0695312e5eaa3ffdb0521c7e26b0c4a7594a4d",
+    "building_members.parquet": "03b1528e9a16ce1c1b5e416fd57ce9c65558109cd7ba35101c644cfa8387712d",
+    "geometry_changes.parquet": "7fe3cee92140d3d3744d09e0ad2309c857355fe90749cbf01d44c15fd4261b4c",
+    "terrain.stl": "128cf716da1b03d806a2c5c75d8a876f2de000a9a680ec0e706f93f1ffc33e71",
+    "buildings_above.obj": "074d1e894b325e6a6cb5c2a5fcb5502f6534778866e19383ded37e907ba0187c",
+    "manifest.json": "1dbe6436c20682b941f8b3bb9c3e73e141a25c53012dad9478150b2b51859f30",
     "attribution_report.json": "1e2dff062b10c281902c7b5a14e42d700ef143346d9a76ef8f939c9539cadcd4",
-    "fusion_and_height_audit.json": "83ac97ebdc40e4a4325e817ad0718c7afc84d102416411141ce3f410c8446f78",
+    "fusion_and_height_audit.json": "1c798cd3f9e5d8bd7c0a2052dffc4dc8fb8ae44d4c508cf84e6b190238656449",
     "quarantine_audit.json": "fb6709b5292af091bedd3ba86136dda3f9e16e123818b0c6b39fe41bdc816d0b",
     "underground_audit.json": "cd3358299029104d0e07c88015005aa3ae04b3914356653806098e01e4549af4"
   },
-  "elapsed_s": 2.8647,
+  "elapsed_s": 2.884,
   "checks": [
     {
       "check": "canonical_artifacts_completeness",
@@ -134,6 +134,20 @@
       "findings": []
     },
     {
+      "check": "pipeline_audit_json_validity",
+      "category": "input_completeness",
+      "status": "PASS",
+      "required_for_full": true,
+      "coverage": {
+        "tested": 4,
+        "total": 4,
+        "sampling": false
+      },
+      "metrics": {},
+      "tolerances": {},
+      "findings": []
+    },
+    {
       "check": "terrain_stl_structure_and_topology",
       "category": "geometry_validity",
       "status": "PASS",
@@ -144,7 +158,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.2 TERRAIN UNITS=m",
+        "header": "GEO2CFD v0.1.3 TERRAIN UNITS=m",
         "file_bytes": 70284,
         "triangles": 1404,
         "nan_or_inf_triangles": 0,
@@ -187,7 +201,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.2 EMBEDDED_SOLIDS UNITS=m",
+        "header": "GEO2CFD v0.1.3 EMBEDDED_SOLIDS UNITS=m",
         "file_bytes": 1769084,
         "triangles": 35380,
         "nan_or_inf_triangles": 0,
@@ -266,7 +280,9 @@
         "candidate_aabb_pairs": 364676,
         "exact_pairs_evaluated": 83,
         "intersecting_pairs": 0,
-        "sample_intersecting_pairs": []
+        "sample_intersecting_pairs": [],
+        "nested_shell_pairs": 0,
+        "sample_nested_shell_pairs": []
       },
       "tolerances": {
         "eps": 1e-08
@@ -365,10 +381,11 @@
       },
       "metrics": {
         "member_rows": 980,
-        "change_rows": 245,
+        "change_rows": 237,
         "bad_member_values": 0,
         "bad_change_values": 0,
         "orphan_member_groups": 0,
+        "orphan_change_groups": 0,
         "member_count_mismatches": 0
       },
       "tolerances": {},

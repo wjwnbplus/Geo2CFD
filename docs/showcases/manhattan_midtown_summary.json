@@ -19,8 +19,8 @@
     "worst_roof_pierce_m": 0.0,
     "min_roof_clearance_above_terrain_m": 3.0
   },
-  "build_elapsed_s": 4.677,
-  "verify_elapsed_s": 2.8647,
+  "build_elapsed_s": 4.716,
+  "verify_elapsed_s": 2.884,
   "overall_acceptance": "PASS",
   "assessments": {
     "geometry_validity": "PASS",
@@ -31,10 +31,10 @@
   },
   "terrain_mode": "flat",
   "terrain_suitability": "flat_idealized",
-  "geometry_changes_count": 245,
+  "geometry_changes_count": 237,
   "source_integrity": {
     "incomplete_relations_total": 0,
     "incomplete_relations_in_domain": 0
   },
-  "total_elapsed_s": 7.55
+  "total_elapsed_s": 7.61
 }

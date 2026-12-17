@@ -44,6 +44,23 @@ def verify_building_grounding(
 ) -> CheckResult:
     """Verify exact grounding, soffit clearance, and roof clearance against delivered terrain triangles."""
     n_tris = stl.n_triangles
+    if (
+        isinstance(requested_embed_m, bool)
+        or isinstance(min_acceptable_embed_m, bool)
+        or not (np.isfinite(float(requested_embed_m)) and np.isfinite(float(min_acceptable_embed_m)))
+        or float(requested_embed_m) < 0.0
+        or float(min_acceptable_embed_m) < 0.0
+    ):
+        return CheckResult(
+            check=check_name,
+            category=AssessmentCategory.GEOMETRY_VALIDITY,
+            status=VerificationStatus.FAIL,
+            coverage=CoverageInfo(tested=0, total=n_tris, sampling=False),
+            findings=(
+                f"Invalid embedding threshold(s): requested_embed_m={requested_embed_m!r}, "
+                f"min_acceptable_embed_m={min_acceptable_embed_m!r} (must be finite non-negative numbers).",
+            ),
+        )
     if n_tris == 0:
         return CheckResult(
             check=check_name,
@@ -243,6 +260,16 @@ def verify_catalog_footprint_grounding(
     """Independently overlay catalog footprint polygons onto delivered terrain triangles."""
     import pyarrow.parquet as pq
     from shapely import from_wkb
+
+    if isinstance(min_acceptable_embed_m, bool) or not np.isfinite(float(min_acceptable_embed_m)) or float(min_acceptable_embed_m) < 0.0:
+        return CheckResult(
+            check=check_name,
+            category=AssessmentCategory.GEOMETRY_VALIDITY,
+            status=VerificationStatus.FAIL,
+            required_for_full=False,
+            coverage=CoverageInfo(tested=0, total=0, sampling=False),
+            findings=(f"Invalid min_acceptable_embed_m={min_acceptable_embed_m!r} (must be finite non-negative).",),
+        )
 
     if not catalog_path.exists():
         return CheckResult(

@@ -396,6 +396,7 @@ def verify_members_and_changes_parquets(
     catalog_path: pathlib.Path,
     *,
     manifest: dict[str, Any] | None = None,
+    quarantine_audit_path: pathlib.Path | None = None,
     check_name: str = "parquet_provenance_and_changes_integrity",
 ) -> CheckResult:
     """Independently parse and validate ``building_members.parquet`` and ``geometry_changes.parquet``.
@@ -522,9 +523,20 @@ def verify_members_and_changes_parquets(
                 f"geometry_changes.parquet has {n_bad_change_vals} non-finite or negative area/volume entries."
             )
 
-    # Cross-check group_id foreign keys and member_count against buildings_catalog.parquet
+    # Cross-check group_id foreign keys and member_count against buildings_catalog.parquet (and quarantine audit)
     n_orphan_members = 0
+    n_orphan_changes = 0
     n_count_mismatches = 0
+    valid_change_gids: set[str] = set()
+    if quarantine_audit_path is not None and quarantine_audit_path.exists():
+        try:
+            qa_data = json.loads(quarantine_audit_path.read_text(encoding="utf-8"))
+            if isinstance(qa_data, dict):
+                for qg in qa_data.get("quarantined_groups") or []:
+                    if isinstance(qg, dict) and qg.get("group_id"):
+                        valid_change_gids.add(str(qg["group_id"]))
+        except Exception:
+            pass
     if catalog_path.exists() and not miss_m:
         try:
             cat_tbl = pq.read_table(catalog_path, columns=["group_id", "member_count"])
@@ -532,6 +544,7 @@ def verify_members_and_changes_parquets(
                 str(g): int(mc)
                 for g, mc in zip(cat_tbl["group_id"].to_pylist(), cat_tbl["member_count"].to_pylist())
             }
+            valid_change_gids |= set(cat_counts.keys())
             mem_counts = Counter(str(g) for g in m_tbl["group_id"].to_pylist())
             for gid in mem_counts:
                 if gid not in cat_counts:
@@ -539,34 +552,52 @@ def verify_members_and_changes_parquets(
             for gid, exp_mc in cat_counts.items():
                 if mem_counts.get(gid, 0) != exp_mc:
                     n_count_mismatches += 1
+            if not miss_c:
+                for cgid in c_tbl["group_id"].to_pylist():
+                    if str(cgid) not in valid_change_gids:
+                        n_orphan_changes += 1
             if len(cat_counts) > 0 and n_members == 0:
                 findings.append("building_members.parquet has 0 rows while buildings_catalog.parquet is non-empty.")
             if n_orphan_members > 0:
                 findings.append(
                     f"building_members.parquet references {n_orphan_members} group_id(s) absent from buildings_catalog.parquet."
                 )
+            if n_orphan_changes > 0:
+                findings.append(
+                    f"geometry_changes.parquet references {n_orphan_changes} group_id(s) absent from catalog and quarantine audit."
+                )
             if n_count_mismatches > 0:
                 findings.append(
                     f"{n_count_mismatches} catalog group(s) have member_count disagreeing with building_members.parquet."
                 )
         except Exception as exc:
-            findings.append(f"Failed cross-checking building_members.parquet against catalog: {exc}")
+            findings.append(f"Failed cross-checking Parquet tables against catalog: {exc}")
 
     # Cross-check against manifest counts when declared
     b_meta = (manifest or {}).get("buildings") or {}
-    if "geometry_changes_count" in b_meta and int(b_meta["geometry_changes_count"]) != n_changes:
-        findings.append(
-            f"geometry_changes.parquet row count ({n_changes}) disagrees with manifest geometry_changes_count "
-            f"({b_meta['geometry_changes_count']})."
-        )
-    if "members" in b_meta and int(b_meta["members"]) != n_members:
-        findings.append(
-            f"building_members.parquet row count ({n_members}) disagrees with manifest buildings.members ({b_meta['members']})."
-        )
+    if isinstance(b_meta, dict):
+        if "geometry_changes_count" in b_meta and (
+            isinstance(b_meta["geometry_changes_count"], bool)
+            or not isinstance(b_meta["geometry_changes_count"], int)
+            or b_meta["geometry_changes_count"] != n_changes
+        ):
+            findings.append(
+                f"geometry_changes.parquet row count ({n_changes}) disagrees with manifest geometry_changes_count "
+                f"({b_meta['geometry_changes_count']})."
+            )
+        if "members" in b_meta and (
+            isinstance(b_meta["members"], bool)
+            or not isinstance(b_meta["members"], int)
+            or b_meta["members"] != n_members
+        ):
+            findings.append(
+                f"building_members.parquet row count ({n_members}) disagrees with manifest buildings.members ({b_meta['members']})."
+            )
 
     metrics["bad_member_values"] = n_bad_member_vals
     metrics["bad_change_values"] = n_bad_change_vals
     metrics["orphan_member_groups"] = n_orphan_members
+    metrics["orphan_change_groups"] = n_orphan_changes
     metrics["member_count_mismatches"] = n_count_mismatches
 
     return CheckResult(
@@ -701,17 +732,78 @@ def verify_regional_disjoint_inventory(
         ret_stl.close()
 
     n_zero_removed_viol = 0
-    if residual_tiles_path is not None and residual_tiles_path.exists():
-        tiles = pq.read_table(residual_tiles_path)
-        tcols = set(tiles.column_names)
-        if {"n_removed_groups", "z0_building_raw_m"}.issubset(tcols):
-            n_rem_col = tiles["n_removed_groups"].to_pylist()
-            z0_b_col = tiles["z0_building_raw_m"].to_pylist()
-            for nr, zb in zip(n_rem_col, z0_b_col):
-                if int(nr) == 0 and float(zb) > 1e-9:
-                    n_zero_removed_viol += 1
+    tile_schema_findings: list[str] = []
+    if residual_tiles_path is not None:
+        if not residual_tiles_path.exists() or residual_tiles_path.stat().st_size == 0:
+            tile_schema_findings.append(f"Residual roughness tiles Parquet is missing or empty: {residual_tiles_path.name}")
+        else:
+            req_tile_cols = (
+                "tile_id",
+                "tx_idx",
+                "ty_idx",
+                "tile_area_m2",
+                "water_frac",
+                "n_kept_groups",
+                "n_removed_groups",
+                "area_removed_m2",
+                "volume_removed_m3",
+                "z0_building_raw_m",
+                "z0_macdonald_raw_m",
+                "z0_policy_capped_m",
+                "d_residual_diag_m",
+            )
+            try:
+                tiles = pq.read_table(residual_tiles_path)
+                tcols = set(tiles.column_names)
+                miss_tc = [c for c in req_tile_cols if c not in tcols]
+                if miss_tc:
+                    tile_schema_findings.append(f"z0_residual_tiles.parquet missing required columns: {miss_tc}")
+                elif len(tiles) == 0:
+                    tile_schema_findings.append("z0_residual_tiles.parquet contains 0 tile rows.")
+                else:
+                    n_rem_col = tiles["n_removed_groups"].to_pylist()
+                    z0_b_col = tiles["z0_building_raw_m"].to_pylist()
+                    z0_m_col = tiles["z0_macdonald_raw_m"].to_pylist()
+                    wf_col = tiles["water_frac"].to_pylist()
+                    ar_col = tiles["area_removed_m2"].to_pylist()
+                    vr_col = tiles["volume_removed_m3"].to_pylist()
+                    ta_col = tiles["tile_area_m2"].to_pylist()
+                    n_bad_tile_vals = 0
+                    sum_tile_area_rem = 0.0
+                    for nr, zb, zm, wf, ar, vr, ta in zip(n_rem_col, z0_b_col, z0_m_col, wf_col, ar_col, vr_col, ta_col):
+                        try:
+                            nri = int(nr)
+                            zbf, zmf, wff, arf, vrf, taf = float(zb), float(zm), float(wf), float(ar), float(vr), float(ta)
+                        except (TypeError, ValueError):
+                            n_bad_tile_vals += 1
+                            continue
+                        if not all(math.isfinite(x) for x in (zbf, zmf, wff, arf, vrf, taf)):
+                            n_bad_tile_vals += 1
+                            continue
+                        if zbf < 0.0 or zmf < 0.0 or arf < 0.0 or vrf < 0.0 or taf <= 0.0 or not (-1e-6 <= wff <= 1.0 + 1e-6) or nri < 0:
+                            n_bad_tile_vals += 1
+                        if nri == 0 and zbf > 1e-9:
+                            n_zero_removed_viol += 1
+                        sum_tile_area_rem += arf
+                    if n_bad_tile_vals > 0:
+                        tile_schema_findings.append(
+                            f"z0_residual_tiles.parquet contains {n_bad_tile_vals} row(s) with invalid/non-finite/out-of-range values."
+                        )
+                    if "footprint_wkb" in set(t_rem.column_names) and len(t_rem) > 0:
+                        from shapely import from_wkb
+                        exp_rem_area = sum(
+                            float(from_wkb(w).area) for w in t_rem["footprint_wkb"].to_pylist() if w
+                        )
+                        area_tol = max(2.0, 2e-3 * max(exp_rem_area, 1.0), 0.01 * len(tiles))
+                        if abs(sum_tile_area_rem - exp_rem_area) > area_tol:
+                            tile_schema_findings.append(
+                                f"Residual tile removed area sum ({sum_tile_area_rem:.2f} m^2) disagrees with "
+                                f"buildings_removed_catalog.parquet ({exp_rem_area:.2f} m^2)."
+                            )
+            except Exception as exc:
+                tile_schema_findings.append(f"Failed parsing z0_residual_tiles.parquet: {exc}")
 
-    findings: list[str] = []
+    findings: list[str] = list(tile_schema_findings)
     if overlap_ids:
         findings.append(f"Double-counting violation: {len(overlap_ids)} group_ids appear in BOTH explicit and removed.")
     if missing_ids:
@@ -735,7 +827,8 @@ def verify_regional_disjoint_inventory(
         findings.append(f"{n_zero_removed_viol} tiles with 0 removed buildings report non-zero building roughness.")
 
     passed = (
-        len(overlap_ids) == 0
+        len(tile_schema_findings) == 0
+        and len(overlap_ids) == 0
         and len(missing_ids) == 0
         and len(extra_ids) == 0
         and n_full_oob == 0

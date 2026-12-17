@@ -202,8 +202,36 @@ def test_regional_disjoint_inventory_verification(tmp_path: pathlib.Path) -> Non
     pq.write_table(
         pa.Table.from_pylist(
             [
-                {"tile_id": 0, "n_removed_groups": 0, "z0_building_raw_m": 0.0},
-                {"tile_id": 1, "n_removed_groups": 1, "z0_building_raw_m": 0.45},
+                {
+                    "tile_id": "t_0_0",
+                    "tx_idx": 0,
+                    "ty_idx": 0,
+                    "tile_area_m2": 250000.0,
+                    "water_frac": 0.0,
+                    "n_kept_groups": 1,
+                    "n_removed_groups": 0,
+                    "area_removed_m2": 0.0,
+                    "volume_removed_m3": 0.0,
+                    "z0_building_raw_m": 0.0,
+                    "z0_macdonald_raw_m": 0.03,
+                    "z0_policy_capped_m": 0.03,
+                    "d_residual_diag_m": 0.0,
+                },
+                {
+                    "tile_id": "t_1_0",
+                    "tx_idx": 1,
+                    "ty_idx": 0,
+                    "tile_area_m2": 250000.0,
+                    "water_frac": 0.0,
+                    "n_kept_groups": 0,
+                    "n_removed_groups": 1,
+                    "area_removed_m2": 400.0,
+                    "volume_removed_m3": 8000.0,
+                    "z0_building_raw_m": 0.45,
+                    "z0_macdonald_raw_m": 0.45,
+                    "z0_policy_capped_m": 0.45,
+                    "d_residual_diag_m": 2.5,
+                },
             ]
         ),
         tiles_pq,

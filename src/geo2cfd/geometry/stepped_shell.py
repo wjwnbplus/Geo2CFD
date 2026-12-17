@@ -132,7 +132,8 @@ def extrude_isolated_prism(
     raw_min_h = float(member.get("raw_min_height_m") or min_h)
     z_top = canon_f32(t_stats.t_ref + h_m)
     is_elev = False
-    if min_h > 0.5 and (h_m - min_h) >= 1.5:
+    min_thick = float(rp.min_soffit_thickness_m)
+    if min_h > 0.5 and (h_m - min_h) >= min_thick:
         z_bot_cand = canon_f32(t_stats.t_ref + min_h)
         if z_bot_cand > t_stats.t_max + 0.5:
             is_elev = True
@@ -159,16 +160,21 @@ def extrude_isolated_prism(
                 )
             )
     else:
+        decl_mh = max(raw_min_h, min_h)
+        if decl_mh >= 1.5 and (h_m - decl_mh) < min_thick and not rp.allow_thin_soffit_grounding:
+            return SteppedShellResult(
+                ok=False,
+                error=f"thin_elevated_soffit_below_min_thickness(h={h_m:.2f},min_h={decl_mh:.2f},min_thick={min_thick:.2f})",
+            )
         z_bot = canon_f32(t_stats.t_min - rp.embed_target_m)
         if raw_min_h > 0.0 or min_h > 0.0:
-            decl_mh = max(raw_min_h, min_h)
             z_bot_decl = canon_f32(t_stats.t_ref + decl_mh)
             changes.append(
                 GeometryChangeRecord(
                     group_id=group_id,
                     operation="min_height_clamped_to_ground",
                     reason="declared_min_height_below_soffit_clearance_threshold",
-                    threshold="min_height_m >= 1.5m and (height_m - min_height_m) >= 1.5m",
+                    threshold=f"min_height_m >= 1.5m and (height_m - min_height_m) >= {min_thick:.2f}m",
                     affected_source_ids=(src_id,),
                     area_before_m2=float(clean_poly.area),
                     area_after_m2=float(clean_poly.area),
@@ -183,7 +189,10 @@ def extrude_isolated_prism(
                 )
             )
 
-    if z_top < z_bot + 1.5:
+    if is_elev:
+        if z_top < z_bot + min_thick:
+            z_top = canon_f32(z_bot + min_thick)
+    elif z_top < z_bot + 1.5:
         z_top = canon_f32(z_bot + max(2.0, h_m))
     h_span = float(z_top) - float(z_bot)
 
@@ -336,6 +345,7 @@ def extrude_isolated_prism(
         z_bot_m=float(z_bot),
         z_top_m=float(z_top),
         has_elevated_soffit=is_elev,
+        tall_height_supported=bool(member.get("height_supported", True)) and not bool(member.get("height_plausibility_flagged", False)),
         n_bad_quality_tris=int(topo["n_bad_quality_tris"]),
         max_ar=float(topo["max_ar"]),
         min_angle_deg=float(topo["min_angle_deg"]),
@@ -383,10 +393,16 @@ def _build_stepped_shell_attempt(
 
         if simplify_tol > 0.0:
             gs = g.simplify(simplify_tol, preserve_topology=True)
+            sym_cap_m = max(2.0 * repair_policy.max_simplify_area_drift_frac, 0.015) * max(float(g.area), 1e-9)
+            try:
+                gs_sym = float(gs.symmetric_difference(g).area) if (not gs.is_empty and gs.is_valid) else float("inf")
+            except Exception:
+                gs_sym = float("inf")
             if (
                 not gs.is_empty
                 and gs.is_valid
                 and abs(gs.area - g.area) <= repair_policy.max_simplify_area_drift_frac * max(float(g.area), 1e-9)
+                and gs_sym <= sym_cap_m
             ):
                 if abs(gs.area - g.area) > 1e-6 or len(gs.exterior.coords) != len(g.exterior.coords):
                     changes.append(
@@ -503,7 +519,8 @@ def _build_stepped_shell_attempt(
         raw_min_h = float(m.get("raw_min_height_m") or min_h)
         h_m = float(m["height_m"])
         z_top = canon_f32(z_ref + h_m)
-        if min_h > 0.5 and (h_m - min_h) >= 1.5:
+        min_thick = float(repair_policy.min_soffit_thickness_m)
+        if min_h > 0.5 and (h_m - min_h) >= min_thick:
             z_bot_cand = canon_f32(z_ref + min_h)
             if z_bot_cand > st_m.t_max + 0.5:
                 is_elev, z_bot = True, z_bot_cand
@@ -530,17 +547,23 @@ def _build_stepped_shell_attempt(
                     )
                 )
         else:
+            decl_mh = max(raw_min_h, min_h)
+            if decl_mh >= 1.5 and (h_m - decl_mh) < min_thick and not repair_policy.allow_thin_soffit_grounding:
+                return SteppedShellResult(
+                    ok=False,
+                    error=f"thin_elevated_soffit_below_min_thickness(h={h_m:.2f},min_h={decl_mh:.2f},min_thick={min_thick:.2f})",
+                    geometry_changes=changes,
+                )
             is_elev = False
             z_bot = group_z_bot if use_unified_bot else canon_f32(st_m.t_min - repair_policy.embed_target_m)
             if raw_min_h > 0.0 or min_h > 0.0:
-                decl_mh = max(raw_min_h, min_h)
                 z_bot_decl = canon_f32(z_ref + decl_mh)
                 changes.append(
                     GeometryChangeRecord(
                         group_id=group_id,
                         operation="min_height_clamped_to_ground",
                         reason="declared_min_height_below_soffit_clearance_threshold",
-                        threshold="min_height_m >= 1.5m and (height_m - min_height_m) >= 1.5m",
+                        threshold=f"min_height_m >= 1.5m and (height_m - min_height_m) >= {min_thick:.2f}m",
                         affected_source_ids=(str(m.get("src_id", "")),),
                         area_before_m2=float(p.area),
                         area_after_m2=float(p.area),
@@ -554,7 +577,10 @@ def _build_stepped_shell_attempt(
                         resulting_wkb=p.wkb,
                     )
                 )
-        if z_top < z_bot + 1.5:
+        if is_elev:
+            if z_top < z_bot + min_thick:
+                z_top = canon_f32(z_bot + min_thick)
+        elif z_top < z_bot + 1.5:
             z_top = canon_f32(z_bot + max(2.0, h_m))
         member_intervals.append((z_bot, z_top, is_elev, st_m.t_min, st_m.t_max))
 
@@ -570,8 +596,9 @@ def _build_stepped_shell_attempt(
         zt2 = roof_map.get(canon_f32(zt), zt)
         if not is_elev and zb2 > tmin_m - min_embed_guard:
             zb2 = canon_f32(min(zb, tmin_m - repair_policy.embed_target_m))
-        if zt2 < zb2 + 1.5:
-            zt2 = canon_f32(zb2 + 1.5)
+        min_req_span = float(repair_policy.min_soffit_thickness_m) if is_elev else 1.5
+        if zt2 < zb2 + min_req_span:
+            zt2 = canon_f32(zb2 + min_req_span)
         snapped_m_ivs.append((zb2, zt2, is_elev, tmin_m, tmax_m))
     member_intervals = snapped_m_ivs
 
@@ -1099,9 +1126,10 @@ def _build_stepped_shell_attempt(
     area_diff = abs(out_area - in_area)
     fp_drift_frac = area_diff / max(in_area, 1e-9)
     try:
-        fp_sym_frac = float(fp_union.symmetric_difference(raw_union).area) / max(in_area, 1e-9)
+        fp_sym_area = float(fp_union.symmetric_difference(raw_union).area)
     except Exception:
-        fp_sym_frac = fp_drift_frac
+        fp_sym_area = area_diff
+    fp_sym_frac = fp_sym_area / max(in_area, 1e-9)
 
     has_auth_area_change = any(
         c.operation
@@ -1114,15 +1142,19 @@ def _build_stepped_shell_attempt(
         )
         for c in changes
     )
+    area_cap = max(repair_policy.max_simplify_area_drift_frac, 0.005)
+    sym_cap = max(2.0 * area_cap, 0.015)
     if (
         not has_auth_area_change
         and not cross_source_contests
-        and area_diff > 0.25
-        and fp_drift_frac > max(repair_policy.max_simplify_area_drift_frac, 0.005)
+        and (
+            (area_diff > 0.25 and fp_drift_frac > area_cap)
+            or (fp_sym_area > 0.35 and fp_sym_frac > sym_cap)
+        )
     ):
         return SteppedShellResult(
             ok=False,
-            error=f"footprint_fidelity_drift_exceeded({fp_drift_frac * 100.0:.2f}%)",
+            error=f"footprint_fidelity_drift_exceeded(area={fp_drift_frac * 100.0:.2f}%,sym={fp_sym_frac * 100.0:.2f}%)",
             geometry_changes=changes,
             cross_source_contests=cross_source_contests,
         )
@@ -1161,6 +1193,13 @@ def _build_stepped_shell_attempt(
         for m in members
     ]
 
+    max_h_group = max((float(m.get("height_m", 0.0)) for m in members), default=0.0)
+    tall_members = [m for m in members if float(m.get("height_m", 0.0)) >= max_h_group - 0.5]
+    tall_supported = any(
+        bool(m.get("height_supported", True)) and not bool(m.get("height_plausibility_flagged", False))
+        for m in tall_members
+    ) if tall_members else False
+
     artifact = GroupMeshArtifact(
         group_id=group_id,
         recs=recs,
@@ -1174,6 +1213,7 @@ def _build_stepped_shell_attempt(
         z_bot_m=z_bot_min,
         z_top_m=z_top_max,
         has_elevated_soffit=(n_soffit_tris > 0),
+        tall_height_supported=tall_supported,
         n_bad_quality_tris=int(topo["n_bad_quality_tris"]),
         max_ar=float(topo["max_ar"]),
         min_angle_deg=float(topo["min_angle_deg"]),

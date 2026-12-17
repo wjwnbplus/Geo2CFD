@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import numpy as np
 
-PACKAGE_VERSION = "0.1.2"
-MANIFEST_SCHEMA_VERSION = "0.1.2"
-REPORT_SCHEMA_VERSION = "0.1.2"
+PACKAGE_VERSION = "0.1.3"
+MANIFEST_SCHEMA_VERSION = "0.1.3"
+REPORT_SCHEMA_VERSION = "0.1.3"
+OUTPUT_DIR_MARKER = ".geo2cfd_output_dir"
 
 # Canonical geometry contract in v0.1.0
 GEOMETRY_CONTRACT_EMBEDDED_SOLIDS = "embedded_solids"

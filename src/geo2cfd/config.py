@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 import pathlib
 from typing import Any
 
@@ -128,6 +129,32 @@ _REGIONAL_KEYS = frozenset(
     }
 )
 _ANCHOR_KEYS = frozenset({"name", "x_local_m", "y_local_m", "radius_m"})
+_VALID_BOUNDARY_CLIP_POLICIES = frozenset({"preserve_intersecting_groups", "clip_to_delivered_inset"})
+_VALID_NODATA_POLICIES = frozenset({"error"})
+_VALID_ELEVATION_UNITS = frozenset({"m", "meter", "meters", "ft", "feet"})
+_VALID_UNRESOLVED_POLICIES = frozenset({"configured_prior", "quarantine"})
+_VALID_FLOOR_HEIGHT_PROFILES = frozenset({"global_default_v01", "manhattan_nyc_v01"})
+
+
+def _check_enum(val: str, allowed: frozenset[str], field_name: str) -> str:
+    if val not in allowed:
+        raise ConfigValidationError(
+            f"Invalid value for '{field_name}': {val!r}. Allowed values: {sorted(allowed)}."
+        )
+    return val
+
+
+def _check_finite_num(raw: Any, field_name: str, *, min_val: float | None = None, strictly_positive: bool = False) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ConfigValidationError(f"Configuration field '{field_name}' must be a finite number, got {raw!r}.")
+    v = float(raw)
+    if not math.isfinite(v):
+        raise ConfigValidationError(f"Configuration field '{field_name}' must be finite, got {raw!r}.")
+    if strictly_positive and v <= 0.0:
+        raise ConfigValidationError(f"Configuration field '{field_name}' must be > 0, got {v}.")
+    if min_val is not None and v < min_val:
+        raise ConfigValidationError(f"Configuration field '{field_name}' must be >= {min_val}, got {v}.")
+    return v
 
 
 @dataclass
@@ -242,17 +269,36 @@ class ProjectConfig:
         _reject_unknown_keys(coords_raw, _COORD_KEYS, "coordinates")
         origin_raw = coords_raw.get("origin", aoi_raw.get("origin_policy", "domain_center"))
         exp_en = coords_raw.get("explicit_origin_en") or aoi_raw.get("explicit_origin_en")
+        lon_min = _check_finite_num(aoi_raw.get("lon_min", 0.0), "aoi.lon_min")
+        lat_min = _check_finite_num(aoi_raw.get("lat_min", 0.0), "aoi.lat_min")
+        lon_max = _check_finite_num(aoi_raw.get("lon_max", 0.01), "aoi.lon_max")
+        lat_max = _check_finite_num(aoi_raw.get("lat_max", 0.01), "aoi.lat_max")
+        if lon_max <= lon_min or lat_max <= lat_min:
+            raise ConfigValidationError(
+                f"Invalid AOI bounds: require lon_max > lon_min and lat_max > lat_min, "
+                f"got ({lon_min}, {lat_min}, {lon_max}, {lat_max})."
+            )
+        if not (-180.0 <= lon_min <= 180.0 and -180.0 <= lon_max <= 180.0 and -90.0 <= lat_min <= 90.0 and -90.0 <= lat_max <= 90.0):
+            raise ConfigValidationError(f"AOI lon/lat out of valid WGS84 bounds: ({lon_min}, {lat_min}, {lon_max}, {lat_max}).")
+
         aoi_cfg = AOIConfig(
-            lon_min=float(aoi_raw.get("lon_min", 0.0)),
-            lat_min=float(aoi_raw.get("lat_min", 0.0)),
-            lon_max=float(aoi_raw.get("lon_max", 0.01)),
-            lat_max=float(aoi_raw.get("lat_max", 0.01)),
-            acquisition_halo_m=float(aoi_raw.get("acquisition_halo_m", 250.0)),
+            lon_min=lon_min,
+            lat_min=lat_min,
+            lon_max=lon_max,
+            lat_max=lat_max,
+            acquisition_halo_m=_check_finite_num(aoi_raw.get("acquisition_halo_m", 250.0), "aoi.acquisition_halo_m", min_val=0.0),
             horizontal_crs=str(coords_raw.get("horizontal_crs", aoi_raw.get("horizontal_crs", "auto"))),
             origin_policy=OriginPolicy(origin_raw),
-            explicit_origin_en=(float(exp_en[0]), float(exp_en[1])) if exp_en else None,
-            vertical_offset_m=float(coords_raw.get("vertical_offset_m", 0.0)),
-            boundary_clip_policy=str(aoi_raw.get("boundary_clip_policy", "preserve_intersecting_groups")),
+            explicit_origin_en=(
+                _check_finite_num(exp_en[0], "coordinates.explicit_origin_en[0]"),
+                _check_finite_num(exp_en[1], "coordinates.explicit_origin_en[1]"),
+            ) if exp_en else None,
+            vertical_offset_m=_check_finite_num(coords_raw.get("vertical_offset_m", 0.0), "coordinates.vertical_offset_m"),
+            boundary_clip_policy=_check_enum(
+                str(aoi_raw.get("boundary_clip_policy", "preserve_intersecting_groups")),
+                _VALID_BOUNDARY_CLIP_POLICIES,
+                "aoi.boundary_clip_policy",
+            ),
         )
 
         t_raw = _ensure_mapping(data.get("terrain"), "terrain")
@@ -270,14 +316,19 @@ class ProjectConfig:
             geoid_grid_sha256=vr_raw.get("geoid_grid_sha256"),
             transform_pipeline=vr_raw.get("transform_pipeline"),
         )
+        elev_units = _check_enum(
+            str(t_raw.get("elevation_units", "m")).strip().lower(),
+            _VALID_ELEVATION_UNITS,
+            "terrain.elevation_units",
+        )
         t_cfg = TerrainConfig(
             mode=TerrainMode(t_raw.get("mode", "flat")),
             path=t_raw.get("path"),
-            constant_elevation_m=float(t_raw.get("constant_elevation_m", 0.0)),
-            resolution_m=float(t_raw.get("resolution_m", 30.0)),
-            elevation_units=str(t_raw.get("elevation_units", "m")),
+            constant_elevation_m=_check_finite_num(t_raw.get("constant_elevation_m", 0.0), "terrain.constant_elevation_m"),
+            resolution_m=_check_finite_num(t_raw.get("resolution_m", 30.0), "terrain.resolution_m", strictly_positive=True),
+            elevation_units=elev_units,
             vertical_reference=vref,
-            nodata_policy=str(t_raw.get("nodata_policy", "error")),
+            nodata_policy=_check_enum(str(t_raw.get("nodata_policy", "error")), _VALID_NODATA_POLICIES, "terrain.nodata_policy"),
             pit_repair_enabled=_parse_strict_bool(
                 pit_raw.get("enabled", False),
                 "terrain.pit_repair.enabled",
@@ -326,11 +377,23 @@ class ProjectConfig:
 
         h_raw = _ensure_mapping(data.get("heights"), "heights")
         _reject_unknown_keys(h_raw, _HEIGHT_KEYS, "heights")
+        h_min = _check_finite_num(h_raw.get("min_height_m", 3.0), "heights.min_height_m", strictly_positive=True)
+        h_max = _check_finite_num(
+            h_raw.get("height_plausibility_max_m", 900.0), "heights.height_plausibility_max_m", min_val=h_min
+        )
         h_cfg = HeightConfig(
-            unresolved_policy=str(h_raw.get("unresolved_policy", "configured_prior")),
-            min_height_m=float(h_raw.get("min_height_m", 3.0)),
-            height_plausibility_max_m=float(h_raw.get("height_plausibility_max_m", 900.0)),
-            floor_height_profile=str(h_raw.get("floor_height_profile", "global_default_v01")),
+            unresolved_policy=_check_enum(
+                str(h_raw.get("unresolved_policy", "configured_prior")),
+                _VALID_UNRESOLVED_POLICIES,
+                "heights.unresolved_policy",
+            ),
+            min_height_m=h_min,
+            height_plausibility_max_m=h_max,
+            floor_height_profile=_check_enum(
+                str(h_raw.get("floor_height_profile", "global_default_v01")),
+                _VALID_FLOOR_HEIGHT_PROFILES,
+                "heights.floor_height_profile",
+            ),
         )
 
         reg_raw = _ensure_mapping(data.get("regional_experimental"), "regional_experimental")
@@ -366,18 +429,22 @@ class ProjectConfig:
                 reg_raw.get("enabled", False), "regional_experimental.enabled", default=False
             ),
             hard_triangle_budget=(
-                int(reg_raw["hard_triangle_budget"])
+                int(_check_finite_num(reg_raw["hard_triangle_budget"], "regional_experimental.hard_triangle_budget", min_val=0.0))
                 if reg_raw.get("hard_triangle_budget") is not None
                 else None
             ),
-            soft_triangle_target=int(reg_raw.get("soft_triangle_target", 1_000_000)),
-            perimeter_clearance_m=float(reg_raw.get("perimeter_clearance_m", 200.0)),
-            coastal_belt_m=float(reg_raw.get("coastal_belt_m", 300.0)),
-            tile_size_m=float(reg_raw.get("tile_size_m", 250.0)),
-            z0_land_background_m=float(reg_raw.get("z0_land_background_m", 0.03)),
-            z0_water_background_m=float(reg_raw.get("z0_water_background_m", 0.0005)),
+            soft_triangle_target=int(
+                _check_finite_num(reg_raw.get("soft_triangle_target", 1_000_000), "regional_experimental.soft_triangle_target", min_val=0.0)
+            ),
+            perimeter_clearance_m=_check_finite_num(reg_raw.get("perimeter_clearance_m", 200.0), "regional_experimental.perimeter_clearance_m", min_val=0.0),
+            coastal_belt_m=_check_finite_num(reg_raw.get("coastal_belt_m", 300.0), "regional_experimental.coastal_belt_m", min_val=0.0),
+            tile_size_m=_check_finite_num(reg_raw.get("tile_size_m", 250.0), "regional_experimental.tile_size_m", strictly_positive=True),
+            z0_land_background_m=_check_finite_num(reg_raw.get("z0_land_background_m", 0.03), "regional_experimental.z0_land_background_m", min_val=0.0),
+            z0_water_background_m=_check_finite_num(reg_raw.get("z0_water_background_m", 0.0005), "regional_experimental.z0_water_background_m", min_val=0.0),
             z0_policy_cap_m=(
-                float(reg_raw["z0_policy_cap_m"]) if reg_raw.get("z0_policy_cap_m") is not None else None
+                _check_finite_num(reg_raw["z0_policy_cap_m"], "regional_experimental.z0_policy_cap_m", strictly_positive=True)
+                if reg_raw.get("z0_policy_cap_m") is not None
+                else None
             ),
             anchors=tuple(reg_anchors),
         )

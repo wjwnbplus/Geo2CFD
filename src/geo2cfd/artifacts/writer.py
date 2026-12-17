@@ -55,6 +55,7 @@ class GroupMeshArtifact:
     z_bot_m: float
     z_top_m: float
     has_elevated_soffit: bool = False
+    tall_height_supported: bool = True
     n_bad_quality_tris: int = 0
     max_ar: float = 0.0
     min_angle_deg: float = 60.0
@@ -232,6 +233,7 @@ def write_canonical_artifact_bundle(
                     "z_bot_m": float(g.z_bot_m),
                     "z_top_m": float(g.z_top_m),
                     "has_elevated_soffit": bool(g.has_elevated_soffit),
+                    "tall_height_supported": bool(g.tall_height_supported),
                     "n_bad_quality_tris": int(g.n_bad_quality_tris),
                     "max_ar": float(g.max_ar),
                     "min_angle_deg": float(g.min_angle_deg),
@@ -300,6 +302,7 @@ def write_canonical_artifact_bundle(
                 ("z_bot_m", pa.float64()),
                 ("z_top_m", pa.float64()),
                 ("has_elevated_soffit", pa.bool_()),
+                ("tall_height_supported", pa.bool_()),
                 ("n_bad_quality_tris", pa.int32()),
                 ("max_ar", pa.float64()),
                 ("min_angle_deg", pa.float64()),
@@ -348,7 +351,8 @@ def write_canonical_artifact_bundle(
 
     terrain_dict = terrain_contract.to_dict()
     terrain_dict["triangles"] = n_terrain_tris
-    terrain_dict["content_sha256"] = artifact_hashes[terrain_path.name]
+    terrain_dict["stl_sha256"] = artifact_hashes[terrain_path.name]
+    terrain_dict["content_sha256"] = terrain_contract.content_sha256 or artifact_hashes[terrain_path.name]
 
     manifest: dict[str, Any] = {
         "schema_version": MANIFEST_SCHEMA_VERSION,

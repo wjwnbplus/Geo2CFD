@@ -314,7 +314,7 @@ def write_canonical_artifact_dir(
       optional ``has_elevated_soffit``, ``planar_evidence``.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
-    make_terrain_grid_stl(
+    n_terrain_tris = make_terrain_grid_stl(
         terrain_x,
         terrain_y,
         terrain_z,
@@ -425,16 +425,24 @@ def write_canonical_artifact_dir(
             artifact_hashes[fp_art.name] = hashlib.sha256(fp_art.read_bytes()).hexdigest()
 
     manifest: dict[str, Any] = {
-        "schema_version": "0.1.1",
+        "schema_version": "0.1.3",
         "geometry_contract": GEOMETRY_CONTRACT_EMBEDDED_SOLIDS,
         "length_unit": "m",
-        "buildings": {"closed": True, "oriented": True},
+        "buildings": {
+            "closed": True,
+            "oriented": True,
+            "groups": len(groups),
+            "members": len(member_rows),
+            "triangles": int(len(all_tris)),
+            "geometry_changes_count": 0,
+        },
         "terrain": {
             "mode": "flat",
             "suitability": "flat_idealized",
             "closed": False,
             "boundary_loops": 1,
             "normal_direction": "up",
+            "triangles": int(n_terrain_tris),
         },
         "assembly": {
             "intentional_intersections": True,
@@ -448,6 +456,11 @@ def write_canonical_artifact_dir(
         "features": {
             "present": features is not None,
             "segments": len(features) if features is not None else 0,
+        },
+        "source_integrity": {
+            "incomplete_relations_total": 0,
+            "incomplete_relations_in_domain": 0,
+            "incomplete_relations": [],
         },
         "artifacts_sha256": artifact_hashes,
     }

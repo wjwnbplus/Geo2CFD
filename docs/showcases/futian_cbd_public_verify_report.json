@@ -1,5 +1,5 @@
 {
-  "schema_version": "0.1.2",
+  "schema_version": "0.1.3",
   "target_dir": "examples/futian_cbd_public/output",
   "level": "full",
   "profile": null,
@@ -12,20 +12,20 @@
     "solver_acceptance": "NOT_APPLICABLE"
   },
   "evidence_hashes": {
-    "buildings.stl": "3267fc8c9d207d63737bff274fdbfe975670f747027b78c1ab27b05829782d0a",
+    "buildings.stl": "63a85d54e2d4d15bad9de4f25f8c1326f8330971b8624fef2ff604723604d4a0",
     "buildings.roles.uint8": "4c5a57ce672f2abd676b05569774f5d3d74cb5b7ea2afb283642c75ae3b1dcca",
-    "buildings_catalog.parquet": "468aff938caf3f815260d7b6ad607e26d293ac4f0e8b0ccb5c08b4b7c59c02a3",
+    "buildings_catalog.parquet": "d21ca6cc48db847e52f3faa1a77ef92aa6fcc8f31416b7490beffd9a851696ef",
     "building_members.parquet": "aab7da66abd8ada5a96dec55b564284332563870bc6efa5ca849a178aaaa79ea",
     "geometry_changes.parquet": "b752c33287b2c0d9f8d9066051413e5e3d4203dc0fd2506f7ff741a225718559",
-    "terrain.stl": "3b1c470b2121707f590521c803f1954898a3991967d5c9363973a49dd3eab26a",
-    "buildings_above.obj": "183019a2881f85333ab8c141d40ca6f4ad7bb4ddee4f6da8c0ae4a28ea8e8ae3",
-    "manifest.json": "aebb04352726216c782e463860bfff76bcc143d99d1d53b792bb61ab9c06760b",
+    "terrain.stl": "a774f59fe3cf5c78c3ee64b81c0f0b4b5a5d7baaf2ea4252c90df6ec48456bcc",
+    "buildings_above.obj": "5952f9a13ba31983a7b529cde28bfa1437bcd16b4f72bd65b5d3464529be1e8b",
+    "manifest.json": "c6ac8e182f7f6cbaedcd95d4d0684a4a98377293a53fa2e63cccc9f6f78fc414",
     "attribution_report.json": "9727756f942253d70b6d6302887b8a945cbc41ac839af5fc25024b4979739d63",
-    "fusion_and_height_audit.json": "09a18de8f2af5bca4b11ae7ecb979e500f0f9618ad2cc2336a249653de938bfd",
+    "fusion_and_height_audit.json": "4daf2284eeb096aa7519008479838e59ead365903e390ecdc1e797fcdb1e528c",
     "quarantine_audit.json": "73f834bb15fe920080fa62693495641e29d14257a5db28f79a8c50f72d4dc076",
     "underground_audit.json": "1c40c04d8730a0da9e24e79fe26894af0a635c936444dd70e740a773fae33c18"
   },
-  "elapsed_s": 1.1507,
+  "elapsed_s": 1.1187,
   "checks": [
     {
       "check": "canonical_artifacts_completeness",
@@ -134,6 +134,20 @@
       "findings": []
     },
     {
+      "check": "pipeline_audit_json_validity",
+      "category": "input_completeness",
+      "status": "PASS",
+      "required_for_full": true,
+      "coverage": {
+        "tested": 4,
+        "total": 4,
+        "sampling": false
+      },
+      "metrics": {},
+      "tolerances": {},
+      "findings": []
+    },
+    {
       "check": "terrain_stl_structure_and_topology",
       "category": "geometry_validity",
       "status": "PASS",
@@ -144,7 +158,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.2 TERRAIN UNITS=m",
+        "header": "GEO2CFD v0.1.3 TERRAIN UNITS=m",
         "file_bytes": 133284,
         "triangles": 2664,
         "nan_or_inf_triangles": 0,
@@ -187,7 +201,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.2 EMBEDDED_SOLIDS UNITS=m",
+        "header": "GEO2CFD v0.1.3 EMBEDDED_SOLIDS UNITS=m",
         "file_bytes": 326284,
         "triangles": 6524,
         "nan_or_inf_triangles": 0,
@@ -266,7 +280,9 @@
         "candidate_aabb_pairs": 57868,
         "exact_pairs_evaluated": 4,
         "intersecting_pairs": 0,
-        "sample_intersecting_pairs": []
+        "sample_intersecting_pairs": [],
+        "nested_shell_pairs": 0,
+        "sample_nested_shell_pairs": []
       },
       "tolerances": {
         "eps": 1e-08
@@ -369,6 +385,7 @@
         "bad_member_values": 0,
         "bad_change_values": 0,
         "orphan_member_groups": 0,
+        "orphan_change_groups": 0,
         "member_count_mismatches": 0
       },
       "tolerances": {},
