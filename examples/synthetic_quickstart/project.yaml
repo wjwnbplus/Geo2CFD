@@ -1,4 +1,4 @@
-# Geo2CFD v0.1.3 — 100% Original MIT-Licensed Offline Quickstart Benchmark
+# Geo2CFD v0.1.4 — 100% Original MIT-Licensed Offline Quickstart Benchmark
 # Zero network access required. Runs deterministically via:
 #   geo2cfd build examples/synthetic_quickstart/project.yaml --offline
 #   geo2cfd verify examples/synthetic_quickstart/output --full --check-trimesh

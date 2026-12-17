@@ -19,8 +19,8 @@
     "worst_roof_pierce_m": 0.0,
     "min_roof_clearance_above_terrain_m": 3.3
   },
-  "build_elapsed_s": 64.813,
-  "verify_elapsed_s": 72.3406,
+  "build_elapsed_s": 71.512,
+  "verify_elapsed_s": 48.8784,
   "overall_acceptance": "PASS",
   "assessments": {
     "geometry_validity": "PASS",
@@ -36,7 +36,7 @@
     "incomplete_relations_total": 0,
     "incomplete_relations_in_domain": 0
   },
-  "total_elapsed_s": 137.23,
+  "total_elapsed_s": 120.47,
   "regional_experimental": {
     "status": "experimental",
     "characterization": "Residual-only morphological roughness with explicit/removed building inventory separation.",

@@ -19,8 +19,8 @@
     "worst_roof_pierce_m": 0.0,
     "min_roof_clearance_above_terrain_m": 9.9
   },
-  "build_elapsed_s": 0.572,
-  "verify_elapsed_s": 1.1187,
+  "build_elapsed_s": 0.671,
+  "verify_elapsed_s": 1.1295,
   "overall_acceptance": "PASS",
   "assessments": {
     "geometry_validity": "PASS",
@@ -36,5 +36,5 @@
     "incomplete_relations_total": 0,
     "incomplete_relations_in_domain": 0
   },
-  "total_elapsed_s": 1.7
+  "total_elapsed_s": 1.81
 }

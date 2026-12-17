@@ -1,5 +1,5 @@
 {
-  "schema_version": "0.1.3",
+  "schema_version": "0.1.4",
   "target_dir": "examples/hongkong_central_admiralty/output",
   "level": "full",
   "profile": null,
@@ -12,20 +12,20 @@
     "solver_acceptance": "NOT_APPLICABLE"
   },
   "evidence_hashes": {
-    "buildings.stl": "de6d80509c26181d3329d2f74143d2ad1958db71fb7d5e330743c5dbc23e0094",
+    "buildings.stl": "c0fff4a0ecf6f16bd5b4a174baa23192d17e182b6ba5c7cf6e1b1d101bde6396",
     "buildings.roles.uint8": "8c6915e883ab36fd5af27f5ee1275876cfbf2c32727ecca0476c0d982980c051",
     "buildings_catalog.parquet": "29d57c4519131d0dd2975a77505adc9ea1d4997cee4ed6b1cdc458c217102117",
     "building_members.parquet": "9134201b8e905da914d68fb9867f7ed089b6b0a2dfa9abea008feed28ff0f8e0",
-    "geometry_changes.parquet": "5a1c867c3f97a2614bc0b87aef0f0ac60572072c6c159a6a4d1237c912f565bc",
-    "terrain.stl": "b407cb8dc606af03c40cf01ef52bc1621de1f256d0d6ad2ca63074937176b7ea",
-    "buildings_above.obj": "d39d7e7f776b0c9e754473ab9492e8cfccdf957740a9158ef9a3ec4fffe98e1e",
-    "manifest.json": "4b9c93b0a935cbfbde1fe889d59818c25fedab1bd4e1549a54b016b2897e06ea",
+    "geometry_changes.parquet": "d086c184f445a1dc21f37b65863298f7587bf3a94ea2ba72201e181cd42b2bbe",
+    "terrain.stl": "fd76d6a17cd4162a158507392c898c64775419297b835c207029f4b4e64a4109",
+    "buildings_above.obj": "066ff9e5f6ce147bf0747d629034d8aa44b75aa97fcd6b51e78b16bcd51c121a",
+    "manifest.json": "3075fc00f39bd34fd701d5990e0214de376c3cc3a597dd7b9aa5505f52e320ff",
     "attribution_report.json": "fe00fe436117851bde784764849e40428ab3c86d3587c23ec64373f5a7f36fe1",
-    "fusion_and_height_audit.json": "e2269a4b1d8eee0fbca01162028a24264155cb5a5bac7b97f9e103bdc3dfbe8d",
+    "fusion_and_height_audit.json": "8f949ecbc44acbade400cff640a016122ad14e3a02b90a7e156ed69e46756854",
     "quarantine_audit.json": "365b9c199944380849d119dedb953cb7791670d828c4b419d1e762da50e26bcd",
     "underground_audit.json": "47cc3d12bdc3ceef559e1a9a29318d472531fbdfb2b2149c3d334d3f31c997d5"
   },
-  "elapsed_s": 3.8888,
+  "elapsed_s": 3.9976,
   "checks": [
     {
       "check": "canonical_artifacts_completeness",
@@ -161,7 +161,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.3 TERRAIN UNITS=m",
+        "header": "GEO2CFD v0.1.4 TERRAIN UNITS=m",
         "file_bytes": 107384,
         "triangles": 2146,
         "nan_or_inf_triangles": 0,
@@ -204,7 +204,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.3 EMBEDDED_SOLIDS UNITS=m",
+        "header": "GEO2CFD v0.1.4 EMBEDDED_SOLIDS UNITS=m",
         "file_bytes": 2173984,
         "triangles": 43478,
         "nan_or_inf_triangles": 0,

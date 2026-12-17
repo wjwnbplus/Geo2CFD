@@ -1,5 +1,5 @@
 {
-  "schema_version": "0.1.3",
+  "schema_version": "0.1.4",
   "target_dir": "examples/regional_15km_experimental/output",
   "level": "full",
   "profile": null,
@@ -12,27 +12,27 @@
     "solver_acceptance": "NOT_APPLICABLE"
   },
   "evidence_hashes": {
-    "buildings.stl": "1b6a0074b94d21ae6bcd13e9a964a8ff95ed41bf0f99c29060781dfa06e06d25",
+    "buildings.stl": "8dfa5022163083d1f1f388a06f5aa8ac9131b631514bb1085b9b5cd66de2805b",
     "buildings.roles.uint8": "6bfe382f8242faa8ffb37b46ffcb6b614a043e36c333947a7647e4534d8c4d77",
     "buildings_catalog.parquet": "de6e79ae8a3a014ddd241c557fdc1ca9736850464fbd13e889cd9bdbd5b72c72",
     "building_members.parquet": "9cf5b450f1285f053f56716c88e99554ee4762d1f33b96f60ad37b9f6085f9ef",
     "geometry_changes.parquet": "27be0468b25cff856185d792539edb2ae7ca15add9991c5f09ff120e112fcdbf",
-    "terrain.stl": "bfcb4cd91d24dc5dc7b7276f999fc25e5ad8d0b1f36c8ed9eb293333170e53e7",
-    "buildings_above.obj": "389afec3eabe2775909057b21b81da42611fd2fb44f1f9241cbbb39f1c88814f",
-    "manifest.json": "4ffc3b3ca51d25f20208ad4590c664c49a01a81a154d25715bfd3f3305e5a7bc",
+    "terrain.stl": "0a4ff0e8a31751b3cd43871e81bc84748e48c8cb828202160ab214af12a1f343",
+    "buildings_above.obj": "0db98b87bd335f39bfbb4e476ef65f29c369c619943e29f41e27cc77054e50cd",
+    "manifest.json": "2b1cf3f2191e3d6f2a893c45fc52a18f5ab5e1f335db723e32ef66b898d67195",
     "attribution_report.json": "52f189868964739ac220360099bdfe8fd56fe1430b116245de0b7e8987a6f1ab",
-    "fusion_and_height_audit.json": "36552fe2414c9c82957a345f58e485dd530399f716f4208462fbe5f4606807df",
+    "fusion_and_height_audit.json": "a87dffa126937d05dd194d6fde9fd8d18a90401a69c7257209b9c4b393713901",
     "quarantine_audit.json": "c60da0ba26a0928ca2a2683269b4be5607d32c8a12b0965a023347ead8e1f91b",
     "regional_experimental/buildings_removed_catalog.parquet": "7968aabb1f56ca43a1c44f8c84a9cc7dd25f1a893612bb9c7ee41563f60b4816",
     "regional_experimental/buildings_retained.roles.uint8": "47b513120d663696aac92aed39e1ac0f4821153b025ba1a68cc7b1c947cc8cdd",
-    "regional_experimental/buildings_retained.stl": "3ceb1b2b4c1da72de9687fd32ac272ef64ec92ec5264e9462ca2f0a2ea8df333",
+    "regional_experimental/buildings_retained.stl": "fc7d6585941d6b6438b36433602c13ceff47a386b106fdefe83d465c87d613a8",
     "regional_experimental/buildings_retained_catalog.parquet": "cb861fb6593cac968da90b39ca657527c5c07b6a5167a804e1c52c31cd4fd062",
-    "regional_experimental/regional_manifest.json": "652a6e99497167dd6a7406c3708e427d64612cffb024bc2bc78bdbc0c741b70c",
+    "regional_experimental/regional_manifest.json": "4ba6ac2439a2f80b95d2a2ba7e91e8a0985fb081277160c992402acbe55547bd",
     "regional_experimental/regional_summary.json": "fecf0a89729bffbcaf5b58f8270460f3ca74fbd0822a095653d0b52fdf60e6e5",
     "regional_experimental/z0_residual_tiles.parquet": "a043e1ff824f4302fc15d7600e1f09aeaaa56f3067a5f06ff279cf7f82c33e9e",
     "underground_audit.json": "e70b66f4ce67486c5d21f7205ab0febd3a624b322db86a067660b4d7e974a50c"
   },
-  "elapsed_s": 72.3406,
+  "elapsed_s": 48.8784,
   "checks": [
     {
       "check": "canonical_artifacts_completeness",
@@ -172,7 +172,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.3 TERRAIN UNITS=m",
+        "header": "GEO2CFD v0.1.4 TERRAIN UNITS=m",
         "file_bytes": 9954084,
         "triangles": 199080,
         "nan_or_inf_triangles": 0,
@@ -215,7 +215,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.3 EMBEDDED_SOLIDS UNITS=m",
+        "header": "GEO2CFD v0.1.4 EMBEDDED_SOLIDS UNITS=m",
         "file_bytes": 25483684,
         "triangles": 509672,
         "nan_or_inf_triangles": 0,
@@ -524,7 +524,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.3 EMBEDDED_SOLIDS UNITS=m",
+        "header": "GEO2CFD v0.1.4 EMBEDDED_SOLIDS UNITS=m",
         "file_bytes": 8202684,
         "triangles": 164052,
         "nan_or_inf_triangles": 0,

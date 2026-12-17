@@ -71,6 +71,14 @@ class UnknownVerificationProfileError(ValueError):
     """Raised when an unsupported verification ``--profile`` name is requested."""
 
 
+def _safe_dict(mapping: dict[str, Any] | None, key: str) -> dict[str, Any]:
+    """Return mapping[key] if it is a dict, else an empty dict (never raises AttributeError on bad types)."""
+    if not isinstance(mapping, dict):
+        return {}
+    val = mapping.get(key)
+    return val if isinstance(val, dict) else {}
+
+
 def _parse_finite_manifest_number(raw: Any, field_name: str, *, min_val: float | None = None) -> tuple[float | None, str | None]:
     """Strictly parse a JSON number from manifest (rejects bool, strings like 'NaN', None, NaN, Inf)."""
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
@@ -81,6 +89,87 @@ def _parse_finite_manifest_number(raw: Any, field_name: str, *, min_val: float |
     if min_val is not None and val < min_val:
         return None, f"Manifest field '{field_name}' must be >= {min_val}, got {val}."
     return val, None
+
+
+# Single declarative embedded_solids manifest schema rules
+_MANIFEST_REQUIRED_SECTIONS: tuple[str, ...] = ("buildings", "terrain", "assembly", "embedding", "features")
+_MANIFEST_EXACT_FIELD_RULES: tuple[tuple[str, str, Any, str], ...] = (
+    ("buildings", "closed", True, "boolean true"),
+    ("buildings", "oriented", True, "boolean true"),
+    ("terrain", "closed", False, "boolean false"),
+    ("terrain", "boundary_loops", 1, "integer 1"),
+    ("terrain", "normal_direction", "up", "string 'up'"),
+    ("assembly", "intentional_intersections", True, "boolean true"),
+    ("assembly", "conformal", False, "boolean false"),
+    ("assembly", "closed_fluid_domain", False, "boolean false"),
+)
+_ALLOWED_TERRAIN_SUITABILITY_BY_MODE: dict[str, frozenset[str]] = {
+    TerrainMode.FLAT.value: frozenset({TerrainSuitability.FLAT_IDEALIZED.value}),
+    TerrainMode.DTM.value: frozenset(
+        {
+            TerrainSuitability.METADATA_SUPPORTED_DTM.value,
+            TerrainSuitability.VALIDATED_BARE_EARTH.value,
+            TerrainSuitability.USER_DECLARED_DTM.value,
+            TerrainSuitability.UNVALIDATED.value,
+        }
+    ),
+    TerrainMode.DSM.value: frozenset({TerrainSuitability.UNVALIDATED.value}),
+}
+
+
+def _check_extent_dict(ext: Any, field_name: str) -> list[str]:
+    if not isinstance(ext, dict):
+        return [f"Manifest field '{field_name}' must be an extent object with xmin/ymin/xmax/ymax."]
+    errs: list[str] = []
+    vals: dict[str, float] = {}
+    for k in ("xmin", "ymin", "xmax", "ymax"):
+        if k not in ext:
+            errs.append(f"Manifest '{field_name}' missing required numeric key '{k}'.")
+            continue
+        v, err = _parse_finite_manifest_number(ext[k], f"{field_name}.{k}")
+        if err:
+            errs.append(err)
+        elif v is not None:
+            vals[k] = v
+    if len(vals) == 4 and (vals["xmax"] <= vals["xmin"] or vals["ymax"] <= vals["ymin"]):
+        errs.append(f"Manifest '{field_name}' has degenerate bounds (require xmax > xmin and ymax > ymin).")
+    return errs
+
+
+def _validate_manifest_terrain_consistency(terrain_meta: dict[str, Any]) -> list[str]:
+    """Validate terrain.mode, terrain.suitability, and experimental_dsm_override mutual consistency."""
+    errs: list[str] = []
+    mode_raw = terrain_meta.get("mode")
+    suit_raw = terrain_meta.get("suitability")
+    exp_raw = terrain_meta.get("experimental_dsm_override", False)
+
+    if not isinstance(mode_raw, str) or mode_raw.strip().lower() not in _ALLOWED_TERRAIN_SUITABILITY_BY_MODE:
+        errs.append(
+            f"Manifest terrain.mode must be one of {sorted(_ALLOWED_TERRAIN_SUITABILITY_BY_MODE)}, got {mode_raw!r}."
+        )
+        return errs
+    mode_str = mode_raw.strip().lower()
+    if not isinstance(suit_raw, str) or not suit_raw.strip():
+        errs.append(f"Manifest terrain.suitability must be a non-empty string, got {suit_raw!r}.")
+        return errs
+    suit_str = suit_raw.strip().lower()
+
+    if not isinstance(exp_raw, bool):
+        errs.append(f"Manifest terrain.experimental_dsm_override must be boolean, got {exp_raw!r}.")
+
+    allowed_suits = _ALLOWED_TERRAIN_SUITABILITY_BY_MODE[mode_str]
+    if suit_str not in allowed_suits:
+        errs.append(
+            f"Contradictory manifest terrain declaration: mode={mode_str!r} is incompatible with "
+            f"suitability={suit_str!r} (allowed: {sorted(allowed_suits)})."
+        )
+    if exp_raw is True and suit_str != TerrainSuitability.UNVALIDATED.value:
+        errs.append(
+            f"Manifest terrain.experimental_dsm_override=true requires suitability='unvalidated', got {suit_str!r}."
+        )
+    if exp_raw is True and mode_str == TerrainMode.FLAT.value:
+        errs.append("Manifest terrain.experimental_dsm_override=true is incompatible with mode='flat'.")
+    return errs
 
 
 def _load_manifest(output_dir: pathlib.Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -108,7 +197,23 @@ def _evaluate_terrain_suitability(manifest: dict[str, Any] | None) -> CheckResul
             findings=("Cannot assess terrain suitability because manifest.json is missing or invalid.",),
         )
 
-    terrain_meta = manifest.get("terrain") or {}
+    terrain_meta = _safe_dict(manifest, "terrain")
+    consistency_errs = _validate_manifest_terrain_consistency(terrain_meta)
+    if consistency_errs:
+        return CheckResult(
+            check="terrain_suitability_declaration",
+            category=AssessmentCategory.TERRAIN_SUITABILITY,
+            status=VerificationStatus.FAIL,
+            required_for_full=True,
+            coverage=CoverageInfo(tested=1, total=1, sampling=False),
+            metrics={
+                "terrain_mode": terrain_meta.get("mode"),
+                "terrain_suitability": terrain_meta.get("suitability"),
+                "experimental_dsm_override": terrain_meta.get("experimental_dsm_override"),
+            },
+            findings=tuple(consistency_errs),
+        )
+
     mode_str = str(terrain_meta.get("mode", "")).lower()
     suit_str = str(terrain_meta.get("suitability", "")).lower()
     exp_override = bool(terrain_meta.get("experimental_dsm_override", False))
@@ -186,15 +291,15 @@ def _evaluate_contract_and_completeness(
         CANONICAL_FILES["geometry_changes"],
         CANONICAL_FILES["manifest"],
     ]
-    features_declared = bool((manifest or {}).get("features", {}).get("present", False))
+    features_declared = bool(_safe_dict(manifest, "features").get("present") is True)
     if features_declared:
         required_files.append(CANONICAL_FILES["features_obj"])
 
     if bool((manifest or {}).get("pipeline_audits_required", False)):
         required_files.extend(PIPELINE_AUDIT_JSON_FILES)
 
-    reg_meta = (manifest or {}).get("regional_experimental")
-    reg_enabled = isinstance(reg_meta, dict) and bool(reg_meta.get("enabled", False))
+    reg_meta = _safe_dict(manifest, "regional_experimental")
+    reg_enabled = reg_meta.get("enabled") is True
     reg_zero_retained = (
         reg_enabled
         and reg_meta.get("retained_groups") == 0
@@ -345,10 +450,6 @@ def _evaluate_contract_and_completeness(
         gc = manifest.get("geometry_contract")
         length_unit = manifest.get("length_unit")
         assembly = manifest.get("assembly")
-        buildings_m = manifest.get("buildings")
-        terrain_m = manifest.get("terrain")
-        embedding_m = manifest.get("embedding")
-        features_m = manifest.get("features")
         findings: list[str] = []
         if gc != GEOMETRY_CONTRACT_EMBEDDED_SOLIDS:
             findings.append(
@@ -358,27 +459,31 @@ def _evaluate_contract_and_completeness(
             findings.append(
                 f"Unsupported or invalid manifest length_unit={length_unit!r} (delivered meshes must be in meters 'm')."
             )
-        for sec_name, sec_val in (
-            ("buildings", buildings_m),
-            ("terrain", terrain_m),
-            ("assembly", assembly),
-            ("embedding", embedding_m),
-            ("features", features_m),
-        ):
+
+        sections: dict[str, dict[str, Any]] = {}
+        for sec_name in _MANIFEST_REQUIRED_SECTIONS:
+            sec_val = manifest.get(sec_name)
             if not isinstance(sec_val, dict):
                 findings.append(f"manifest.json is missing required object section '{sec_name}'.")
-        if bool(manifest.get("pipeline_audits_required", False)) and not isinstance(manifest.get("domain"), dict):
-            findings.append("manifest.json is missing required object section 'domain'.")
-        if isinstance(assembly, dict):
-            if assembly.get("closed_fluid_domain") is not False:
+            else:
+                sections[sec_name] = sec_val
+
+        # Declarative exact contract field checks (strict type-aware equality)
+        for sec_name, fld_name, expected_val, desc in _MANIFEST_EXACT_FIELD_RULES:
+            sec_dict = sections.get(sec_name)
+            if sec_dict is None:
+                continue
+            actual_val = sec_dict.get(fld_name)
+            if type(actual_val) is not type(expected_val) or actual_val != expected_val:
                 findings.append(
-                    f"Manifest assembly.closed_fluid_domain must be boolean false under embedded_solids (got {assembly.get('closed_fluid_domain')!r})."
+                    f"Manifest {sec_name}.{fld_name} must be {desc} under embedded_solids (got {actual_val!r})."
                 )
-            if assembly.get("conformal") is not False:
-                findings.append(
-                    f"Manifest assembly.conformal must be boolean false under embedded_solids (got {assembly.get('conformal')!r})."
-                )
-        if isinstance(embedding_m, dict):
+
+        if "terrain" in sections:
+            findings.extend(_validate_manifest_terrain_consistency(sections["terrain"]))
+
+        if "embedding" in sections:
+            embedding_m = sections["embedding"]
             for ef in ("requested_depth_m", "min_acceptable_depth_m"):
                 if ef not in embedding_m:
                     findings.append(f"manifest.embedding is missing required numeric field '{ef}'.")
@@ -386,6 +491,33 @@ def _evaluate_contract_and_completeness(
                     _, err = _parse_finite_manifest_number(embedding_m[ef], f"embedding.{ef}", min_val=0.0)
                     if err:
                         findings.append(err)
+
+        if "features" in sections:
+            f_sec = sections["features"]
+            if not isinstance(f_sec.get("present"), bool):
+                findings.append(f"Manifest features.present must be boolean, got {f_sec.get('present')!r}.")
+            elif f_sec.get("present") is True and "segments" in f_sec:
+                seg_v = f_sec.get("segments")
+                if isinstance(seg_v, bool) or not isinstance(seg_v, int) or seg_v < 0:
+                    findings.append(f"Manifest features.segments must be a non-negative integer, got {seg_v!r}.")
+
+        # Domain section is mandatory for pipeline outputs AND validated whenever explicitly non-null
+        domain_required = bool(manifest.get("pipeline_audits_required", False))
+        dom_raw = manifest.get("domain")
+        if domain_required or (dom_raw is not None):
+            if not isinstance(dom_raw, dict) or not dom_raw:
+                findings.append("manifest.json must contain a non-empty object section 'domain'.")
+            else:
+                lt_m = dom_raw.get("local_transform")
+                if not isinstance(lt_m, dict):
+                    findings.append("Manifest domain is missing required object 'local_transform'.")
+                else:
+                    hcrs = lt_m.get("horizontal_crs")
+                    if not isinstance(hcrs, str) or not hcrs.strip():
+                        findings.append("Manifest domain.local_transform.horizontal_crs must be a non-empty string.")
+                findings.extend(_check_extent_dict(dom_raw.get("requested_aoi_local"), "domain.requested_aoi_local"))
+                findings.extend(_check_extent_dict(dom_raw.get("delivered_domain_local"), "domain.delivered_domain_local"))
+
         contract_check = CheckResult(
             check="geometry_contract_manifest",
             category=AssessmentCategory.MODELING_FIDELITY,
@@ -710,9 +842,14 @@ def verify_artifact_directory(
 
         # 4. Above-ground features OBJ (verified against BOTH terrain AND delivered buildings.stl!)
         features_path = output_dir / CANONICAL_FILES["features_obj"]
-        feat_meta = (manifest or {}).get("features") or {}
-        features_declared = bool(feat_meta.get("present", False))
-        expected_feat_segs = feat_meta.get("segments") if features_declared and "segments" in feat_meta else None
+        feat_meta = _safe_dict(manifest, "features")
+        features_declared = feat_meta.get("present") is True
+        raw_exp_segs = feat_meta.get("segments") if features_declared and "segments" in feat_meta else None
+        expected_feat_segs = (
+            raw_exp_segs
+            if (isinstance(raw_exp_segs, int) and not isinstance(raw_exp_segs, bool) and raw_exp_segs >= 0)
+            else None
+        )
         if features_path.exists():
             if terrain_mesh is not None:
                 checks.append(
@@ -762,8 +899,8 @@ def verify_artifact_directory(
 
     # 4a. Integrated regional_experimental verification whenever enabled or present on disk
     reg_dir = output_dir / "regional_experimental"
-    reg_meta = (manifest or {}).get("regional_experimental") or {}
-    if bool(reg_meta.get("enabled", False)) or reg_dir.exists():
+    reg_meta = _safe_dict(manifest, "regional_experimental")
+    if (reg_meta.get("enabled") is True) or reg_dir.exists():
         reg_manifest_path = reg_dir / "regional_manifest.json"
         reg_man_data: dict[str, Any] = {}
         reg_hash_findings: list[str] = []
@@ -868,9 +1005,17 @@ def verify_artifact_directory(
         elif req_embed_m < 4.0 - 1e-6:
             p_findings.append(f"shenzhen-v31 profile requires requested_depth_m >= 4.0 m (got {req_embed_m}).")
         gnd_chk = next((c for c in checks if c.check == "buildings_grounding_exact_overlay"), None)
-        if gnd_chk is not None:
+        if gnd_chk is None:
+            p_findings.append("shenzhen-v31 profile requires buildings_grounding_exact_overlay check result.")
+        else:
+            n_gnd_tris = int(gnd_chk.metrics.get("grounded_bottom_triangles", 0) or 0)
             meas_emb = gnd_chk.metrics.get("measured_min_embed_m")
-            if meas_emb is not None and float(meas_emb) < 2.5 - 1e-6:
+            if n_gnd_tris == 0 or meas_emb is None:
+                p_findings.append(
+                    "shenzhen-v31 profile requires grounded buildings with measurable foundation embedding >= 2.5 m "
+                    "(got 0 grounded bottom triangles / measured_min_embed_m=null)."
+                )
+            elif float(meas_emb) < 2.5 - 1e-6:
                 p_findings.append(
                     f"shenzhen-v31 profile requires measured_min_embed_m >= 2.5 m (got {meas_emb})."
                 )

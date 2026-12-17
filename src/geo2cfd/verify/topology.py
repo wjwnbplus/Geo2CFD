@@ -109,34 +109,23 @@ def count_vertex_link_pinches(faces: np.ndarray, n_verts: int) -> int:
 
 
 def compute_connected_shell_volumes(topo: MeshTopology) -> tuple[int, np.ndarray]:
-    """Partition triangles into edge-connected shells and compute exact shifted signed volume per shell."""
+    """Partition triangles into edge-connected shells and compute exact shifted signed volume per shell.
+
+    Runs in O(N_tri log N_tri) via sparse edge-adjacency connected components and chunked vectorized
+    ``np.bincount`` reduction (eliminating O(N_shell * N_tri) full-array masking loops).
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
     faces = topo.faces
     verts = topo.unique_vertices_f64
     n_tris = len(faces)
     if n_tris == 0:
         return 0, np.empty((0,), dtype=np.float64)
 
-    # Disjoint-set union over triangles sharing an undirected edge
-    parent = np.arange(n_tris, dtype=np.int64)
-
-    def _find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = int(parent[x])
-        return x
-
-    def _union(a: int, b: int) -> None:
-        ra, rb = _find(a), _find(b)
-        if ra != rb:
-            if ra < rb:
-                parent[rb] = ra
-            else:
-                parent[ra] = rb
-
-    tri_ids = np.repeat(np.arange(n_tris, dtype=np.int64), 3)
     u = np.concatenate([faces[:, 0], faces[:, 1], faces[:, 2]])
     v = np.concatenate([faces[:, 1], faces[:, 2], faces[:, 0]])
-    # Note: reshape order above puts all e0, then all e1, then all e2; match tri_ids!
+    # Match concatenation layout: e0 for all tris, then e1 for all tris, then e2 for all tris
     tri_ids = np.tile(np.arange(n_tris, dtype=np.int64), 3)
     emin = np.minimum(u, v).astype(np.uint64)
     emax = np.maximum(u, v).astype(np.uint64)
@@ -147,26 +136,36 @@ def compute_connected_shell_volumes(topo: MeshTopology) -> tuple[int, np.ndarray
 
     same = ekey_s[1:] == ekey_s[:-1]
     idx_same = np.nonzero(same)[0]
-    for idx in idx_same:
-        _union(int(tids_s[idx]), int(tids_s[idx + 1]))
+    if len(idx_same) > 0:
+        a = tids_s[idx_same]
+        b = tids_s[idx_same + 1]
+        data = np.ones(len(a), dtype=np.int8)
+        adj = coo_matrix((data, (a, b)), shape=(n_tris, n_tris))
+        n_shells, comp_ids = connected_components(adj, directed=False)
+        comp_ids = comp_ids.astype(np.int64, copy=False)
+    else:
+        n_shells = n_tris
+        comp_ids = np.arange(n_tris, dtype=np.int64)
 
-    # Flatten roots
-    roots = np.array([_find(i) for i in range(n_tris)], dtype=np.int64)
-    uniq_roots, comp_ids = np.unique(roots, return_inverse=True)
-    n_shells = len(uniq_roots)
+    # Pick one deterministic reference vertex per shell (first triangle's vertex 0 in that shell)
+    first_tri = np.empty(n_shells, dtype=np.int64)
+    first_tri[comp_ids[::-1]] = np.arange(n_tris - 1, -1, -1, dtype=np.int64)
+    shell_refs = verts[faces[first_tri, 0]]  # (n_shells, 3)
 
-    # Compute exact shifted signed volume for each connected shell in float64
+    # Vectorized chunked float64 shifted signed volume accumulation: O(N_tri) time & bounded RAM
     shell_vols = np.zeros(n_shells, dtype=np.float64)
-    for cid in range(n_shells):
-        mask = comp_ids == cid
-        f_sub = faces[mask]
-        tri_v = verts[f_sub]  # (K, 3, 3)
-        ref = tri_v[0, 0, :]
-        rel = tri_v - ref
+    chunk_size = 200_000
+    for start in range(0, n_tris, chunk_size):
+        end = min(start + chunk_size, n_tris)
+        f_ch = faces[start:end]
+        c_ch = comp_ids[start:end]
+        tri_v = verts[f_ch]
+        rel = tri_v - shell_refs[c_ch][:, None, :]
         v6 = np.einsum("ij,ij->i", rel[:, 0, :], np.cross(rel[:, 1, :], rel[:, 2, :]))
-        shell_vols[cid] = float(np.sum(v6) / 6.0)
+        shell_vols += np.bincount(c_ch, weights=v6, minlength=n_shells)
+    shell_vols /= 6.0
 
-    return n_shells, shell_vols
+    return int(n_shells), shell_vols
 
 
 def verify_closed_shell_topology(

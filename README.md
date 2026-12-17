@@ -1,4 +1,4 @@
-# Geo2CFD (`v0.1.3`, Alpha)
+# Geo2CFD (`v0.1.4`, Alpha)
 
 > **Geo2CFD — Open geodata to verified watertight building shells and terrain-aware STL geometry.**
 >
@@ -16,13 +16,13 @@ Geo2CFD takes open building footprints and terrain rasters and builds quantized,
 
 Core capabilities:
 
-1. **Quantized 2.5D Single-Shell Stepped Manifolds** — Reconstructs courtyards, overlapping podiums, stepped towers, and elevated `min_height` soffits/skybridges (preserving thin soffits down to `0.5 m`, and quarantining `< 0.5 m` elevated soffits in `urban_explicit` rather than grounding them into solid walls) on a `1/64 m` local Cartesian grid using GEOS Constrained Delaunay Triangulation (CDT, `shapely>=2.1.0`), role-segregated Z-clustering, 3D exterior-air cavity sealing, and folded-hairpin edge guards. Ring cleanup preserves narrow legitimate concave notches and checks end-to-end area and symmetric-difference drift against raw input footprints (failing closed to quarantine instead of silently filling geometry).
-2. **Non-Destructive OSM & Overture Ingestion** — Overpass tile merging preserves tags and heights when same-version or newer skeleton records (`out skel qt`) follow full `out body` records. Redundant same-role building tags on `outer` ways of validly reconstructed `type=multipolygon` relations are superseded so courtyard holes are preserved. Partial missing-part OSM `type=building` relations fall back to the intact parent outline (dropping partial stacks), missing-outline-only relations are recorded (`missing_outline_parts_kept`), and incomplete `type=multipolygon` relations are quarantined rather than courtyard-filled; all are flagged in `source_relation_integrity`. Explicit Overture release pinning matches the STAC catalog by exact title or URL path segment and fails closed if absent.
-3. **Terrain-Consistent Grounding & DSM Guardrails** — Supports `flat` (idealized default), `dtm` (user-supplied bare-earth GeoTIFF with `metadata_supported_dtm` vs `user_declared_dtm` provenance grades), and guarded `dsm` (Copernicus GLO-30 / surface models blocked for explicit buildings unless `experimental_dsm_override: true` is declared). Uses analytical piecewise-linear integration for `area_weighted_mean` ground reference elevations, optional GeoJSON/FABDEM water-mask wiring, and converts non-metric projected CRSs (e.g., `EPSG:2263` US survey feet) cleanly to meters while rejecting geographic CRSs (`EPSG:4326`).
-4. **Independent Byte-Level Verification (`geo2cfd verify`)** — `src/geo2cfd/verify/` has zero runtime imports from production geometry, terrain, fusion, or regional modules (enforced by AST tests). Verifies non-empty presence, JSON root-type validity (`pipeline_audit_json_validity`), and **complete** `manifest.artifacts_sha256` coverage of every required canonical artifact (including pipeline audit JSONs and `regional_experimental/` outputs, with strict 13-column `z0_residual_tiles.parquet` schema/conservation checks and 0-retained support), strict manifest schema & finite numeric parsing (rejecting booleans, `"NaN"` strings, and missing required blocks), `building_members.parquet` and `geometry_changes.parquet` schemas/foreign keys (against `catalog ∪ quarantine_audit.json`), `source_relation_integrity`, binary STL framing, per-connected-shell signed volume, circular vertex-link pinches, 3D triangle self-intersection plus generalized winding-number nested-shell containment (`nested_shell_pairs`, exhaustive up to `max_self_intersection_tris=1,000,000`), 2D SAT terrain XY single-valuedness, interior bottom/soffit grounding and roof-vs-terrain clearance (requiring **both** `mode == "dsm"` **and** explicit boolean `experimental_dsm_override: true` to tolerate roof piercing), and piecewise-linear above-ground feature clearance with **full-segment sharp-edge attachment** and duplicate/degenerate rejection. Exits non-zero whenever `overall_acceptance != PASS`.
-5. **Strict Config, Lockfile Enforcement & Safe Atomic Outputs** — Project YAML configs reject unknown keys, invalid enums, out-of-range/non-finite numeric values, and non-native boolean strings. `geo2cfd build --offline` strictly verifies lockfile `aoi_lonlat` (within `1e-6` deg), `completeness.status == "complete"`, 64-hex SHA256 digests, and rejects unpinned explicit YAML inputs (including `terrain.water_polygons_geojson`) when a lockfile is active. All outputs are staged and atomically committed via **rename-only swap with backup rollback** (no destructive in-place fallback), refusing symlinks, filesystem roots, project/cwd/input/VCS directories or their ancestors, and any existing non-empty directory lacking `.geo2cfd_output_dir` or an `embedded_solids` `manifest.json`.
+1. **Quantized 2.5D Single-Shell Stepped Manifolds** — Reconstructs courtyards, overlapping podiums, stepped towers, and elevated `min_height` soffits/skybridges via a **single unified vertical-interval policy** (`policies/repair.py`) shared across OSM, Overture, height fusion, and extrusion (preserving exact slab thickness down to `0.5 m` across both isolated-prism and stepped-shell paths, while quarantining `< 0.5 m` elevated soffits in `urban_explicit` rather than grounding them into solid walls) on a `1/64 m` local Cartesian grid using GEOS Constrained Delaunay Triangulation (CDT, `shapely>=2.1.0`), role-segregated Z-clustering, 3D exterior-air cavity sealing, and folded-hairpin edge guards. Ring cleanup preserves narrow legitimate concave notches and checks end-to-end area and symmetric-difference drift against raw input footprints (failing closed to quarantine instead of silently filling geometry).
+2. **Non-Destructive OSM & Overture Ingestion & 3D Vertical-Aware Fusion** — Overpass tile merging preserves tags and heights when same-version or newer skeleton records (`out skel qt`) follow full `out body` records. Redundant same-role building tags on `outer` ways of validly reconstructed `type=multipolygon` relations are superseded so courtyard holes are preserved. Cross-source deduplication and post-planar-partition face arbitration jointly check horizontal overlap and **3D vertical interval overlap**, preserving vertically separated structures (e.g., an elevated skybridge above a ground podium) while retaining full height-donor lineage in `source_lineage_json` and `attribution_report.json`. Partial missing-part OSM `type=building` relations fall back to the intact parent outline (dropping partial stacks), missing-outline relations (with or without parts) and incomplete `type=multipolygon` relations are flagged in `source_relation_integrity`, and malformed ways / degenerate inner rings / tiny clip slivers are counted in audit reports. Explicit Overture release pinning matches the STAC catalog by exact title or URL path segment and fails closed if absent.
+3. **Terrain-Consistent Grounding, GDAL Raster Validity & DSM Guardrails** — Supports `flat` (idealized default), `dtm` (user-supplied bare-earth GeoTIFF with `metadata_supported_dtm` vs `user_declared_dtm` provenance grades), and guarded `dsm` (Copernicus GLO-30 / surface models blocked for explicit buildings unless `experimental_dsm_override: true` is declared). Raster ingestion honors GeoTIFF internal validity masks (`dataset_mask` / masked reads), GDAL band `scale`/`offset`, explicit nodata, and elevation unit conversions in strict GDAL order while logging valid-pixel coverage. Uses analytical piecewise-linear integration for `area_weighted_mean` ground reference elevations, optional GeoJSON/FABDEM water-mask wiring, and converts non-metric projected CRSs (e.g., `EPSG:2263` US survey feet) cleanly to meters while rejecting geographic CRSs (`EPSG:4326`).
+4. **Independent Byte-Level Verification (`geo2cfd verify`)** — `src/geo2cfd/verify/` has zero runtime imports from production geometry, terrain, fusion, or regional modules (enforced by AST tests). Verifies non-empty presence, JSON root-type validity (`pipeline_audit_json_validity`), and **complete** `manifest.artifacts_sha256` coverage of every required canonical artifact (including pipeline audit JSONs and `regional_experimental/` outputs, driven by a declarative 13-column `z0_residual_tiles.parquet` specification checking types/ranges/uniqueness and both removed-area and effective removed-volume conservation, plus 0-retained support), declarative manifest schema & terrain mode/suitability consistency (rejecting contradictory flags, empty `domain`, non-object sections, booleans, or `"NaN"` strings), `building_members.parquet` and `geometry_changes.parquet` schemas/foreign keys (against `catalog ∪ quarantine_audit.json`), `source_relation_integrity`, binary STL framing, **$O(N_{\mathrm{tri}})$ vectorized per-connected-shell signed volume**, circular vertex-link pinches, 3D triangle self-intersection plus generalized winding-number nested-shell containment (`nested_shell_pairs`, exhaustive up to `max_self_intersection_tris=1,000,000`), 2D SAT terrain XY single-valuedness, interior bottom/soffit grounding and roof-vs-terrain clearance (requiring **both** `mode == "dsm"` **and** explicit boolean `experimental_dsm_override: true` to tolerate roof piercing), and piecewise-linear above-ground feature clearance with **full-segment sharp-edge attachment** and duplicate/degenerate rejection. Exits non-zero whenever `overall_acceptance != PASS`.
+5. **Strict Config, Hybrid Lockfile Enforcement & Safe Staged Outputs** — Project YAML configs reject unknown keys, invalid enums, out-of-range/non-finite numeric values (including regional protection anchors), and non-native boolean strings. `geo2cfd fetch` automatically pins both remote sources and explicit local inputs (such as a local DTM or water GeoJSON) into `inputs.lock.json`, and `geo2cfd build --offline` strictly verifies lockfile `aoi_lonlat` (within `1e-6` deg), `completeness.status == "complete"`, and 64-hex SHA256 digests. Builds producing 0 valid building groups / 0 triangles abort with `EmptyBuildError` before touching existing outputs (pass `--allow-empty-build` for diagnostic inspection). Outputs are assembled in a staging directory and committed via **staged rename-with-backup rollback** (preventing mixed stale files and preserving previous outputs on rename failure), refusing symlinks, filesystem roots, project/cwd/input/VCS directories or their ancestors, and any existing non-empty directory lacking `.geo2cfd_output_dir` or an `embedded_solids` `manifest.json`.
 
-### Practical Scope & Limitations (`v0.1.3`)
+### Practical Scope & Limitations (`v0.1.4`)
 - **2.5D Representation**: Models flat-roofed stepped buildings, courtyards, and horizontal soffits/skybridges; does not represent pitched roofs or arbitrary free-form curved architecture.
 - **Typical Terrain Coverage**: Intended for typical urban areas on flat ground or local projected bare-earth DTMs (polar regions and full global vertical-datum transformations are outside current scope; steep alpine terrain or unvalidated DSMs require user review).
 - **Topology vs. Surface Triangle Quality**: Passing `verify --full` verifies topological closure, zero self-intersections, grounding, source relation completeness, and byte integrity. Real-world OSM/Overture footprints can still yield thin sliver triangles (`AR > 200` or `min_angle < 1°`), which are transparently reported below and can be hard-gated with `geo2cfd verify --profile strict-quality`.
@@ -36,7 +36,7 @@ Core capabilities:
 ```text
 geo2cfd fetch project.yaml            # Remote acquisition ONLY -> local cache + inputs.lock.json
         ↓
-geo2cfd build project.yaml --offline  # Deterministic local build (zero network; strict lockfile + atomic commit)
+geo2cfd build project.yaml --offline  # Deterministic local build (zero network; strict lockfile + staged rollback commit)
         ↓
 geo2cfd verify output/ --full         # Independent verification (overall_acceptance + 5 orthogonal assessments)
         ↓
@@ -77,7 +77,7 @@ pip install -e .
 # Recommended full installation (adds rasterio/pyogrio/pandas, remote fetchers, trimesh cross-check, matplotlib)
 pip install -e ".[io,fetch,validation,viz]"
 
-# Development & test suite (98 automated tests)
+# Development & test suite (109 automated tests)
 pip install -e ".[dev]"
 pytest -v
 ```
@@ -114,7 +114,7 @@ geo2cfd export examples/futian_cbd_public/output --format ascii-stl
 
 ---
 
-## Real-World Showcases (`v0.1.3`)
+## Real-World Showcases (`v0.1.4`)
 
 All four showcases below were built and verified end-to-end offline via [`scripts/run_showcases.py --offline`](scripts/run_showcases.py) using their cached snapshots (re-merged from cached Overpass tiles after fixing the `v0.1.1` skeleton-overwrite bug, restoring `+163` explicit heights / `+178` building-or-part records in Manhattan Midtown and `+86` explicit heights / `+153` building-or-part records in Hong Kong Central–Admiralty). Full independent JSON verification reports and summaries are archived in [`docs/showcases/`](docs/showcases/). Raw ODbL/Copernicus caches and derived STLs are excluded from Git per [DATA_LICENSES.md](DATA_LICENSES.md).
 
@@ -156,22 +156,22 @@ Passing `verify --full` verifies topological closure, zero self-intersections, a
 
 ---
 
-## Observed Offline Timings (`v0.1.3`)
+## Observed Offline Timings (`v0.1.4`)
 
-Recorded directly from `docs/showcases/*_summary.json` on Windows 11 / Python 3.12.7 / Shapely 2.1.2 (including integrated regional thinning on Showcase 4, nested-shell containment, full-segment sharp-edge feature verification, Parquet provenance checks, and trimesh cross-checks on Showcases 1–3; prior isolated-subprocess RSS measurements are archived in [`docs/showcases/benchmarks_v0_1_1.json`](docs/showcases/benchmarks_v0_1_1.json)):
+Recorded directly from `docs/showcases/*_summary.json` on Windows 11 / Python 3.12.7 / Shapely 2.1.2 (including integrated regional thinning on Showcase 4, vectorized $O(N_{\mathrm{tri}})$ per-shell signed volume, nested-shell containment, full-segment sharp-edge feature verification, Parquet provenance checks, and trimesh cross-checks on Showcases 1–3; prior isolated-subprocess RSS measurements are archived in [`docs/showcases/benchmarks_v0_1_1.json`](docs/showcases/benchmarks_v0_1_1.json)):
 
 | Showcase | Triangles | Build Time | `verify --full` Time |
 |---|---:|---:|---:|
-| `futian_cbd_public` | 6,524 | 0.57 s | 1.12 s *(+trimesh)* |
-| `manhattan_midtown` | 35,380 | 4.72 s | 2.88 s *(+trimesh)* |
-| `hongkong_central_admiralty` | 43,478 | 2.78 s | 3.89 s *(+trimesh)* |
-| `regional_15km_experimental` | 509,672 *(164,052 retained)* | 64.81 s *(incl. thinning)* | 72.34 s *(incl. 509k SI + regional verify)* |
+| `futian_cbd_public` | 6,524 | 0.67 s | 1.13 s *(+trimesh)* |
+| `manhattan_midtown` | 35,380 | 5.15 s | 2.92 s *(+trimesh)* |
+| `hongkong_central_admiralty` | 43,478 | 3.52 s | 4.00 s *(+trimesh)* |
+| `regional_15km_experimental` | 509,672 *(164,052 retained)* | 71.51 s *(incl. thinning)* | 48.88 s *(incl. 509k SI + regional verify)* |
 
 ---
 
-## Scope & Roadmap (`v0.1.3` vs. `v0.2+`)
+## Scope & Roadmap (`v0.1.4` vs. `v0.2+`)
 
-| Capability | `v0.1.3` Status |
+| Capability | `v0.1.4` Status |
 |---|---|
 | `embedded_solids` watertight stepped building shells + open terrain + fidelity drift guards | **Alpha** |
 | Flat terrain & user-supplied GeoTIFF DTM (`metadata_supported_dtm` vs `user_declared_dtm`) + water-mask GeoJSON wiring | **Alpha** |
@@ -187,7 +187,7 @@ Recorded directly from `docs/showcases/*_summary.json` on Windows 11 / Python 3.
 ## Documentation, Licensing & Citation
 
 - **Geometry Contracts & Mesher Compatibility**: [GEOMETRY_CONTRACTS.md](GEOMETRY_CONTRACTS.md)
-- **Independent Verification & 98-Test Adversarial Suite**: [VALIDATION.md](VALIDATION.md)
+- **Independent Verification & 109-Test Adversarial Suite**: [VALIDATION.md](VALIDATION.md)
 - **Offline Reproducibility & MIT Quickstart**: [REPRODUCIBILITY.md](REPRODUCIBILITY.md)
 - **Data Licenses & Attribution Boundaries**: [DATA_LICENSES.md](DATA_LICENSES.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 - **Code License**: MIT License ([LICENSE](LICENSE)) — *applies to Geo2CFD code and original synthetic fixtures only; derived geospatial catalogs retain upstream dataset obligations.*

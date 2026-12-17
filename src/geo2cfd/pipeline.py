@@ -57,6 +57,10 @@ class OutputDirectorySafetyError(ValueError):
     """Raised when a configured output_dir would overwrite an unsafe, input, project, or unowned directory."""
 
 
+class EmptyBuildError(ValueError):
+    """Raised when a build produces 0 building groups or 0 building triangles (refusing to overwrite valid outputs)."""
+
+
 @dataclass
 class BuildResult:
     output_dir: pathlib.Path
@@ -283,11 +287,12 @@ def _build_attribution_report(
     terrain_mode: TerrainMode,
 ) -> list[dict[str, Any]]:
     report: list[dict[str, Any]] = []
+    used_lower = {str(s).strip().lower() for s in used_sources if s}
     synthetic_only_osm = _is_synthetic_non_osm_input(lock_data) and not any(
-        s == "overture_osm" for s in used_sources
+        s == "overture_osm" for s in used_lower
     )
 
-    if any(s.startswith("osm") or s == "overture_osm" for s in used_sources) and not synthetic_only_osm:
+    if any(s.startswith("osm") or s == "overture_osm" or s == "openstreetmap" for s in used_lower) and not synthetic_only_osm:
         report.append(
             {
                 "dataset": "OpenStreetMap",
@@ -296,7 +301,7 @@ def _build_attribution_report(
                 "redistribution_note": "Derived structured databases/catalogs may carry ODbL share-alike obligations; do NOT mark derived outputs as MIT.",
             }
         )
-    if any(s.startswith("overture") for s in used_sources):
+    if any(s.startswith("overture") or "overture" in s for s in used_lower):
         report.append(
             {
                 "dataset": "Overture Maps Buildings",
@@ -472,16 +477,20 @@ def _rename_with_retry(src: pathlib.Path, dst: pathlib.Path, retries: int = 12) 
 
 
 def _commit_staged_output(stage_dir: pathlib.Path, out_dir: pathlib.Path) -> None:
-    """Atomically swap staged output directory into ``out_dir`` with strict rollback on failure.
+    """Commit staged output directory into ``out_dir`` via rename-with-backup rollback.
 
-    Never deletes existing output files prior to successful directory rename; if rename fails,
-    the existing directory is preserved untouched and ``OSError`` is raised.
+    Never deletes existing output files prior to successful directory rename; if moving the existing
+    directory fails, it is preserved untouched and ``OSError`` is raised. If moving the staged
+    directory into place fails after backing up, the backup is restored automatically.
+    Note: because replacing an existing directory uses two sequential renames, this provides
+    staged commit with backup rollback (preventing mixed stale artifacts) rather than POSIX
+    single-syscall crash-consistent atomicity.
     """
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     if not out_dir.exists():
         if not _rename_with_retry(stage_dir, out_dir):
             raise OSError(
-                f"Failed to atomically commit staged output directory to {out_dir} "
+                f"Failed to commit staged output directory to {out_dir} "
                 f"(directory locked or cross-device rename)."
             )
         return
@@ -489,7 +498,7 @@ def _commit_staged_output(stage_dir: pathlib.Path, out_dir: pathlib.Path) -> Non
     backup_dir = out_dir.parent / f".{out_dir.name}.backup_{os.getpid()}_{time.time_ns()}"
     if not _rename_with_retry(out_dir, backup_dir):
         raise OSError(
-            f"Cannot atomically replace existing output directory {out_dir} "
+            f"Cannot replace existing output directory {out_dir} "
             f"(directory in use or permission denied); previous output preserved untouched."
         )
 
@@ -510,6 +519,7 @@ def build_project(
     repair_policy: GeometryRepairPolicy | None = None,
     trust_policy: SourceTrustPolicy | None = None,
     output_dir_override: pathlib.Path | None = None,
+    allow_empty_build: bool = False,
 ) -> BuildResult:
     """Execute the complete offline Geo2CFD build pipeline from cached local inputs."""
     if not offline:
@@ -636,6 +646,7 @@ def build_project(
     tombstones: list[NormalizedBuildingRecord] = []
     uncertain: list[NormalizedBuildingRecord] = []
     incomplete_relations: list[dict[str, Any]] = []
+    osm_dropped_records: list[dict[str, Any]] = []
     ingest_stats: dict[str, Any] = {}
     n_input_sources_loaded = 0
 
@@ -658,6 +669,7 @@ def build_project(
         tombstones.extend(osm_res.tombstones)
         uncertain.extend(osm_res.uncertain)
         incomplete_relations.extend(osm_res.incomplete_relations)
+        osm_dropped_records.extend(osm_res.dropped_records)
         ingest_stats["osm"] = osm_res.stats
 
     aoi_bbox = (cfg.aoi.lon_min, cfg.aoi.lat_min, cfg.aoi.lon_max, cfg.aoi.lat_max)
@@ -755,7 +767,8 @@ def build_project(
         pit_repair_audit = pit_res.audit
 
     # 5. Deterministic grouping & watertight 2.5D shell extrusion
-    plans = build_group_plans(height_res.resolved, domain_spec)
+    dropped_clip_slivers: list[dict[str, Any]] = []
+    plans = build_group_plans(height_res.resolved, domain_spec, dropped_clip_slivers=dropped_clip_slivers)
     built_artifacts: list[GroupMeshArtifact] = []
     quarantined: list[dict[str, Any]] = []
     extra_geometry_changes: list[GeometryChangeRecord] = []
@@ -809,6 +822,16 @@ def build_project(
     for plan in plans:
         for m in plan.members:
             used_sources.add(m.record.source)
+            if m.height_origin_source:
+                used_sources.add(m.height_origin_source)
+            if m.record.height_origin_source:
+                used_sources.add(m.record.height_origin_source)
+            for lin in m.record.source_lineage:
+                if isinstance(lin, dict):
+                    for lkey in ("source", "dataset"):
+                        lv = str(lin.get(lkey) or "").strip()
+                        if lv:
+                            used_sources.add(lv)
         extra_geometry_changes.extend(plan.clip_changes)
         member_dicts = [_member_to_shell_dict(m) for m in plan.members]
 
@@ -871,6 +894,15 @@ def build_project(
                     "pinch_xy": [[round(px, 3), round(py, 3)] for px, py in r.pinch_xy],
                 }
             )
+
+    total_built_tris = sum(int(len(g.recs)) for g in built_artifacts)
+    if (len(built_artifacts) == 0 or total_built_tris == 0) and not allow_empty_build:
+        raise EmptyBuildError(
+            f"Build produced 0 valid building groups / 0 triangles "
+            f"(planned={len(plans)}, quarantined={len(quarantined)}); "
+            f"refusing to commit an empty unverifiable bundle or overwrite existing outputs. "
+            f"Check AOI/input coverage, or pass allow_empty_build=True for diagnostic inspection."
+        )
 
     # 6. Extract pure above-ground feature edges
     if built_artifacts:
@@ -993,6 +1025,10 @@ def build_project(
             "precision_preflight": prec_report,
             "terrain_metrics": terrain_metrics,
             "ingest_stats": ingest_stats,
+            "osm_dropped_records_count": len(osm_dropped_records),
+            "osm_dropped_records_sample": osm_dropped_records[:200],
+            "dropped_clip_slivers_count": len(dropped_clip_slivers),
+            "dropped_clip_slivers_sample": dropped_clip_slivers[:200],
             "dedup_stats": dedup_res.stats,
             "rejected_height_enrichments": dedup_res.rejected_height_enrichments[:200],
             "height_stats": height_res.stats,
@@ -1065,4 +1101,4 @@ def build_project(
     )
 
 
-__all__ = ["BuildResult", "LockfileVerificationError", "OutputDirectorySafetyError", "build_project"]
+__all__ = ["BuildResult", "EmptyBuildError", "LockfileVerificationError", "OutputDirectorySafetyError", "build_project"]

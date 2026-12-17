@@ -118,6 +118,65 @@ def build_flat_terrain(
     return surf, contract
 
 
+def _read_terrain_band_meters(
+    src: Any,
+    *,
+    unit_scale: float,
+    raster_name: str,
+) -> tuple[np.ndarray, dict[str, float]]:
+    """Read band 1 applying internal validity masks, nodata, GDAL scale/offset, and unit conversion.
+
+    Order of operations follows GDAL semantics:
+      1. Inspect validity in raw pixel space (band mask, dataset_mask, explicit nodata, finiteness).
+      2. Apply GDAL band scale and offset in float64: ``elev_units = raw * scale + offset``.
+      3. Convert from declared ``elevation_units`` to meters: ``elev_m = elev_units * unit_scale``.
+      4. Mask invalid pixels to ``np.nan`` before reprojection.
+    """
+    ma = src.read(1, masked=True)
+    raw_f64 = np.asarray(ma.data, dtype=np.float64)
+    valid = ~np.asarray(np.ma.getmaskarray(ma), dtype=bool)
+
+    try:
+        ds_mask = src.dataset_mask()
+        if ds_mask is not None and ds_mask.shape == raw_f64.shape:
+            valid &= ds_mask > 0
+    except Exception:
+        pass
+
+    src_nd = src.nodata
+    if src_nd is not None:
+        if np.isnan(src_nd):
+            valid &= np.isfinite(raw_f64)
+        else:
+            valid &= raw_f64 != float(src_nd)
+    valid &= np.isfinite(raw_f64)
+
+    scales = getattr(src, "scales", None)
+    offsets = getattr(src, "offsets", None)
+    band_scale = float(scales[0]) if (scales and len(scales) >= 1 and scales[0] is not None) else 1.0
+    band_offset = float(offsets[0]) if (offsets and len(offsets) >= 1 and offsets[0] is not None) else 0.0
+    if (not np.isfinite(band_scale)) or band_scale == 0.0:
+        raise ValueError(f"Terrain raster '{raster_name}' has invalid band scale={band_scale!r}.")
+    if not np.isfinite(band_offset):
+        raise ValueError(f"Terrain raster '{raster_name}' has invalid band offset={band_offset!r}.")
+
+    elev_m = np.where(valid, (raw_f64 * band_scale + band_offset) * float(unit_scale), np.nan)
+    valid &= np.isfinite(elev_m)
+    out = np.where(valid, elev_m, np.nan).astype(np.float32)
+
+    valid_cnt = int(valid.sum())
+    total_cnt = int(raw_f64.size)
+    band_audit = {
+        "band_scale": float(band_scale),
+        "band_offset": float(band_offset),
+        "elevation_unit_scale_to_m": float(unit_scale),
+        "source_valid_pixels": float(valid_cnt),
+        "source_total_pixels": float(total_cnt),
+        "source_valid_pixel_fraction": float(valid_cnt / max(total_cnt, 1)),
+    }
+    return out, band_audit
+
+
 def build_terrain_from_raster(
     raster_path: pathlib.Path,
     domain_spec: DomainSpec,
@@ -176,15 +235,13 @@ def build_terrain_from_raster(
     with rasterio.open(raster_path) as src:
         if src.crs is None:
             raise ValueError(f"Terrain raster '{raster_path.name}' has no CRS metadata.")
-        raw = src.read(1).astype(np.float32)
-        src_nd = src.nodata
-        if src_nd is not None and np.isfinite(src_nd):
-            raw = np.where(raw == np.float32(src_nd), np.nan, raw)
-        raw = np.where(np.isfinite(raw), raw * np.float32(unit_scale), np.nan).astype(np.float32)
+        raw_m, band_audit = _read_terrain_band_meters(
+            src, unit_scale=float(unit_scale), raster_name=raster_path.name
+        )
 
         dst = np.full((ny, nx), np.nan, dtype=np.float32)
         reproject(
-            source=raw,
+            source=raw_m,
             destination=dst,
             src_transform=src.transform,
             src_crs=src.crs,
@@ -255,5 +312,7 @@ def build_terrain_from_raster(
         "z_min_m": float(surf.z.min()),
         "z_max_m": float(surf.z.max()),
         "nodata_pixels": float(n_missing),
+        "domain_valid_pixel_fraction": float((z_su.size - n_missing) / max(z_su.size, 1)),
+        **band_audit,
     }
     return surf, contract, metrics

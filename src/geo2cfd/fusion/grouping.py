@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 from shapely import make_valid
@@ -33,6 +33,7 @@ def build_group_plans(
     *,
     slit_merge_distance_m: float = 0.12,
     clip_inset_m: float = 0.25,
+    dropped_clip_slivers: list[dict[str, Any]] | None = None,
 ) -> list[GroupPlan]:
     """Cluster touching / near-touching / same-parent records into deterministic GroupPlans.
 
@@ -58,6 +59,16 @@ def build_group_plans(
             gc = make_valid(gc)
         ps = extract_polygons(gc, min_area=4.0)
         if not ps:
+            if dropped_clip_slivers is not None:
+                dropped_clip_slivers.append(
+                    {
+                        "src_id": item.record.src_id,
+                        "source": item.record.source,
+                        "reason": "boundary_clip_residual_below_min_area_4m2",
+                        "area_before_m2": round(float(orig_g.area), 3),
+                        "area_after_clip_m2": round(float(gc.area), 4),
+                    }
+                )
             return
         res_union = ps[0] if len(ps) == 1 else unary_union(ps)
         a_before = float(orig_g.area)

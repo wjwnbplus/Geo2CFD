@@ -70,6 +70,50 @@ class LockInputEntry:
         }
 
 
+def make_local_lock_entry(
+    key: str,
+    file_path: pathlib.Path,
+    *,
+    lock_dir: pathlib.Path,
+    aoi_lonlat: tuple[float, float, float, float],
+    dataset: str | None = None,
+    license_str: str = "User-supplied local file (verify upstream license)",
+    attribution: str = "Local user-supplied file; verify upstream attribution.",
+) -> LockInputEntry:
+    """Create a verified LockInputEntry for an explicit local file referenced in project.yaml."""
+    resolved = pathlib.Path(file_path).resolve()
+    if not resolved.exists() or not resolved.is_file():
+        raise FileNotFoundError(f"Configured local input '{key}' not found: {resolved}")
+    lock_base = pathlib.Path(lock_dir).resolve()
+    try:
+        rel_str = resolved.relative_to(lock_base).as_posix()
+    except ValueError:
+        rel_str = str(resolved)
+    digest = sha256_file(resolved)
+    size_bytes = int(resolved.stat().st_size)
+    return LockInputEntry(
+        provider="local_file",
+        dataset=dataset or f"local:{key}",
+        release="local",
+        path=rel_str,
+        sha256=digest,
+        retrieved_utc=datetime.now(timezone.utc).isoformat(),
+        data_epoch=None,
+        request_params={"local_key": key},
+        query_hash=digest,
+        aoi_lonlat=aoi_lonlat,
+        padding_m=0.0,
+        tiles=[],
+        resolved_urls=[],
+        etags={},
+        bytes_transferred=size_bytes,
+        schema_fingerprint=resolved.suffix.lower().lstrip("."),
+        license=license_str,
+        attribution=attribution,
+        completeness={"status": "complete", "failures": []},
+    )
+
+
 def write_lockfile(
     lock_path: pathlib.Path,
     *,

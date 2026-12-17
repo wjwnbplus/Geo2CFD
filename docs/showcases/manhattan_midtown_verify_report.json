@@ -1,5 +1,5 @@
 {
-  "schema_version": "0.1.3",
+  "schema_version": "0.1.4",
   "target_dir": "examples/manhattan_midtown/output",
   "level": "full",
   "profile": null,
@@ -12,20 +12,20 @@
     "solver_acceptance": "NOT_APPLICABLE"
   },
   "evidence_hashes": {
-    "buildings.stl": "63832571392cfde5c9711a40d095392526a8c06f6e73c04f4f0a1b54e1b11fad",
+    "buildings.stl": "3899be9a76a7f884a9d0fb32b0b8bef0db7e874bfbe3dda6643ced4005cbaeb3",
     "buildings.roles.uint8": "7d17cc0736a729e20610003b5573c0b126b79dde10bf00ee5a756f905f3eda72",
     "buildings_catalog.parquet": "24f45a1d37e05c6821e1a870fb0695312e5eaa3ffdb0521c7e26b0c4a7594a4d",
     "building_members.parquet": "03b1528e9a16ce1c1b5e416fd57ce9c65558109cd7ba35101c644cfa8387712d",
     "geometry_changes.parquet": "7fe3cee92140d3d3744d09e0ad2309c857355fe90749cbf01d44c15fd4261b4c",
-    "terrain.stl": "128cf716da1b03d806a2c5c75d8a876f2de000a9a680ec0e706f93f1ffc33e71",
-    "buildings_above.obj": "074d1e894b325e6a6cb5c2a5fcb5502f6534778866e19383ded37e907ba0187c",
-    "manifest.json": "1dbe6436c20682b941f8b3bb9c3e73e141a25c53012dad9478150b2b51859f30",
+    "terrain.stl": "008318e98229872269b070e24c3af9389e639775fa1c2b22742ce597010fa36f",
+    "buildings_above.obj": "946a339619baade77d0918a3aecddceb231c55b88033fcbb5870f196a81f30db",
+    "manifest.json": "c319cd8b49fc36e2d8a979ee31d760578eab47ef8677be3d7ac38fa69ed872b3",
     "attribution_report.json": "1e2dff062b10c281902c7b5a14e42d700ef143346d9a76ef8f939c9539cadcd4",
-    "fusion_and_height_audit.json": "1c798cd3f9e5d8bd7c0a2052dffc4dc8fb8ae44d4c508cf84e6b190238656449",
+    "fusion_and_height_audit.json": "a7d44e9520b01e80b6ca432931355be5fa861a62254810758fcaef033d077397",
     "quarantine_audit.json": "fb6709b5292af091bedd3ba86136dda3f9e16e123818b0c6b39fe41bdc816d0b",
     "underground_audit.json": "cd3358299029104d0e07c88015005aa3ae04b3914356653806098e01e4549af4"
   },
-  "elapsed_s": 2.884,
+  "elapsed_s": 2.9238,
   "checks": [
     {
       "check": "canonical_artifacts_completeness",
@@ -158,7 +158,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.3 TERRAIN UNITS=m",
+        "header": "GEO2CFD v0.1.4 TERRAIN UNITS=m",
         "file_bytes": 70284,
         "triangles": 1404,
         "nan_or_inf_triangles": 0,
@@ -201,7 +201,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.3 EMBEDDED_SOLIDS UNITS=m",
+        "header": "GEO2CFD v0.1.4 EMBEDDED_SOLIDS UNITS=m",
         "file_bytes": 1769084,
         "triangles": 35380,
         "nan_or_inf_triangles": 0,

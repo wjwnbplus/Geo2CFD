@@ -28,6 +28,7 @@ from geo2cfd.contracts.domain import DomainSpec
 from geo2cfd.geometry.primitives import extract_polygons
 from geo2cfd.ingest.schema import NormalizedBuildingRecord, classify_underground_overture
 from geo2cfd.ingest.units import FloorHeightModel, classify_function
+from geo2cfd.policies.repair import normalize_declared_min_height
 
 
 @dataclass
@@ -229,9 +230,7 @@ def load_overture_parquet(
         )
         if raw_mh == 0.0 and min_floors[i] is not None and isinstance(min_floors[i], (int, float, np.number)) and np.isfinite(min_floors[i]) and float(min_floors[i]) >= 1.0:
             raw_mh = float(min_floors[i]) * fhm.floor_height_m(fcls)
-        mh = raw_mh if raw_mh >= 1.5 else 0.0
-        if mh > 0.0 and h_est is not None and (h_est - mh) < 1.5:
-            mh = 0.0
+        mh = normalize_declared_min_height(raw_mh, h_est)
 
         rec_id = str(ids[i] if ids[i] is not None else i)
         parent_id = f"ov:{bldg_ids[i]}" if (is_part_dataset and bldg_ids[i]) else None

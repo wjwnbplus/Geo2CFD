@@ -96,14 +96,15 @@ def fetch_cmd(
 @click.argument("project_yaml", type=click.Path(exists=True, dir_okay=False, path_type=pathlib.Path))
 @click.option("--offline/--no-offline", default=True, help="Strictly forbid implicit network access during build.")
 @click.option("--out", "out_dir", type=click.Path(file_okay=False, path_type=pathlib.Path), default=None, help="Override output directory.")
-def build_cmd(project_yaml: pathlib.Path, offline: bool, out_dir: pathlib.Path | None) -> None:
+@click.option("--allow-empty-build", is_flag=True, default=False, help="Allow committing a 0-building diagnostic bundle instead of aborting.")
+def build_cmd(project_yaml: pathlib.Path, offline: bool, out_dir: pathlib.Path | None, allow_empty_build: bool) -> None:
     """Build verified watertight building shells and terrain-aware CFD geometry from cached local inputs."""
     from geo2cfd.config import ProjectConfig
     from geo2cfd.pipeline import build_project
 
     try:
         cfg = ProjectConfig.from_yaml(project_yaml)
-        res = build_project(cfg, offline=offline, output_dir_override=out_dir)
+        res = build_project(cfg, offline=offline, output_dir_override=out_dir, allow_empty_build=allow_empty_build)
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
 

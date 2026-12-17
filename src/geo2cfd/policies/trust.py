@@ -11,7 +11,7 @@ from typing import Any
 
 from shapely.geometry import Polygon
 
-from geo2cfd.policies.repair import GeometryRepairPolicy
+from geo2cfd.policies.repair import GeometryRepairPolicy, vertical_intervals_overlap
 
 
 DEFAULT_TRUST_RANKS: dict[str, int] = {
@@ -86,8 +86,33 @@ class SourceTrustPolicy:
 
         ranks = [self.rank_of(str(members[k].get("source", "fallback"))) for k in covering_indices]
         max_rank = max(ranks)
-        winners = tuple(k for k, rk in zip(covering_indices, ranks) if rk == max_rank)
-        losers = tuple(k for k, rk in zip(covering_indices, ranks) if rk < max_rank)
+        # Rank-ordered vertical-interval-aware arbitration: higher-trust sources suppress lower-trust
+        # sources ONLY when their vertical occupancy intervals actually overlap (so a lower-trust
+        # elevated skybridge [20, 30] above a higher-trust podium [0, 10] is preserved).
+        def _member_z_bounds(idx: int) -> tuple[float, float]:
+            mm = members[idx]
+            z0 = float(mm.get("min_height_m") or 0.0)
+            z1 = float(mm.get("height_m") or 0.0)
+            return (z0 if z0 > 0.0 else 0.0, z1)
+
+        selected: list[int] = [k for k, rk in zip(covering_indices, ranks) if rk == max_rank]
+        losers_list: list[int] = []
+        lower_candidates = sorted(
+            [(rk, k) for k, rk in zip(covering_indices, ranks) if rk < max_rank],
+            key=lambda x: (-x[0], x[1]),
+        )
+        for _rk, k in lower_candidates:
+            kb, kt = _member_z_bounds(k)
+            conflicts = any(
+                vertical_intervals_overlap(kb, kt, *_member_z_bounds(w))
+                for w in selected
+            )
+            if conflicts:
+                losers_list.append(k)
+            else:
+                selected.append(k)
+        winners = tuple(selected)
+        losers = tuple(losers_list)
 
         contest: dict[str, Any] | None = None
         if losers and max_rank >= self.high_trust_min_rank:

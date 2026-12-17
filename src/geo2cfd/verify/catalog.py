@@ -733,25 +733,29 @@ def verify_regional_disjoint_inventory(
 
     n_zero_removed_viol = 0
     tile_schema_findings: list[str] = []
+    # Single declarative schema driving required-column presence AND per-column type/range validation.
+    # (col_name, kind: "id"|"int"|"float", min_val, max_val, strictly_gt_min)
+    residual_tile_specs: tuple[tuple[str, str, float | None, float | None, bool], ...] = (
+        ("tile_id", "id", None, None, False),
+        ("tx_idx", "int", 0.0, None, False),
+        ("ty_idx", "int", 0.0, None, False),
+        ("tile_area_m2", "float", 0.0, None, True),
+        ("water_frac", "float", -1e-6, 1.0 + 1e-6, False),
+        ("n_kept_groups", "int", 0.0, None, False),
+        ("n_removed_groups", "int", 0.0, None, False),
+        ("area_removed_m2", "float", 0.0, None, False),
+        ("volume_removed_m3", "float", 0.0, None, False),
+        ("z0_building_raw_m", "float", 0.0, None, False),
+        ("z0_macdonald_raw_m", "float", 0.0, None, False),
+        ("z0_policy_capped_m", "float", 0.0, None, False),
+        ("d_residual_diag_m", "float", 0.0, None, False),
+    )
+
     if residual_tiles_path is not None:
         if not residual_tiles_path.exists() or residual_tiles_path.stat().st_size == 0:
             tile_schema_findings.append(f"Residual roughness tiles Parquet is missing or empty: {residual_tiles_path.name}")
         else:
-            req_tile_cols = (
-                "tile_id",
-                "tx_idx",
-                "ty_idx",
-                "tile_area_m2",
-                "water_frac",
-                "n_kept_groups",
-                "n_removed_groups",
-                "area_removed_m2",
-                "volume_removed_m3",
-                "z0_building_raw_m",
-                "z0_macdonald_raw_m",
-                "z0_policy_capped_m",
-                "d_residual_diag_m",
-            )
+            req_tile_cols = tuple(spec[0] for spec in residual_tile_specs)
             try:
                 tiles = pq.read_table(residual_tiles_path)
                 tcols = set(tiles.column_names)
@@ -761,45 +765,154 @@ def verify_regional_disjoint_inventory(
                 elif len(tiles) == 0:
                     tile_schema_findings.append("z0_residual_tiles.parquet contains 0 tile rows.")
                 else:
-                    n_rem_col = tiles["n_removed_groups"].to_pylist()
-                    z0_b_col = tiles["z0_building_raw_m"].to_pylist()
-                    z0_m_col = tiles["z0_macdonald_raw_m"].to_pylist()
-                    wf_col = tiles["water_frac"].to_pylist()
-                    ar_col = tiles["area_removed_m2"].to_pylist()
-                    vr_col = tiles["volume_removed_m3"].to_pylist()
-                    ta_col = tiles["tile_area_m2"].to_pylist()
+                    col_data: dict[str, list[Any]] = {c: tiles[c].to_pylist() for c in req_tile_cols}
+                    n_rows_t = len(tiles)
                     n_bad_tile_vals = 0
+                    bad_col_counts: dict[str, int] = {}
+                    seen_tile_ids: set[Any] = set()
+                    n_dup_tile_ids = 0
+                    n_cap_exceeds_raw = 0
+                    n_removed_zero_geom = 0
                     sum_tile_area_rem = 0.0
-                    for nr, zb, zm, wf, ar, vr, ta in zip(n_rem_col, z0_b_col, z0_m_col, wf_col, ar_col, vr_col, ta_col):
-                        try:
-                            nri = int(nr)
-                            zbf, zmf, wff, arf, vrf, taf = float(zb), float(zm), float(wf), float(ar), float(vr), float(ta)
-                        except (TypeError, ValueError):
+                    sum_tile_vol_rem = 0.0
+
+                    for r_idx in range(n_rows_t):
+                        row_ok = True
+                        parsed_row: dict[str, Any] = {}
+                        for cname, kind, vmin, vmax, strict_gt in residual_tile_specs:
+                            raw_v = col_data[cname][r_idx]
+                            col_ok = True
+                            if kind == "id":
+                                if isinstance(raw_v, bool):
+                                    col_ok = False
+                                elif isinstance(raw_v, (int, np.integer)):
+                                    val_p: Any = int(raw_v)
+                                elif isinstance(raw_v, str) and raw_v.strip() != "":
+                                    val_p = raw_v
+                                else:
+                                    col_ok = False
+                                if col_ok:
+                                    if val_p in seen_tile_ids:
+                                        n_dup_tile_ids += 1
+                                    seen_tile_ids.add(val_p)
+                                    parsed_row[cname] = val_p
+                            elif kind == "int":
+                                if isinstance(raw_v, bool) or not isinstance(raw_v, (int, np.integer)):
+                                    col_ok = False
+                                else:
+                                    iv = int(raw_v)
+                                    if vmin is not None and (iv <= vmin if strict_gt else iv < vmin):
+                                        col_ok = False
+                                    if vmax is not None and iv > vmax:
+                                        col_ok = False
+                                    parsed_row[cname] = iv
+                            else:  # float
+                                if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float, np.number)):
+                                    col_ok = False
+                                else:
+                                    fv = float(raw_v)
+                                    if not math.isfinite(fv):
+                                        col_ok = False
+                                    elif vmin is not None and (fv <= vmin if strict_gt else fv < vmin):
+                                        col_ok = False
+                                    elif vmax is not None and fv > vmax:
+                                        col_ok = False
+                                    parsed_row[cname] = fv
+                            if not col_ok:
+                                row_ok = False
+                                bad_col_counts[cname] = bad_col_counts.get(cname, 0) + 1
+                        if not row_ok:
                             n_bad_tile_vals += 1
                             continue
-                        if not all(math.isfinite(x) for x in (zbf, zmf, wff, arf, vrf, taf)):
-                            n_bad_tile_vals += 1
-                            continue
-                        if zbf < 0.0 or zmf < 0.0 or arf < 0.0 or vrf < 0.0 or taf <= 0.0 or not (-1e-6 <= wff <= 1.0 + 1e-6) or nri < 0:
-                            n_bad_tile_vals += 1
-                        if nri == 0 and zbf > 1e-9:
-                            n_zero_removed_viol += 1
+
+                        nri = parsed_row["n_removed_groups"]
+                        zbf = parsed_row["z0_building_raw_m"]
+                        zmf = parsed_row["z0_macdonald_raw_m"]
+                        zcf = parsed_row["z0_policy_capped_m"]
+                        drf = parsed_row["d_residual_diag_m"]
+                        arf = parsed_row["area_removed_m2"]
+                        vrf = parsed_row["volume_removed_m3"]
+
+                        if nri == 0:
+                            if zbf > 1e-9:
+                                n_zero_removed_viol += 1
+                            if arf > 1e-6 or vrf > 1e-6 or drf > 1e-9:
+                                n_bad_tile_vals += 1
+                                bad_col_counts["zero_removed_consistency"] = (
+                                    bad_col_counts.get("zero_removed_consistency", 0) + 1
+                                )
+                        else:
+                            if arf <= 0.0 or vrf <= 0.0:
+                                n_removed_zero_geom += 1
+                        if zcf > zmf + 1e-5:
+                            n_cap_exceeds_raw += 1
+
                         sum_tile_area_rem += arf
+                        sum_tile_vol_rem += vrf
+
                     if n_bad_tile_vals > 0:
                         tile_schema_findings.append(
-                            f"z0_residual_tiles.parquet contains {n_bad_tile_vals} row(s) with invalid/non-finite/out-of-range values."
+                            f"z0_residual_tiles.parquet contains {n_bad_tile_vals} row(s) with invalid/non-finite/"
+                            f"out-of-range values (by column: {bad_col_counts})."
                         )
-                    if "footprint_wkb" in set(t_rem.column_names) and len(t_rem) > 0:
+                    if n_dup_tile_ids > 0:
+                        tile_schema_findings.append(
+                            f"z0_residual_tiles.parquet contains {n_dup_tile_ids} duplicate tile_id value(s)."
+                        )
+                    if n_cap_exceeds_raw > 0:
+                        tile_schema_findings.append(
+                            f"z0_residual_tiles.parquet has {n_cap_exceeds_raw} row(s) where z0_policy_capped_m > z0_macdonald_raw_m."
+                        )
+                    if n_removed_zero_geom > 0:
+                        tile_schema_findings.append(
+                            f"z0_residual_tiles.parquet has {n_removed_zero_geom} row(s) with n_removed_groups > 0 "
+                            f"but non-positive area_removed_m2 or volume_removed_m3."
+                        )
+
+                    rem_cols = set(t_rem.column_names)
+                    if "footprint_wkb" in rem_cols and len(t_rem) > 0:
                         from shapely import from_wkb
-                        exp_rem_area = sum(
-                            float(from_wkb(w).area) for w in t_rem["footprint_wkb"].to_pylist() if w
-                        )
-                        area_tol = max(2.0, 2e-3 * max(exp_rem_area, 1.0), 0.01 * len(tiles))
+
+                        rem_wkbs = t_rem["footprint_wkb"].to_pylist()
+                        rem_areas = [float(from_wkb(w).area) if w else 0.0 for w in rem_wkbs]
+                        exp_rem_area = float(sum(rem_areas))
+                        area_tol = max(2.0, 2e-3 * max(exp_rem_area, 1.0), 0.01 * n_rows_t)
                         if abs(sum_tile_area_rem - exp_rem_area) > area_tol:
                             tile_schema_findings.append(
                                 f"Residual tile removed area sum ({sum_tile_area_rem:.2f} m^2) disagrees with "
                                 f"buildings_removed_catalog.parquet ({exp_rem_area:.2f} m^2)."
                             )
+
+                        # Independent effective above-ground removed volume conservation check
+                        vol_col_name = (
+                            "signed_volume_m3"
+                            if "signed_volume_m3" in rem_cols
+                            else ("expected_volume_m3" if "expected_volume_m3" in rem_cols else None)
+                        )
+                        if (
+                            vol_col_name is not None
+                            and "ground_reference_m" in rem_cols
+                            and "z_bot_m" in rem_cols
+                            and "z_top_m" in rem_cols
+                        ):
+                            vols_r = t_rem[vol_col_name].to_pylist()
+                            grefs_r = t_rem["ground_reference_m"].to_pylist()
+                            zbots_r = t_rem["z_bot_m"].to_pylist()
+                            ztops_r = t_rem["z_top_m"].to_pylist()
+                            exp_rem_vol = 0.0
+                            for am_i, v_i, gref_i, zb_i, zt_i in zip(rem_areas, vols_r, grefs_r, zbots_r, ztops_r):
+                                if am_i <= 0.0:
+                                    continue
+                                hm_i = max(float(zt_i) - float(gref_i), 1.0)
+                                buried_i = max(0.0, float(gref_i) - float(zb_i))
+                                h_eff_i = float(np.clip((float(v_i) / max(am_i, 1.0)) - buried_i, 1.0, hm_i))
+                                exp_rem_vol += am_i * h_eff_i
+                            vol_tol = max(5.0, 2e-3 * max(exp_rem_vol, 1.0), 0.1 * n_rows_t)
+                            if abs(sum_tile_vol_rem - exp_rem_vol) > vol_tol:
+                                tile_schema_findings.append(
+                                    f"Residual tile removed volume sum ({sum_tile_vol_rem:.2f} m^3) disagrees with "
+                                    f"buildings_removed_catalog.parquet ({exp_rem_vol:.2f} m^3)."
+                                )
             except Exception as exc:
                 tile_schema_findings.append(f"Failed parsing z0_residual_tiles.parquet: {exc}")
 

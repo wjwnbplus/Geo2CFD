@@ -425,7 +425,7 @@ def write_canonical_artifact_dir(
             artifact_hashes[fp_art.name] = hashlib.sha256(fp_art.read_bytes()).hexdigest()
 
     manifest: dict[str, Any] = {
-        "schema_version": "0.1.3",
+        "schema_version": "0.1.4",
         "geometry_contract": GEOMETRY_CONTRACT_EMBEDDED_SOLIDS,
         "length_unit": "m",
         "buildings": {

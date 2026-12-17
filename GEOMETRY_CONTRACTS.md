@@ -1,4 +1,4 @@
-# Geometry Contracts (`v0.1.3`)
+# Geometry Contracts (`v0.1.4`)
 
 Geo2CFD is strictly **solver-independent**. Rather than making vague claims of universal "CFD readiness" or "watertight domain" compatibility, every output directory declares an explicit, machine-readable geometry contract in `manifest.json`.
 
@@ -55,7 +55,7 @@ Machine-readable block emitted in `manifest.json`:
   - `0` = `foundation_bottom` (buried below terrain)
   - `1` = `facade` (vertical wall — **NOTE: includes buried wall portions beneath terrain; do NOT use raw `facade` area as exposed above-ground heat-transfer area!**)
   - `2` = `roof` (upward horizontal cap)
-  - `3` = `soffit` (elevated downward cap strictly above terrain, e.g. skybridges/cantilevers; elevated soffits down to `0.5 m` thickness are preserved, while ultra-thin `< 0.5 m` elevated soffits are quarantined in `urban_explicit` rather than grounded into solid walls)
+  - `3` = `soffit` (elevated downward cap strictly above terrain, e.g. skybridges/cantilevers; unified vertical-interval policy in `policies/repair.py` preserves exact elevated slab thickness down to `0.5 m` consistently across OSM, Overture, isolated-prism, and stepped-shell paths, while quarantining ultra-thin `< 0.5 m` elevated soffits in `urban_explicit` rather than grounding them into solid walls)
 - **Named ASCII STL (`geo2cfd export --format ascii-stl`)**: Exports 9-significant-digit (`%.9g`) float32-exact solids split by role. Semantic-role export requires a valid `buildings.roles.uint8` sidecar, rejects unknown role bytes, and verifies exported triangle count conservation (`exported == input`). Individual semantic patches are open surfaces; their union remains closed.
 
 ---

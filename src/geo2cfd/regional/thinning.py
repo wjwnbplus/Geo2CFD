@@ -210,6 +210,33 @@ def macdonald_residual_roughness(
     return z0_bldg_raw, z0_total_raw, d_out
 
 
+def _validate_thinning_config(cfg: RegionalThinningConfig) -> None:
+    """Reject non-finite, boolean, or out-of-range thinning/anchor parameters before any distance math."""
+    def _chk(val: Any, name: str, *, min_val: float | None = None, strictly_pos: bool = False) -> None:
+        if isinstance(val, bool) or not isinstance(val, (int, float, np.number)) or not np.isfinite(float(val)):
+            raise ValueError(f"RegionalThinningConfig.{name} must be a finite number, got {val!r}.")
+        fv = float(val)
+        if strictly_pos and fv <= 0.0:
+            raise ValueError(f"RegionalThinningConfig.{name} must be > 0, got {fv}.")
+        if min_val is not None and fv < min_val:
+            raise ValueError(f"RegionalThinningConfig.{name} must be >= {min_val}, got {fv}.")
+
+    _chk(cfg.perimeter_clearance_m, "perimeter_clearance_m", min_val=0.0)
+    _chk(cfg.coastal_belt_m, "coastal_belt_m", min_val=0.0)
+    _chk(cfg.tile_size_m, "tile_size_m", strictly_pos=True)
+    _chk(cfg.z0_land_background_m, "z0_land_background_m", min_val=0.0)
+    _chk(cfg.z0_water_background_m, "z0_water_background_m", min_val=0.0)
+    if cfg.z0_policy_cap_m is not None:
+        _chk(cfg.z0_policy_cap_m, "z0_policy_cap_m", strictly_pos=True)
+    if cfg.hard_triangle_budget is not None:
+        _chk(cfg.hard_triangle_budget, "hard_triangle_budget", min_val=0.0)
+    _chk(cfg.soft_triangle_target, "soft_triangle_target", min_val=0.0)
+    for idx, anc in enumerate(cfg.anchors):
+        _chk(anc.x_local_m, f"anchors[{idx}].x_local_m")
+        _chk(anc.y_local_m, f"anchors[{idx}].y_local_m")
+        _chk(anc.radius_m, f"anchors[{idx}].radius_m", min_val=0.0)
+
+
 def run_experimental_regional_thinning(
     full_stl_path: pathlib.Path,
     full_roles_path: pathlib.Path,
@@ -223,6 +250,7 @@ def run_experimental_regional_thinning(
 ) -> RegionalThinningResult:
     """Partition full explicit buildings into retained bit-exact STL + removed residual roughness tiles."""
     cfg = config or RegionalThinningConfig()
+    _validate_thinning_config(cfg)
     out_dir = pathlib.Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 

@@ -25,6 +25,7 @@ from scipy.spatial import cKDTree
 
 from geo2cfd.ingest.schema import NormalizedBuildingRecord
 from geo2cfd.ingest.units import FloorHeightModel
+from geo2cfd.policies.repair import normalize_declared_min_height
 from geo2cfd.policies.trust import SourceTrustPolicy
 
 
@@ -425,7 +426,7 @@ def fuse_building_heights(
             assert rec.h_exact_m is not None
             tier = "Tier1_explicit_part" if rec.is_part else "Tier2_explicit_height"
             h_val = float(rec.h_exact_m)
-            mh = float(rec.min_height_m) if (rec.min_height_m > 0.0 and h_val - rec.min_height_m >= 0.5) else 0.0
+            mh = normalize_declared_min_height(rec.min_height_m, h_val)
             detail_prefix = "enriched" if h_origin != rec.source else "explicit"
             prelim[idx] = ResolvedBuildingRecord(
                 record=rec,
@@ -451,7 +452,7 @@ def fuse_building_heights(
                 donor_par_l.append(rec.parent_id or rec.osm_key or rec.src_id)
         elif rec.levels is not None and rec.levels >= 1.0:
             h_val = max(min_height_m, float(rec.levels) * fhm.floor_height_m(rec.func_cls))
-            mh = float(rec.min_height_m) if (rec.min_height_m > 0.0 and h_val - rec.min_height_m >= 0.5) else 0.0
+            mh = normalize_declared_min_height(rec.min_height_m, h_val)
             prelim[idx] = ResolvedBuildingRecord(
                 record=rec,
                 height_m=h_val,
@@ -557,7 +558,7 @@ def fuse_building_heights(
 
         tier_name = f"Tier5_{branch}"
         h_val = max(min_height_m, h_est)
-        mh = float(rec.min_height_m) if (rec.min_height_m > 0.0 and h_val - rec.min_height_m >= 0.5) else 0.0
+        mh = normalize_declared_min_height(rec.min_height_m, h_val)
         r_rec = ResolvedBuildingRecord(
             record=rec,
             height_m=h_val,

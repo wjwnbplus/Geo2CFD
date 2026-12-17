@@ -44,7 +44,11 @@ from geo2cfd.geometry.primitives import (
     verify_shell_topology_internal,
     signed_area_2d,
 )
-from geo2cfd.policies.repair import GeometryRepairPolicy
+from geo2cfd.policies.repair import (
+    GeometryRepairPolicy,
+    enforce_min_interval_thickness,
+    resolve_member_vertical_interval,
+)
 from geo2cfd.policies.trust import SourceTrustPolicy
 from geo2cfd.terrain.surface import TerrainSurface
 
@@ -130,70 +134,46 @@ def extrude_isolated_prism(
     h_m = float(member["height_m"])
     min_h = float(member.get("min_height_m") or 0.0)
     raw_min_h = float(member.get("raw_min_height_m") or min_h)
-    z_top = canon_f32(t_stats.t_ref + h_m)
-    is_elev = False
-    min_thick = float(rp.min_soffit_thickness_m)
-    if min_h > 0.5 and (h_m - min_h) >= min_thick:
-        z_bot_cand = canon_f32(t_stats.t_ref + min_h)
-        if z_bot_cand > t_stats.t_max + 0.5:
-            is_elev = True
-            z_bot = z_bot_cand
-        else:
-            z_bot = canon_f32(t_stats.t_min - rp.embed_target_m)
-            changes.append(
-                GeometryChangeRecord(
-                    group_id=group_id,
-                    operation="elevated_bottom_grounded",
-                    reason="declared_min_height_not_clear_of_terrain",
-                    threshold="z_bot <= t_max + 0.5m",
-                    affected_source_ids=(src_id,),
-                    area_before_m2=float(clean_poly.area),
-                    area_after_m2=float(clean_poly.area),
-                    volume_before_m3=float(clean_poly.area * max(z_top - z_bot_cand, 0.0)),
-                    volume_after_m3=float(clean_poly.area * (z_top - z_bot)),
-                    holes_before=len(holes),
-                    holes_after=len(holes),
-                    elevation_delta_m=float(z_bot - z_bot_cand),
-                    changes_physical_connectivity=True,
-                    original_wkb=clean_poly.wkb,
-                    resulting_wkb=clean_poly.wkb,
-                )
-            )
-    else:
-        decl_mh = max(raw_min_h, min_h)
-        if decl_mh >= 1.5 and (h_m - decl_mh) < min_thick and not rp.allow_thin_soffit_grounding:
-            return SteppedShellResult(
-                ok=False,
-                error=f"thin_elevated_soffit_below_min_thickness(h={h_m:.2f},min_h={decl_mh:.2f},min_thick={min_thick:.2f})",
-            )
-        z_bot = canon_f32(t_stats.t_min - rp.embed_target_m)
-        if raw_min_h > 0.0 or min_h > 0.0:
-            z_bot_decl = canon_f32(t_stats.t_ref + decl_mh)
-            changes.append(
-                GeometryChangeRecord(
-                    group_id=group_id,
-                    operation="min_height_clamped_to_ground",
-                    reason="declared_min_height_below_soffit_clearance_threshold",
-                    threshold=f"min_height_m >= 1.5m and (height_m - min_height_m) >= {min_thick:.2f}m",
-                    affected_source_ids=(src_id,),
-                    area_before_m2=float(clean_poly.area),
-                    area_after_m2=float(clean_poly.area),
-                    volume_before_m3=float(clean_poly.area * max(z_top - z_bot_decl, 0.0)),
-                    volume_after_m3=float(clean_poly.area * (z_top - z_bot)),
-                    holes_before=len(holes),
-                    holes_after=len(holes),
-                    elevation_delta_m=float(z_bot - z_bot_decl),
-                    changes_physical_connectivity=True,
-                    original_wkb=clean_poly.wkb,
-                    resulting_wkb=clean_poly.wkb,
-                )
-            )
+    iv_dec = resolve_member_vertical_interval(
+        h_m,
+        min_h,
+        raw_min_h,
+        t_ref=t_stats.t_ref,
+        t_min=t_stats.t_min,
+        t_max=t_stats.t_max,
+        policy=rp,
+    )
+    if not iv_dec.ok:
+        return SteppedShellResult(ok=False, error=iv_dec.error or "invalid_vertical_interval")
 
-    if is_elev:
-        if z_top < z_bot + min_thick:
-            z_top = canon_f32(z_bot + min_thick)
-    elif z_top < z_bot + 1.5:
-        z_top = canon_f32(z_bot + max(2.0, h_m))
+    is_elev = iv_dec.is_elevated
+    z_bot = canon_f32(iv_dec.z_bot)
+    z_top = canon_f32(
+        enforce_min_interval_thickness(
+            z_bot, canon_f32(iv_dec.z_top), is_elevated=is_elev, policy=rp, fallback_height_m=h_m
+        )
+    )
+    if iv_dec.clamp_operation is not None and iv_dec.declared_z_bot is not None:
+        z_bot_decl = canon_f32(iv_dec.declared_z_bot)
+        changes.append(
+            GeometryChangeRecord(
+                group_id=group_id,
+                operation=iv_dec.clamp_operation,
+                reason=iv_dec.clamp_reason or "vertical_interval_clamped",
+                threshold=iv_dec.clamp_threshold,
+                affected_source_ids=(src_id,),
+                area_before_m2=float(clean_poly.area),
+                area_after_m2=float(clean_poly.area),
+                volume_before_m3=float(clean_poly.area * max(z_top - z_bot_decl, 0.0)),
+                volume_after_m3=float(clean_poly.area * (z_top - z_bot)),
+                holes_before=len(holes),
+                holes_after=len(holes),
+                elevation_delta_m=float(z_bot - z_bot_decl),
+                changes_physical_connectivity=True,
+                original_wkb=clean_poly.wkb,
+                resulting_wkb=clean_poly.wkb,
+            )
+        )
     h_span = float(z_top) - float(z_bot)
 
     if n_dropped_holes > 0 or simplified:
@@ -518,70 +498,50 @@ def _build_stepped_shell_attempt(
         min_h = float(m.get("min_height_m") or 0.0)
         raw_min_h = float(m.get("raw_min_height_m") or min_h)
         h_m = float(m["height_m"])
-        z_top = canon_f32(z_ref + h_m)
-        min_thick = float(repair_policy.min_soffit_thickness_m)
-        if min_h > 0.5 and (h_m - min_h) >= min_thick:
-            z_bot_cand = canon_f32(z_ref + min_h)
-            if z_bot_cand > st_m.t_max + 0.5:
-                is_elev, z_bot = True, z_bot_cand
-            else:
-                is_elev = False
-                z_bot = group_z_bot if use_unified_bot else canon_f32(st_m.t_min - repair_policy.embed_target_m)
-                changes.append(
-                    GeometryChangeRecord(
-                        group_id=group_id,
-                        operation="elevated_bottom_grounded",
-                        reason="declared_min_height_intersects_or_too_close_to_terrain",
-                        threshold="z_bot <= t_max + 0.5m",
-                        affected_source_ids=(str(m.get("src_id", "")),),
-                        area_before_m2=float(p.area),
-                        area_after_m2=float(p.area),
-                        volume_before_m3=float(p.area * max(z_top - z_bot_cand, 0.0)),
-                        volume_after_m3=float(p.area * (z_top - z_bot)),
-                        holes_before=len(p.interiors),
-                        holes_after=len(p.interiors),
-                        elevation_delta_m=float(z_bot - z_bot_cand),
-                        changes_physical_connectivity=True,
-                        original_wkb=p.wkb,
-                        resulting_wkb=p.wkb,
-                    )
+        iv_dec = resolve_member_vertical_interval(
+            h_m,
+            min_h,
+            raw_min_h,
+            t_ref=z_ref,
+            t_min=st_m.t_min,
+            t_max=st_m.t_max,
+            policy=repair_policy,
+            grounded_z_bot_override=group_z_bot if use_unified_bot else None,
+        )
+        if not iv_dec.ok:
+            return SteppedShellResult(
+                ok=False,
+                error=iv_dec.error or "invalid_vertical_interval",
+                geometry_changes=changes,
+            )
+        is_elev = iv_dec.is_elevated
+        z_bot = canon_f32(iv_dec.z_bot)
+        z_top = canon_f32(
+            enforce_min_interval_thickness(
+                z_bot, canon_f32(iv_dec.z_top), is_elevated=is_elev, policy=repair_policy, fallback_height_m=h_m
+            )
+        )
+        if iv_dec.clamp_operation is not None and iv_dec.declared_z_bot is not None:
+            z_bot_decl = canon_f32(iv_dec.declared_z_bot)
+            changes.append(
+                GeometryChangeRecord(
+                    group_id=group_id,
+                    operation=iv_dec.clamp_operation,
+                    reason=iv_dec.clamp_reason or "vertical_interval_clamped",
+                    threshold=iv_dec.clamp_threshold,
+                    affected_source_ids=(str(m.get("src_id", "")),),
+                    area_before_m2=float(p.area),
+                    area_after_m2=float(p.area),
+                    volume_before_m3=float(p.area * max(z_top - z_bot_decl, 0.0)),
+                    volume_after_m3=float(p.area * (z_top - z_bot)),
+                    holes_before=len(p.interiors),
+                    holes_after=len(p.interiors),
+                    elevation_delta_m=float(z_bot - z_bot_decl),
+                    changes_physical_connectivity=True,
+                    original_wkb=p.wkb,
+                    resulting_wkb=p.wkb,
                 )
-        else:
-            decl_mh = max(raw_min_h, min_h)
-            if decl_mh >= 1.5 and (h_m - decl_mh) < min_thick and not repair_policy.allow_thin_soffit_grounding:
-                return SteppedShellResult(
-                    ok=False,
-                    error=f"thin_elevated_soffit_below_min_thickness(h={h_m:.2f},min_h={decl_mh:.2f},min_thick={min_thick:.2f})",
-                    geometry_changes=changes,
-                )
-            is_elev = False
-            z_bot = group_z_bot if use_unified_bot else canon_f32(st_m.t_min - repair_policy.embed_target_m)
-            if raw_min_h > 0.0 or min_h > 0.0:
-                z_bot_decl = canon_f32(z_ref + decl_mh)
-                changes.append(
-                    GeometryChangeRecord(
-                        group_id=group_id,
-                        operation="min_height_clamped_to_ground",
-                        reason="declared_min_height_below_soffit_clearance_threshold",
-                        threshold=f"min_height_m >= 1.5m and (height_m - min_height_m) >= {min_thick:.2f}m",
-                        affected_source_ids=(str(m.get("src_id", "")),),
-                        area_before_m2=float(p.area),
-                        area_after_m2=float(p.area),
-                        volume_before_m3=float(p.area * max(z_top - z_bot_decl, 0.0)),
-                        volume_after_m3=float(p.area * (z_top - z_bot)),
-                        holes_before=len(p.interiors),
-                        holes_after=len(p.interiors),
-                        elevation_delta_m=float(z_bot - z_bot_decl),
-                        changes_physical_connectivity=True,
-                        original_wkb=p.wkb,
-                        resulting_wkb=p.wkb,
-                    )
-                )
-        if is_elev:
-            if z_top < z_bot + min_thick:
-                z_top = canon_f32(z_bot + min_thick)
-        elif z_top < z_bot + 1.5:
-            z_top = canon_f32(z_bot + max(2.0, h_m))
+            )
         member_intervals.append((z_bot, z_top, is_elev, st_m.t_min, st_m.t_max))
 
     # Role-segregated non-transitive Z-level clustering
@@ -596,9 +556,7 @@ def _build_stepped_shell_attempt(
         zt2 = roof_map.get(canon_f32(zt), zt)
         if not is_elev and zb2 > tmin_m - min_embed_guard:
             zb2 = canon_f32(min(zb, tmin_m - repair_policy.embed_target_m))
-        min_req_span = float(repair_policy.min_soffit_thickness_m) if is_elev else 1.5
-        if zt2 < zb2 + min_req_span:
-            zt2 = canon_f32(zb2 + min_req_span)
+        zt2 = canon_f32(enforce_min_interval_thickness(zb2, zt2, is_elevated=is_elev, policy=repair_policy))
         snapped_m_ivs.append((zb2, zt2, is_elev, tmin_m, tmax_m))
     member_intervals = snapped_m_ivs
 
@@ -665,7 +623,7 @@ def _build_stepped_shell_attempt(
                 if zb > f_stats.t_min - min_embed_guard:
                     zb = min(zb, canon_f32(f_stats.t_min - repair_policy.embed_target_m))
             else:
-                if zb <= f_stats.t_max + 0.25:
+                if zb <= f_stats.t_max + repair_policy.atomic_soffit_clearance_m:
                     zb_old = zb
                     zb = min(group_z_bot, canon_f32(f_stats.t_min - repair_policy.embed_target_m))
                     changes.append(
@@ -673,7 +631,7 @@ def _build_stepped_shell_attempt(
                             group_id=group_id,
                             operation="elevated_bottom_grounded",
                             reason="atomic_face_soffit_too_close_to_terrain",
-                            threshold="z_bot <= f_tmax + 0.25m",
+                            threshold=f"z_bot <= f_tmax + {repair_policy.atomic_soffit_clearance_m:.2f}m",
                             affected_source_ids=win_src_ids,
                             area_before_m2=float(f.area),
                             area_after_m2=float(f.area),
@@ -719,8 +677,7 @@ def _build_stepped_shell_attempt(
             t2 = roof_f_map.get(canon_f32(t), t)
             if (not is_sof) and b2 > f_tmin - min_embed_guard:
                 b2 = canon_f32(min(b, f_tmin - repair_policy.embed_target_m))
-            if t2 < b2 + 1.5:
-                t2 = canon_f32(b2 + 1.5)
+            t2 = canon_f32(enforce_min_interval_thickness(b2, t2, is_elevated=is_sof, policy=repair_policy))
             new_ivs.append((b2, t2))
         face_intervals[idx_f] = merge_intervals_1d(new_ivs)
 

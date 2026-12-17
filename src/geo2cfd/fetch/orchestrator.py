@@ -6,7 +6,7 @@ from typing import Any
 
 from geo2cfd.config import ProjectConfig
 from geo2cfd.fetch.copernicus import fetch_copernicus_glo30_dsm
-from geo2cfd.fetch.lockfile import LockInputEntry, write_lockfile
+from geo2cfd.fetch.lockfile import LockInputEntry, make_local_lock_entry, write_lockfile
 from geo2cfd.fetch.overpass import DEFAULT_ENDPOINTS, fetch_overpass_buildings
 from geo2cfd.fetch.overture import discover_overture_stac_assets, extract_overture_parquet_subset
 
@@ -69,5 +69,42 @@ def fetch_project_inputs(
     if cfg.fetch.copernicus_dsm_enabled:
         _, cop_entry = fetch_copernicus_glo30_dsm(*aoi, cache_dir)
         entries["terrain"] = cop_entry
+
+    # Pin all explicit local inputs declared in project.yaml so hybrid remote + local workflows
+    # (e.g. remote Overpass OSM + local bare-earth DTM + local water GeoJSON) work seamlessly with
+    # `geo2cfd build --offline` without manual lockfile editing.
+    local_explicit_specs: tuple[tuple[str, str | None, str], ...] = (
+        ("osm", cfg.inputs.osm_json, "Local OSM JSON"),
+        ("overture_buildings", cfg.inputs.overture_buildings, "Local Overture Buildings GeoParquet"),
+        ("overture_parts", cfg.inputs.overture_parts, "Local Overture Building Parts GeoParquet"),
+        ("terrain", cfg.terrain.path, f"Local Terrain Raster ({cfg.terrain.mode.value})"),
+        ("water_polygons", cfg.terrain.water_polygons_geojson, "Local Water Polygons GeoJSON"),
+    )
+    lock_dir = lock_path.parent.resolve()
+    for key, raw_path, label in local_explicit_specs:
+        if not raw_path:
+            continue
+        resolved = cfg.resolve_path(raw_path)
+        if resolved is None or not resolved.exists() or not resolved.is_file():
+            raise FileNotFoundError(f"Configured local input '{key}' not found: {resolved}")
+        if key in entries:
+            existing_p = pathlib.Path(entries[key].path)
+            if not existing_p.is_absolute():
+                existing_p = (lock_dir / existing_p).resolve()
+            else:
+                existing_p = existing_p.resolve()
+            if existing_p != resolved.resolve():
+                raise ValueError(
+                    f"Configuration conflict during fetch for '{key}': remote fetch wrote {existing_p}, "
+                    f"while project.yaml explicitly specifies a different local path {resolved.resolve()}."
+                )
+            continue
+        entries[key] = make_local_lock_entry(
+            key,
+            resolved,
+            lock_dir=lock_dir,
+            aoi_lonlat=aoi,
+            dataset=label,
+        )
 
     return write_lockfile(lock_path, project_name=cfg.name, aoi_lonlat=aoi, inputs=entries)

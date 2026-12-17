@@ -29,6 +29,7 @@ from geo2cfd.contracts.domain import DomainSpec
 from geo2cfd.geometry.primitives import extract_polygons
 from geo2cfd.ingest.schema import NormalizedBuildingRecord, classify_underground_osm
 from geo2cfd.ingest.units import FloorHeightModel, classify_function, parse_height_m, parse_numeric_scalar
+from geo2cfd.policies.repair import normalize_declared_min_height
 
 
 @dataclass
@@ -38,6 +39,7 @@ class OSMParseResult:
     tombstones: list[NormalizedBuildingRecord] = field(default_factory=list)
     uncertain: list[NormalizedBuildingRecord] = field(default_factory=list)
     incomplete_relations: list[dict[str, Any]] = field(default_factory=list)
+    dropped_records: list[dict[str, Any]] = field(default_factory=list)
     stats: dict[str, int] = field(default_factory=dict)
 
 
@@ -140,6 +142,7 @@ def _rings_to_projected_polygons(
     origin_n: float,
     min_area_m2: float,
     unit_to_m: float = 1.0,
+    dropped_inner_counter: list[int] | None = None,
 ) -> list[Polygon]:
     """Project stitched lon/lat rings to local metric coords and assign holes to containing shells."""
     def _proj_ring(ring_ll: list[tuple[float, float]]) -> Polygon | None:
@@ -162,7 +165,13 @@ def _rings_to_projected_polygons(
     outers = [p for r in outer_rings_ll if (p := _proj_ring(r)) is not None]
     if not outers:
         return []
-    inners = [p for r in inner_rings_ll if (p := _proj_ring(r)) is not None]
+    inners: list[Polygon] = []
+    for r in inner_rings_ll:
+        p = _proj_ring(r)
+        if p is not None:
+            inners.append(p)
+        elif dropped_inner_counter is not None:
+            dropped_inner_counter[0] += 1
     if not inners:
         return outers
 
@@ -325,6 +334,7 @@ def parse_osm_object_graph(
     # 3. Geometry builder for any Way or Multipolygon Relation (with strict relation member auditing)
     geom_cache: dict[tuple[str, int], list[Polygon]] = {}
     multipolygon_defects: dict[int, dict[str, Any]] = {}
+    dropped_inner_counter = [0]
     req_ext = domain_spec.requested_aoi_local
     req_aoi_poly = Polygon(
         [(req_ext.xmin, req_ext.ymin), (req_ext.xmax, req_ext.ymin), (req_ext.xmax, req_ext.ymax), (req_ext.xmin, req_ext.ymax)]
@@ -419,6 +429,7 @@ def parse_osm_object_graph(
                 origin_n,
                 min_area_m2=1e-4,
                 unit_to_m=unit_to_m,
+                dropped_inner_counter=dropped_inner_counter,
             )
             geom_cache[key] = polys
             return [p for p in polys if p.area >= min_area]
@@ -507,6 +518,8 @@ def parse_osm_object_graph(
     outlines_superseded_by_rel_parts = 0
     mp_outer_ways_superseded = 0
     incomplete_rel_fallbacks = 0
+    dropped_malformed_ways = 0
+    dropped_below_min_area = 0
     deferred_outlines: list[tuple[tuple[str, int], str, list[NormalizedBuildingRecord]]] = []
 
     for (etype, eid), el in sorted(by_key.items()):
@@ -581,6 +594,19 @@ def parse_osm_object_graph(
         min_a = min_part_area_m2 if is_part else min_bldg_area_m2
         polys = _reconstruct_polygons(etype, eid, min_area=min_a)
         if not polys:
+            cached = geom_cache.get((etype, eid)) or []
+            if cached:
+                dropped_below_min_area += 1
+            elif etype == "way":
+                dropped_malformed_ways += 1
+                if len(res.dropped_records) < 200:
+                    res.dropped_records.append(
+                        {
+                            "osm_key": f"way/{eid}",
+                            "is_part": is_part,
+                            "reason": "missing_nodes_or_open_way",
+                        }
+                    )
             continue
 
         ug_state, ug_reason = classify_underground_osm(tags, is_part=is_part)
@@ -611,14 +637,10 @@ def parse_osm_object_graph(
             min_lv_q = parse_numeric_scalar(tags.get("building:min_level"))
             if min_lv_q.value is not None and min_lv_q.value >= 1.0:
                 raw_mh = float(min_lv_q.value) * fhm.floor_height_m(func_cls)
-        mh = raw_mh if raw_mh >= 1.5 else 0.0
-
-        # Guard: min_height must be strictly below top height (allow thin elevated soffits down to 0.5 m)
         h_ref_est = h_exact if h_exact is not None else (
             levels * fhm.floor_height_m(func_cls) if levels is not None else None
         )
-        if mh > 0.0 and h_ref_est is not None and (h_ref_est - mh) < 0.5:
-            mh = 0.0
+        mh = normalize_declared_min_height(raw_mh, h_ref_est)
 
         osm_key = f"{etype}/{eid}"
         src_label = part_source_name if is_part else source_name
@@ -694,7 +716,7 @@ def parse_osm_object_graph(
     for spec in building_rel_specs:
         rel_parts = spec["parts"]
         rel_outlines = spec["outlines"]
-        if not rel_parts:
+        if not rel_parts and not rel_outlines:
             continue
         missing_part_refs: list[str] = []
         missing_outline_refs: list[str] = []
@@ -729,8 +751,10 @@ def parse_osm_object_graph(
                     if has_def_outline
                     else "incomplete_parts_no_outline"
                 )
-            else:
+            elif rel_parts:
                 decision = "missing_outline_parts_kept"
+            else:
+                decision = "missing_outline_no_parts"
             res.incomplete_relations.append(
                 {
                     "relation_id": spec["relation_id"],
@@ -775,6 +799,9 @@ def parse_osm_object_graph(
         "incomplete_building_relations_fallback_to_outline": incomplete_rel_fallbacks,
         "incomplete_relations_total": len(res.incomplete_relations),
         "incomplete_relations_in_domain": n_inc_in_domain,
+        "dropped_malformed_ways": dropped_malformed_ways,
+        "dropped_below_min_area": dropped_below_min_area,
+        "multipolygon_degenerate_inner_rings": int(dropped_inner_counter[0]),
         "buildings_kept": len(res.buildings),
         "parts_kept": len(res.parts),
         "tombstones": len(res.tombstones),

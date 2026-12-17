@@ -281,6 +281,17 @@ class ProjectConfig:
         if not (-180.0 <= lon_min <= 180.0 and -180.0 <= lon_max <= 180.0 and -90.0 <= lat_min <= 90.0 and -90.0 <= lat_max <= 90.0):
             raise ConfigValidationError(f"AOI lon/lat out of valid WGS84 bounds: ({lon_min}, {lat_min}, {lon_max}, {lat_max}).")
 
+        exp_en_pair: tuple[float, float] | None = None
+        if exp_en is not None:
+            if not isinstance(exp_en, (list, tuple)) or len(exp_en) != 2:
+                raise ConfigValidationError(
+                    f"coordinates.explicit_origin_en must be a 2-element [easting, northing] list, got {exp_en!r}."
+                )
+            exp_en_pair = (
+                _check_finite_num(exp_en[0], "coordinates.explicit_origin_en[0]"),
+                _check_finite_num(exp_en[1], "coordinates.explicit_origin_en[1]"),
+            )
+
         aoi_cfg = AOIConfig(
             lon_min=lon_min,
             lat_min=lat_min,
@@ -289,10 +300,7 @@ class ProjectConfig:
             acquisition_halo_m=_check_finite_num(aoi_raw.get("acquisition_halo_m", 250.0), "aoi.acquisition_halo_m", min_val=0.0),
             horizontal_crs=str(coords_raw.get("horizontal_crs", aoi_raw.get("horizontal_crs", "auto"))),
             origin_policy=OriginPolicy(origin_raw),
-            explicit_origin_en=(
-                _check_finite_num(exp_en[0], "coordinates.explicit_origin_en[0]"),
-                _check_finite_num(exp_en[1], "coordinates.explicit_origin_en[1]"),
-            ) if exp_en else None,
+            explicit_origin_en=exp_en_pair,
             vertical_offset_m=_check_finite_num(coords_raw.get("vertical_offset_m", 0.0), "coordinates.vertical_offset_m"),
             boundary_clip_policy=_check_enum(
                 str(aoi_raw.get("boundary_clip_policy", "preserve_intersecting_groups")),
@@ -419,9 +427,11 @@ class ProjectConfig:
             reg_anchors.append(
                 RegionalAnchorConfig(
                     name=str(anc["name"]),
-                    x_local_m=float(anc["x_local_m"]),
-                    y_local_m=float(anc["y_local_m"]),
-                    radius_m=float(anc["radius_m"]),
+                    x_local_m=_check_finite_num(anc["x_local_m"], f"regional_experimental.anchors[{idx}].x_local_m"),
+                    y_local_m=_check_finite_num(anc["y_local_m"], f"regional_experimental.anchors[{idx}].y_local_m"),
+                    radius_m=_check_finite_num(
+                        anc["radius_m"], f"regional_experimental.anchors[{idx}].radius_m", min_val=0.0
+                    ),
                 )
             )
         reg_cfg = RegionalExperimentalConfig(

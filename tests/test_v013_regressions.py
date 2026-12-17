@@ -21,7 +21,7 @@ from geo2cfd.constants import CANONICAL_FILES, OUTPUT_DIR_MARKER, ROLE_SOFFIT
 from geo2cfd.contracts.audit import VerificationLevel, VerificationStatus
 from geo2cfd.fetch.overture import discover_overture_stac_assets
 from geo2cfd.geometry.primitives import prepare_clean_polygon
-from geo2cfd.pipeline import LockfileVerificationError, OutputDirectorySafetyError, build_project
+from geo2cfd.pipeline import EmptyBuildError, LockfileVerificationError, OutputDirectorySafetyError, build_project
 from geo2cfd.policies.repair import GeometryRepairPolicy
 from geo2cfd.verify.runner import verify_artifact_directory
 from geo2cfd.verify.stl import read_binary_stl
@@ -218,6 +218,14 @@ def test_p1_05_thin_elevated_skybridge_not_silently_grounded(tmp_path: pathlib.P
     assert vol_thin < vol_ref
     roles = np.frombuffer((r_thin.output_dir / "buildings.roles.uint8").read_bytes(), dtype=np.uint8)
     assert int(np.sum(roles == ROLE_SOFFIT)) > 0
+    # Verify exact 1.0 m thickness on skybridge (z_soffit=15.0, z_top=16.0) without silent thickening
+    from geo2cfd.verify.stl import read_binary_stl
+    stl_thin = read_binary_stl(r_thin.output_dir / "buildings.stl")
+    try:
+        soffit_z = stl_thin.records["vertices"][roles == ROLE_SOFFIT, :, 2]
+        assert np.allclose(soffit_z, 15.0, atol=1e-3)
+    finally:
+        stl_thin.close()
 
     # 0.2 m ultra-thin skybridge (< 0.5 m) is quarantined in urban_explicit instead of grounded into a 16 m wall
     p_ultra = tmp_path / "thin_02m"
@@ -229,7 +237,9 @@ def test_p1_05_thin_elevated_skybridge_not_silently_grounded(tmp_path: pathlib.P
             el["tags"]["min_height"] = "15.8"
     osm_u.write_text(json.dumps(du, indent=2) + "\n", encoding="utf-8")
     _pin_in_lock(p_ultra, "osm", "synthetic_osm.json")
-    r_ultra = build_project(ProjectConfig.from_yaml(yp_ultra), offline=True)
+    with pytest.raises(EmptyBuildError):
+        build_project(ProjectConfig.from_yaml(yp_ultra), offline=True)
+    r_ultra = build_project(ProjectConfig.from_yaml(yp_ultra), offline=True, allow_empty_build=True)
     assert r_ultra.groups_quarantined >= 1
 
 
