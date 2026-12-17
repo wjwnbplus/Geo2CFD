@@ -41,19 +41,39 @@ def _iso_camera_basis(elev_deg: float = 30.0, azim_deg: float = -52.0) -> tuple[
     return right, up, view_dir
 
 
+def _build_terrain_height_grid(t_verts: np.ndarray) -> tuple[float, float, float, float, np.ndarray]:
+    """Reconstruct exact south-up regular grid (x0, dx, y0, dy, z_grid) from terrain.stl vertices."""
+    pts = t_verts.reshape(-1, 3)
+    xs = np.unique(np.round(pts[:, 0], 4))
+    ys = np.unique(np.round(pts[:, 1], 4))
+    z_grid = np.full((len(ys), len(xs)), float(pts[:, 2].min()), dtype=np.float64)
+    ix = np.searchsorted(xs, np.round(pts[:, 0], 4))
+    iy = np.searchsorted(ys, np.round(pts[:, 1], 4))
+    valid = (ix < len(xs)) & (iy < len(ys))
+    z_grid[iy[valid], ix[valid]] = pts[valid, 2]
+    x0 = float(xs[0])
+    y0 = float(ys[0])
+    dx = float((xs[-1] - xs[0]) / max(len(xs) - 1, 1)) if len(xs) > 1 else 1.0
+    dy = float((ys[-1] - ys[0]) / max(len(ys) - 1, 1)) if len(ys) > 1 else 1.0
+    return x0, dx, y0, dy, np.ascontiguousarray(z_grid, dtype=np.float64)
+
+
 def _rasterize_triangles_zbuffer(
     sx: np.ndarray,
     sy: np.ndarray,
     sz: np.ndarray,
+    world_xyz: np.ndarray,
+    is_building: np.ndarray,
     v_rgb: np.ndarray,
     width: int,
     height: int,
     bg_rgb: tuple[float, float, float],
+    terr_grid_params: tuple[float, float, float, float, np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Exact per-pixel Z-buffer orthographic triangle rasterizer with Gouraud per-vertex color interpolation.
+    """Exact per-pixel Z-buffer orthographic triangle rasterizer with Gouraud interpolation and above-terrain clipping.
 
-    Draws 100% of triangles (zero truncation) and smoothly interpolates height-shaded colors across
-    vertical facade diagonals instead of flat-shading triangle centroids.
+    Draws 100% of triangles (zero truncation), interpolates height-shaded colors across vertical
+    facade diagonals, and clips buried building foundation pixels strictly below ``terrain.stl``.
     """
     img = np.empty((height, width, 3), dtype=np.float32)
     img[:, :, 0] = bg_rgb[0]
@@ -64,25 +84,64 @@ def _rasterize_triangles_zbuffer(
     sx64 = np.ascontiguousarray(sx, dtype=np.float64)
     sy64 = np.ascontiguousarray(sy, dtype=np.float64)
     sz64 = np.ascontiguousarray(sz, dtype=np.float64)
+    wxyz64 = np.ascontiguousarray(world_xyz, dtype=np.float64)
+    is_b = np.ascontiguousarray(is_building, dtype=np.uint8)
     rgb32 = np.ascontiguousarray(v_rgb, dtype=np.float32)  # (N, 3, 3) per-vertex RGB
+    tx0, tdx, ty0, tdy, tz_grid = terr_grid_params
+    t_ny, t_nx = tz_grid.shape
 
     try:
         from numba import njit  # type: ignore
 
         @njit(cache=True)
-        def _jit_raster_gouraud(sx_a, sy_a, sz_a, rgb_a, out_img, out_z, w, h):
+        def _eval_terr_z(wx, wy, x0, dx, y0, dy, zg, nx, ny):
+            fx = (wx - x0) / dx
+            fy = (wy - y0) / dy
+            if fx < 0.0:
+                fx = 0.0
+            elif fx > nx - 1:
+                fx = float(nx - 1)
+            if fy < 0.0:
+                fy = 0.0
+            elif fy > ny - 1:
+                fy = float(ny - 1)
+            ix = int(np.floor(fx))
+            iy = int(np.floor(fy))
+            if ix >= nx - 1:
+                ix = nx - 2
+            if iy >= ny - 1:
+                iy = ny - 2
+            if ix < 0:
+                ix = 0
+            if iy < 0:
+                iy = 0
+            u = fx - ix
+            v = fy - iy
+            z00 = zg[iy, ix]
+            z10 = zg[iy, ix + 1]
+            z01 = zg[iy + 1, ix]
+            z11 = zg[iy + 1, ix + 1]
+            # Exact main-diagonal triangle interpolation matching TerrainSurface
+            if u >= v:
+                return z00 + u * (z10 - z00) + v * (z11 - z10)
+            return z00 + u * (z11 - z01) + v * (z01 - z00)
+
+        @njit(cache=True)
+        def _jit_raster_gouraud(
+            sx_a, sy_a, sz_a, wxyz_a, is_b_a, rgb_a, out_img, out_z, w, h, x0, dx, y0, dy, zg, nx, ny
+        ):
             n_t = sx_a.shape[0]
             for i in range(n_t):
-                x0, x1, x2 = sx_a[i, 0], sx_a[i, 1], sx_a[i, 2]
-                y0, y1, y2 = sy_a[i, 0], sy_a[i, 1], sy_a[i, 2]
-                area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+                x0s, x1s, x2s = sx_a[i, 0], sx_a[i, 1], sx_a[i, 2]
+                y0s, y1s, y2s = sy_a[i, 0], sy_a[i, 1], sy_a[i, 2]
+                area = (x1s - x0s) * (y2s - y0s) - (y1s - y0s) * (x2s - x0s)
                 if abs(area) < 1e-9:
                     continue
                 inv_a = 1.0 / area
-                min_x = int(np.floor(min(x0, min(x1, x2))))
-                max_x = int(np.ceil(max(x0, max(x1, x2))))
-                min_y = int(np.floor(min(y0, min(y1, y2))))
-                max_y = int(np.ceil(max(y0, max(y1, y2))))
+                min_x = int(np.floor(min(x0s, min(x1s, x2s))))
+                max_x = int(np.ceil(max(x0s, max(x1s, x2s))))
+                min_y = int(np.floor(min(y0s, min(y1s, y2s))))
+                max_y = int(np.ceil(max(y0s, max(y1s, y2s))))
                 if max_x < 0 or min_x >= w or max_y < 0 or min_y >= h:
                     continue
                 if min_x < 0:
@@ -94,6 +153,10 @@ def _rasterize_triangles_zbuffer(
                 if max_y >= h:
                     max_y = h - 1
                 z0, z1, z2 = sz_a[i, 0], sz_a[i, 1], sz_a[i, 2]
+                wx0, wy0, wz0 = wxyz_a[i, 0, 0], wxyz_a[i, 0, 1], wxyz_a[i, 0, 2]
+                wx1, wy1, wz1 = wxyz_a[i, 1, 0], wxyz_a[i, 1, 1], wxyz_a[i, 1, 2]
+                wx2, wy2, wz2 = wxyz_a[i, 2, 0], wxyz_a[i, 2, 1], wxyz_a[i, 2, 2]
+                clip_terr = is_b_a[i] == 1
                 r0, g0, b0 = rgb_a[i, 0, 0], rgb_a[i, 0, 1], rgb_a[i, 0, 2]
                 r1, g1, b1 = rgb_a[i, 1, 0], rgb_a[i, 1, 1], rgb_a[i, 1, 2]
                 r2, g2, b2 = rgb_a[i, 2, 0], rgb_a[i, 2, 1], rgb_a[i, 2, 2]
@@ -101,10 +164,17 @@ def _rasterize_triangles_zbuffer(
                     cy = py + 0.5
                     for px in range(min_x, max_x + 1):
                         cx = px + 0.5
-                        w0 = ((x1 - cx) * (y2 - cy) - (y1 - cy) * (x2 - cx)) * inv_a
-                        w1 = ((x2 - cx) * (y0 - cy) - (y2 - cy) * (x0 - cx)) * inv_a
+                        w0 = ((x1s - cx) * (y2s - cy) - (y1s - cy) * (x2s - cx)) * inv_a
+                        w1 = ((x2s - cx) * (y0s - cy) - (y2s - cy) * (x0s - cx)) * inv_a
                         w2 = 1.0 - w0 - w1
                         if w0 >= -1e-6 and w1 >= -1e-6 and w2 >= -1e-6:
+                            if clip_terr:
+                                wz = w0 * wz0 + w1 * wz1 + w2 * wz2
+                                wx = w0 * wx0 + w1 * wx1 + w2 * wx2
+                                wy = w0 * wy0 + w1 * wy1 + w2 * wy2
+                                zt = _eval_terr_z(wx, wy, x0, dx, y0, dy, zg, nx, ny)
+                                if wz < zt - 0.02:
+                                    continue
                             zv = np.float32(w0 * z0 + w1 * z1 + w2 * z2)
                             if zv > out_z[py, px]:
                                 out_z[py, px] = zv
@@ -112,33 +182,53 @@ def _rasterize_triangles_zbuffer(
                                 out_img[py, px, 1] = np.float32(w0 * g0 + w1 * g1 + w2 * g2)
                                 out_img[py, px, 2] = np.float32(w0 * b0 + w1 * b1 + w2 * b2)
 
-        _jit_raster_gouraud(sx64, sy64, sz64, rgb32, img, zbuf, width, height)
+        _jit_raster_gouraud(
+            sx64, sy64, sz64, wxyz64, is_b, rgb32, img, zbuf, width, height, tx0, tdx, ty0, tdy, tz_grid, t_nx, t_ny
+        )
         return img, zbuf
     except Exception:
         pass
 
-    # Pure-NumPy fallback (exact per-pixel Z-buffer with per-vertex color interpolation)
-    x0, x1, x2 = sx64[:, 0], sx64[:, 1], sx64[:, 2]
-    y0, y1, y2 = sy64[:, 0], sy64[:, 1], sy64[:, 2]
+    # Pure-NumPy fallback (exact per-pixel Z-buffer with above-terrain clipping)
+    x0s, x1s, x2s = sx64[:, 0], sx64[:, 1], sx64[:, 2]
+    y0s, y1s, y2s = sy64[:, 0], sy64[:, 1], sy64[:, 2]
     z0, z1, z2 = sz64[:, 0], sz64[:, 1], sz64[:, 2]
-    areas = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    areas = (x1s - x0s) * (y2s - y0s) - (y1s - y0s) * (x2s - x0s)
     valid_ids = np.nonzero(np.abs(areas) >= 1e-9)[0]
     for i in valid_ids:
         inv_a = 1.0 / areas[i]
-        ix0 = max(0, int(np.floor(min(x0[i], x1[i], x2[i]))))
-        ix1 = min(width - 1, int(np.ceil(max(x0[i], x1[i], x2[i]))))
-        iy0 = max(0, int(np.floor(min(y0[i], y1[i], y2[i]))))
-        iy1 = min(height - 1, int(np.ceil(max(y0[i], y1[i], y2[i]))))
+        ix0 = max(0, int(np.floor(min(x0s[i], x1s[i], x2s[i]))))
+        ix1 = min(width - 1, int(np.ceil(max(x0s[i], x1s[i], x2s[i]))))
+        iy0 = max(0, int(np.floor(min(y0s[i], y1s[i], y2s[i]))))
+        iy1 = min(height - 1, int(np.ceil(max(y0s[i], y1s[i], y2s[i]))))
         if ix1 < ix0 or iy1 < iy0:
             continue
         xs = np.arange(ix0, ix1 + 1, dtype=np.float64)[None, :] + 0.5
         ys = np.arange(iy0, iy1 + 1, dtype=np.float64)[:, None] + 0.5
-        w0 = ((x1[i] - xs) * (y2[i] - ys) - (y1[i] - ys) * (x2[i] - xs)) * inv_a
-        w1 = ((x2[i] - xs) * (y0[i] - ys) - (y2[i] - ys) * (x0[i] - xs)) * inv_a
+        w0 = ((x1s[i] - xs) * (y2s[i] - ys) - (y1s[i] - ys) * (x2s[i] - xs)) * inv_a
+        w1 = ((x2s[i] - xs) * (y0s[i] - ys) - (y2s[i] - ys) * (x0s[i] - xs)) * inv_a
         w2 = 1.0 - w0 - w1
         inside = (w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6)
         if not np.any(inside):
             continue
+        if is_b[i] == 1:
+            wx = w0 * wxyz64[i, 0, 0] + w1 * wxyz64[i, 1, 0] + w2 * wxyz64[i, 2, 0]
+            wy = w0 * wxyz64[i, 0, 1] + w1 * wxyz64[i, 1, 1] + w2 * wxyz64[i, 2, 1]
+            wz = w0 * wxyz64[i, 0, 2] + w1 * wxyz64[i, 1, 2] + w2 * wxyz64[i, 2, 2]
+            fx = np.clip((wx - tx0) / tdx, 0.0, t_nx - 1.000001)
+            fy = np.clip((wy - ty0) / tdy, 0.0, t_ny - 1.000001)
+            gx = np.clip(np.floor(fx).astype(np.int32), 0, max(t_nx - 2, 0))
+            gy = np.clip(np.floor(fy).astype(np.int32), 0, max(t_ny - 2, 0))
+            u = fx - gx
+            v = fy - gy
+            z00 = tz_grid[gy, gx]
+            z10 = tz_grid[gy, np.minimum(gx + 1, t_nx - 1)]
+            z01 = tz_grid[np.minimum(gy + 1, t_ny - 1), gx]
+            z11 = tz_grid[np.minimum(gy + 1, t_ny - 1), np.minimum(gx + 1, t_nx - 1)]
+            zt = np.where(u >= v, z00 + u * (z10 - z00) + v * (z11 - z10), z00 + u * (z11 - z01) + v * (z01 - z00))
+            inside &= wz >= zt - 0.02
+            if not np.any(inside):
+                continue
         zv = (w0 * z0[i] + w1 * z1[i] + w2 * z2[i]).astype(np.float32)
         sub_z = zbuf[iy0 : iy1 + 1, ix0 : ix1 + 1]
         upd = inside & (zv > sub_z)
@@ -369,8 +459,12 @@ def render_urban_showcase(
 
     all_tris = np.concatenate([t_verts, v_vis], axis=0)
     all_rgb = np.concatenate([t_rgb, b_rgb], axis=0)
+    is_bldg_flags = np.concatenate(
+        [np.zeros(len(t_verts), dtype=np.uint8), np.ones(len(v_vis), dtype=np.uint8)], axis=0
+    )
+    terr_grid_params = _build_terrain_height_grid(t_verts)
 
-    # Camera projection with slight vertical exaggeration only if domain is very flat/wide
+    # Camera projection
     right, up, view_dir = _iso_camera_basis(elev_deg=elev_deg, azim_deg=azim_deg)
     all_pts = all_tris.reshape(-1, 3)
     center = np.array(
@@ -386,7 +480,7 @@ def render_urban_showcase(
     py_cam = np.einsum("ijk,k->ij", shifted, up)
     pz_cam = np.einsum("ijk,k->ij", shifted, view_dir)
 
-    # 2x supersampled exact Z-buffer rasterization -> crisp anti-aliased 3D mesh
+    # 2x supersampled exact Z-buffer rasterization (clipped strictly above terrain.stl)
     ss = 2
     out_w, out_h = 960, 760
     rw, rh = out_w * ss, out_h * ss
@@ -403,7 +497,9 @@ def render_urban_showcase(
     sy = 0.5 * rh - (py_cam - v_mid) * scale
 
     bg_rgb = (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0)
-    img_hi, zbuf_hi = _rasterize_triangles_zbuffer(sx, sy, pz_cam, all_rgb, rw, rh, bg_rgb)
+    img_hi, zbuf_hi = _rasterize_triangles_zbuffer(
+        sx, sy, pz_cam, all_tris, is_bldg_flags, all_rgb, rw, rh, bg_rgb, terr_grid_params
+    )
 
     # Overlay depth-tested above-ground sharp building feature edges for crisp CAD-like definition
     feat_segs = _load_obj_segments(out_dir / CANONICAL_FILES["features_obj"])
@@ -449,7 +545,7 @@ def render_urban_showcase(
     ax2.text(
         0.985,
         0.02,
-        f"Exact Z-buffer render: 100% of {len(v_vis):,} visible building tris + {len(t_verts):,} terrain tris (0 dropped)",
+        f"Exact Z-buffer (above-terrain clip): 100% of {len(v_vis):,} building tris + {len(t_verts):,} terrain tris",
         transform=ax2.transAxes,
         color="#94a3b8",
         fontsize=7.5,
