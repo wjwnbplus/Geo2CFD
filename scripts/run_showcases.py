@@ -11,7 +11,6 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib import cm, colors
-from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 import numpy as np
 import pyarrow.parquet as pq
 from shapely import from_wkb
@@ -28,25 +27,247 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SHOWCASE_DOCS_DIR = REPO_ROOT / "docs" / "showcases"
 
 
+def _iso_camera_basis(elev_deg: float = 30.0, azim_deg: float = -52.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return right, up, view_dir (pointing toward camera) unit vectors for orthographic isometric projection."""
+    el = np.deg2rad(elev_deg)
+    az = np.deg2rad(azim_deg)
+    view_dir = np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)], dtype=np.float64)
+    view_dir /= np.linalg.norm(view_dir)
+    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    right = np.cross(world_up, view_dir)
+    right /= np.linalg.norm(right)
+    up = np.cross(view_dir, right)
+    up /= np.linalg.norm(up)
+    return right, up, view_dir
+
+
+def _rasterize_triangles_zbuffer(
+    sx: np.ndarray,
+    sy: np.ndarray,
+    sz: np.ndarray,
+    v_rgb: np.ndarray,
+    width: int,
+    height: int,
+    bg_rgb: tuple[float, float, float],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact per-pixel Z-buffer orthographic triangle rasterizer with Gouraud per-vertex color interpolation.
+
+    Draws 100% of triangles (zero truncation) and smoothly interpolates height-shaded colors across
+    vertical facade diagonals instead of flat-shading triangle centroids.
+    """
+    img = np.empty((height, width, 3), dtype=np.float32)
+    img[:, :, 0] = bg_rgb[0]
+    img[:, :, 1] = bg_rgb[1]
+    img[:, :, 2] = bg_rgb[2]
+    zbuf = np.full((height, width), -np.inf, dtype=np.float32)
+
+    sx64 = np.ascontiguousarray(sx, dtype=np.float64)
+    sy64 = np.ascontiguousarray(sy, dtype=np.float64)
+    sz64 = np.ascontiguousarray(sz, dtype=np.float64)
+    rgb32 = np.ascontiguousarray(v_rgb, dtype=np.float32)  # (N, 3, 3) per-vertex RGB
+
+    try:
+        from numba import njit  # type: ignore
+
+        @njit(cache=True)
+        def _jit_raster_gouraud(sx_a, sy_a, sz_a, rgb_a, out_img, out_z, w, h):
+            n_t = sx_a.shape[0]
+            for i in range(n_t):
+                x0, x1, x2 = sx_a[i, 0], sx_a[i, 1], sx_a[i, 2]
+                y0, y1, y2 = sy_a[i, 0], sy_a[i, 1], sy_a[i, 2]
+                area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+                if abs(area) < 1e-9:
+                    continue
+                inv_a = 1.0 / area
+                min_x = int(np.floor(min(x0, min(x1, x2))))
+                max_x = int(np.ceil(max(x0, max(x1, x2))))
+                min_y = int(np.floor(min(y0, min(y1, y2))))
+                max_y = int(np.ceil(max(y0, max(y1, y2))))
+                if max_x < 0 or min_x >= w or max_y < 0 or min_y >= h:
+                    continue
+                if min_x < 0:
+                    min_x = 0
+                if max_x >= w:
+                    max_x = w - 1
+                if min_y < 0:
+                    min_y = 0
+                if max_y >= h:
+                    max_y = h - 1
+                z0, z1, z2 = sz_a[i, 0], sz_a[i, 1], sz_a[i, 2]
+                r0, g0, b0 = rgb_a[i, 0, 0], rgb_a[i, 0, 1], rgb_a[i, 0, 2]
+                r1, g1, b1 = rgb_a[i, 1, 0], rgb_a[i, 1, 1], rgb_a[i, 1, 2]
+                r2, g2, b2 = rgb_a[i, 2, 0], rgb_a[i, 2, 1], rgb_a[i, 2, 2]
+                for py in range(min_y, max_y + 1):
+                    cy = py + 0.5
+                    for px in range(min_x, max_x + 1):
+                        cx = px + 0.5
+                        w0 = ((x1 - cx) * (y2 - cy) - (y1 - cy) * (x2 - cx)) * inv_a
+                        w1 = ((x2 - cx) * (y0 - cy) - (y2 - cy) * (x0 - cx)) * inv_a
+                        w2 = 1.0 - w0 - w1
+                        if w0 >= -1e-6 and w1 >= -1e-6 and w2 >= -1e-6:
+                            zv = np.float32(w0 * z0 + w1 * z1 + w2 * z2)
+                            if zv > out_z[py, px]:
+                                out_z[py, px] = zv
+                                out_img[py, px, 0] = np.float32(w0 * r0 + w1 * r1 + w2 * r2)
+                                out_img[py, px, 1] = np.float32(w0 * g0 + w1 * g1 + w2 * g2)
+                                out_img[py, px, 2] = np.float32(w0 * b0 + w1 * b1 + w2 * b2)
+
+        _jit_raster_gouraud(sx64, sy64, sz64, rgb32, img, zbuf, width, height)
+        return img, zbuf
+    except Exception:
+        pass
+
+    # Pure-NumPy fallback (exact per-pixel Z-buffer with per-vertex color interpolation)
+    x0, x1, x2 = sx64[:, 0], sx64[:, 1], sx64[:, 2]
+    y0, y1, y2 = sy64[:, 0], sy64[:, 1], sy64[:, 2]
+    z0, z1, z2 = sz64[:, 0], sz64[:, 1], sz64[:, 2]
+    areas = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    valid_ids = np.nonzero(np.abs(areas) >= 1e-9)[0]
+    for i in valid_ids:
+        inv_a = 1.0 / areas[i]
+        ix0 = max(0, int(np.floor(min(x0[i], x1[i], x2[i]))))
+        ix1 = min(width - 1, int(np.ceil(max(x0[i], x1[i], x2[i]))))
+        iy0 = max(0, int(np.floor(min(y0[i], y1[i], y2[i]))))
+        iy1 = min(height - 1, int(np.ceil(max(y0[i], y1[i], y2[i]))))
+        if ix1 < ix0 or iy1 < iy0:
+            continue
+        xs = np.arange(ix0, ix1 + 1, dtype=np.float64)[None, :] + 0.5
+        ys = np.arange(iy0, iy1 + 1, dtype=np.float64)[:, None] + 0.5
+        w0 = ((x1[i] - xs) * (y2[i] - ys) - (y1[i] - ys) * (x2[i] - xs)) * inv_a
+        w1 = ((x2[i] - xs) * (y0[i] - ys) - (y2[i] - ys) * (x0[i] - xs)) * inv_a
+        w2 = 1.0 - w0 - w1
+        inside = (w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6)
+        if not np.any(inside):
+            continue
+        zv = (w0 * z0[i] + w1 * z1[i] + w2 * z2[i]).astype(np.float32)
+        sub_z = zbuf[iy0 : iy1 + 1, ix0 : ix1 + 1]
+        upd = inside & (zv > sub_z)
+        if np.any(upd):
+            sub_z[upd] = zv[upd]
+            c_interp = (
+                w0[upd, None] * rgb32[i, 0]
+                + w1[upd, None] * rgb32[i, 1]
+                + w2[upd, None] * rgb32[i, 2]
+            ).astype(np.float32)
+            img[iy0 : iy1 + 1, ix0 : ix1 + 1][upd] = c_interp
+    return img, zbuf
+
+
+def _rasterize_segments_zbuffer(
+    seg_x: np.ndarray,
+    seg_y: np.ndarray,
+    seg_z: np.ndarray,
+    img: np.ndarray,
+    zbuf: np.ndarray,
+    line_rgb: tuple[float, float, float],
+    alpha: float = 0.45,
+    z_bias: float = 0.35,
+) -> None:
+    """Draw depth-tested 3D sharp feature segments onto an existing Z-buffer image."""
+    h, w = zbuf.shape
+    rgb = np.array(line_rgb, dtype=np.float32)
+    try:
+        from numba import njit  # type: ignore
+
+        @njit(cache=True)
+        def _jit_lines(sx, sy, sz, out_img, out_z, lr, lg, lb, al, zb, w_i, h_i):
+            n_s = sx.shape[0]
+            for i in range(n_s):
+                x0, x1 = sx[i, 0], sx[i, 1]
+                y0, y1 = sy[i, 0], sy[i, 1]
+                z0, z1 = sz[i, 0], sz[i, 1]
+                steps = int(max(abs(x1 - x0), abs(y1 - y0))) + 1
+                if steps > 4000:
+                    steps = 4000
+                for s in range(steps + 1):
+                    t = s / steps
+                    px = int(x0 + t * (x1 - x0))
+                    py = int(y0 + t * (y1 - y0))
+                    if 0 <= px < w_i and 0 <= py < h_i:
+                        zv = np.float32(z0 + t * (z1 - z0) + zb)
+                        if zv >= out_z[py, px]:
+                            out_img[py, px, 0] = (1.0 - al) * out_img[py, px, 0] + al * lr
+                            out_img[py, px, 1] = (1.0 - al) * out_img[py, px, 1] + al * lg
+                            out_img[py, px, 2] = (1.0 - al) * out_img[py, px, 2] + al * lb
+
+        _jit_lines(
+            np.ascontiguousarray(seg_x, dtype=np.float64),
+            np.ascontiguousarray(seg_y, dtype=np.float64),
+            np.ascontiguousarray(seg_z, dtype=np.float64),
+            img,
+            zbuf,
+            np.float32(rgb[0]),
+            np.float32(rgb[1]),
+            np.float32(rgb[2]),
+            np.float32(alpha),
+            np.float32(z_bias),
+            w,
+            h,
+        )
+        return
+    except Exception:
+        pass
+
+    for i in range(len(seg_x)):
+        x0, x1 = seg_x[i, 0], seg_x[i, 1]
+        y0, y1 = seg_y[i, 0], seg_y[i, 1]
+        z0, z1 = seg_z[i, 0], seg_z[i, 1]
+        steps = min(4000, int(max(abs(x1 - x0), abs(y1 - y0))) + 1)
+        t = np.linspace(0.0, 1.0, steps + 1)
+        px = (x0 + t * (x1 - x0)).astype(np.int32)
+        py = (y0 + t * (y1 - y0)).astype(np.int32)
+        zv = (z0 + t * (z1 - z0) + z_bias).astype(np.float32)
+        ok = (px >= 0) & (px < w) & (py >= 0) & (py < h)
+        px, py, zv = px[ok], py[ok], zv[ok]
+        vis = zv >= zbuf[py, px]
+        if np.any(vis):
+            px, py = px[vis], py[vis]
+            img[py, px] = (1.0 - alpha) * img[py, px] + alpha * rgb
+
+
+def _load_obj_segments(obj_path: pathlib.Path) -> np.ndarray:
+    """Parse ``buildings_above.obj`` into (M, 2, 3) float64 line segments."""
+    if not obj_path.exists():
+        return np.empty((0, 2, 3), dtype=np.float64)
+    verts: list[tuple[float, float, float]] = []
+    segs: list[tuple[int, int]] = []
+    for line in obj_path.read_text(encoding="ascii", errors="ignore").splitlines():
+        if line.startswith("v "):
+            parts = line.split()
+            if len(parts) >= 4:
+                verts.append((float(parts[1]), float(parts[2]), float(parts[3])))
+        elif line.startswith("l "):
+            parts = line.split()
+            if len(parts) >= 3:
+                segs.append((int(parts[1]) - 1, int(parts[2]) - 1))
+    if not verts or not segs:
+        return np.empty((0, 2, 3), dtype=np.float64)
+    va = np.asarray(verts, dtype=np.float64)
+    sa = np.asarray(segs, dtype=np.int64)
+    return va[sa]
+
+
 def render_urban_showcase(
     out_dir: pathlib.Path,
     png_path: pathlib.Path,
     title: str,
     subtitle: str,
     *,
-    max_tris_3d: int = 18_000,
+    elev_deg: float = 30.0,
+    azim_deg: float = -52.0,
 ) -> None:
-    """Create a publication-grade 2-panel (planform height map + 3D isometric mesh) PNG render."""
+    """Create a publication-grade 2-panel (planform height map + exact Z-buffered 3D isometric render) PNG."""
     with read_binary_stl(out_dir / CANONICAL_FILES["buildings_stl"]) as bstl:
         b_verts = np.asarray(bstl.records["vertices"], dtype=np.float64)
         b_nrms = np.asarray(bstl.records["normal"], dtype=np.float64)
     with read_binary_stl(out_dir / CANONICAL_FILES["terrain_stl"]) as tstl:
         t_verts = np.asarray(tstl.records["vertices"], dtype=np.float64)
+        t_nrms = np.asarray(tstl.records["normal"], dtype=np.float64)
 
     roles = np.frombuffer((out_dir / CANONICAL_FILES["buildings_roles"]).read_bytes(), dtype=np.uint8)
     cat = pq.read_table(out_dir / CANONICAL_FILES["buildings_catalog"]).to_pylist()
 
-    fig = plt.figure(figsize=(14.5, 6.2), dpi=160, facecolor="#0f172a")
+    fig = plt.figure(figsize=(14.8, 6.4), dpi=160, facecolor="#0f172a")
     fig.suptitle(title, color="#f8fafc", fontsize=14, fontweight="bold", y=0.97)
     fig.text(0.5, 0.922, subtitle, color="#94a3b8", fontsize=9.5, ha="center")
 
@@ -84,6 +305,9 @@ def render_urban_showcase(
         for p in polys:
             xy = np.asarray(p.exterior.coords)
             ax1.fill(xy[:, 0], xy[:, 1], facecolor=col, edgecolor="#e2e8f0", linewidth=0.25, alpha=0.92)
+            for hole in p.interiors:
+                hxy = np.asarray(hole.coords)
+                ax1.fill(hxy[:, 0], hxy[:, 1], facecolor="#111827", edgecolor="#94a3b8", linewidth=0.2, alpha=1.0)
 
     sm = cm.ScalarMappable(cmap=cmap, norm=norm)
     sm.set_array([])
@@ -98,51 +322,141 @@ def render_urban_showcase(
     for sp in ax1.spines.values():
         sp.set_color("#334155")
 
-    # Right panel: 3D isometric shaded mesh (roof + facade + soffit triangles above terrain)
-    ax2 = fig.add_subplot(1, 2, 2, projection="3d", facecolor="#0f172a")
+    # Right panel: Exact per-pixel Z-buffered 3D orthographic isometric render (100% of triangles!)
+    ax2 = fig.add_subplot(1, 2, 2, facecolor="#0f172a")
     vis_mask = (roles == ROLE_ROOF) | (roles == ROLE_FACADE) | (roles == ROLE_SOFFIT)
     v_vis = b_verts[vis_mask]
     n_vis = b_nrms[vis_mask]
-    if len(v_vis) > max_tris_3d:
-        # Prioritize tallest roof & facade triangles cleanly for visual clarity
-        z_rank = np.argsort(-v_vis[:, :, 2].max(axis=1))[:max_tris_3d]
-        v_vis = v_vis[z_rank]
-        n_vis = n_vis[z_rank]
+    r_vis = roles[vis_mask]
 
-    # Simple directional lambertian shading + height color tint
-    light = np.array([0.45, -0.55, 0.70])
-    light /= np.linalg.norm(light)
-    shade = np.clip(0.35 + 0.65 * np.maximum(0.0, np.einsum("ij,j->i", n_vis, light)), 0.25, 1.0)
-    z_mean = v_vis[:, :, 2].mean(axis=1) - t_zmin
-    base_rgb = cmap(norm(z_mean))[:, :3]
-    face_rgba = np.column_stack([base_rgb * shade[:, None], np.ones(len(v_vis))])
+    # Combine 100% of terrain triangles + 100% of visible building triangles into a single Z-buffer pass
+    light1 = np.array([0.48, -0.58, 0.66], dtype=np.float64)
+    light1 /= np.linalg.norm(light1)
+    light2 = np.array([-0.55, 0.35, 0.75], dtype=np.float64)
+    light2 /= np.linalg.norm(light2)
 
-    # Light terrain grid backdrop
-    t_sub = t_verts[:: max(1, len(t_verts) // 1200)]
-    t_col = Poly3DCollection(t_sub, facecolor=(0.18, 0.27, 0.34, 0.65), edgecolor=(0.25, 0.36, 0.45, 0.25), linewidths=0.2)
-    ax2.add_collection3d(t_col)
+    # Terrain per-vertex shading (subtle hypsometric slate-blue gradient + hillshade)
+    t_shade = np.clip(
+        0.42
+        + 0.45 * np.maximum(0.0, np.einsum("ij,j->i", t_nrms, light1))
+        + 0.18 * np.maximum(0.0, np.einsum("ij,j->i", t_nrms, light2)),
+        0.28,
+        1.05,
+    )
+    t_elev_v = np.clip((t_verts[:, :, 2] - t_zmin) / max(t_zmax - t_zmin, 1.0), 0.0, 1.0)
+    t_base_v = np.stack(
+        [
+            0.16 + 0.12 * t_elev_v,
+            0.23 + 0.14 * t_elev_v,
+            0.31 + 0.10 * t_elev_v,
+        ],
+        axis=-1,
+    )
+    t_rgb = np.clip(t_base_v * t_shade[:, None, None], 0.0, 1.0)
 
-    b_col = Poly3DCollection(v_vis, facecolors=face_rgba, edgecolor="none", linewidths=0.0)
-    ax2.add_collection3d(b_col)
+    # Building per-vertex height color * per-face directional lighting (eliminates diagonal facade banding!)
+    b_shade = np.clip(
+        0.34
+        + 0.56 * np.maximum(0.0, np.einsum("ij,j->i", n_vis, light1))
+        + 0.18 * np.maximum(0.0, np.einsum("ij,j->i", n_vis, light2)),
+        0.24,
+        1.08,
+    )
+    role_boost = np.where(r_vis == ROLE_ROOF, 1.06, np.where(r_vis == ROLE_SOFFIT, 0.72, 0.96))
+    z_vert_rel = np.clip(v_vis[:, :, 2] - t_zmin, 0.0, None)
+    b_base_v = cmap(norm(z_vert_rel))[:, :, :3]
+    b_rgb = np.clip(b_base_v * (b_shade * role_boost)[:, None, None], 0.0, 1.0)
 
-    all_b = v_vis.reshape(-1, 3) if len(v_vis) else t_pts
-    xmin, xmax = float(all_b[:, 0].min()), float(all_b[:, 0].max())
-    ymin, ymax = float(all_b[:, 1].min()), float(all_b[:, 1].max())
-    zmin, zmax = min(t_zmin, float(all_b[:, 2].min())), float(all_b[:, 2].max())
-    span_xy = max(xmax - xmin, ymax - ymin, 100.0)
-    ax2.set_xlim(xmin, xmax)
-    ax2.set_ylim(ymin, ymax)
-    ax2.set_zlim(zmin, zmin + max(zmax - zmin, 0.25 * span_xy))
-    ax2.set_box_aspect((xmax - xmin, ymax - ymin, max(zmax - zmin, 0.25 * span_xy) * 1.15))
-    ax2.view_init(elev=30, azim=-52)
-    ax2.set_title("3D Watertight Stepped Shells (Isometric)", color="#e2e8f0", fontsize=10.5, pad=6)
-    ax2.set_xlabel("X (m)", color="#94a3b8", fontsize=8)
-    ax2.set_ylabel("Y (m)", color="#94a3b8", fontsize=8)
-    ax2.set_zlabel("Z (m)", color="#94a3b8", fontsize=8)
-    ax2.tick_params(colors="#94a3b8", labelsize=7)
-    ax2.xaxis.pane.set_facecolor((0.08, 0.12, 0.20, 1.0))
-    ax2.yaxis.pane.set_facecolor((0.08, 0.12, 0.20, 1.0))
-    ax2.zaxis.pane.set_facecolor((0.06, 0.09, 0.16, 1.0))
+    all_tris = np.concatenate([t_verts, v_vis], axis=0)
+    all_rgb = np.concatenate([t_rgb, b_rgb], axis=0)
+
+    # Camera projection with slight vertical exaggeration only if domain is very flat/wide
+    right, up, view_dir = _iso_camera_basis(elev_deg=elev_deg, azim_deg=azim_deg)
+    all_pts = all_tris.reshape(-1, 3)
+    center = np.array(
+        [
+            0.5 * (all_pts[:, 0].min() + all_pts[:, 0].max()),
+            0.5 * (all_pts[:, 1].min() + all_pts[:, 1].max()),
+            0.5 * (all_pts[:, 2].min() + all_pts[:, 2].max()),
+        ],
+        dtype=np.float64,
+    )
+    shifted = all_tris - center[None, None, :]
+    px_cam = np.einsum("ijk,k->ij", shifted, right)
+    py_cam = np.einsum("ijk,k->ij", shifted, up)
+    pz_cam = np.einsum("ijk,k->ij", shifted, view_dir)
+
+    # 2x supersampled exact Z-buffer rasterization -> crisp anti-aliased 3D mesh
+    ss = 2
+    out_w, out_h = 960, 760
+    rw, rh = out_w * ss, out_h * ss
+    pad = 0.055
+    u_min, u_max = float(px_cam.min()), float(px_cam.max())
+    v_min, v_max = float(py_cam.min()), float(py_cam.max())
+    u_span = max(u_max - u_min, 1.0)
+    v_span = max(v_max - v_min, 1.0)
+    scale = min((rw * (1.0 - 2.0 * pad)) / u_span, (rh * (1.0 - 2.0 * pad)) / v_span)
+    u_mid = 0.5 * (u_min + u_max)
+    v_mid = 0.5 * (v_min + v_max)
+
+    sx = (px_cam - u_mid) * scale + 0.5 * rw
+    sy = 0.5 * rh - (py_cam - v_mid) * scale
+
+    bg_rgb = (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0)
+    img_hi, zbuf_hi = _rasterize_triangles_zbuffer(sx, sy, pz_cam, all_rgb, rw, rh, bg_rgb)
+
+    # Overlay depth-tested above-ground sharp building feature edges for crisp CAD-like definition
+    feat_segs = _load_obj_segments(out_dir / CANONICAL_FILES["features_obj"])
+    if len(feat_segs) > 0:
+        f_sh = feat_segs - center[None, None, :]
+        fx = (np.einsum("ijk,k->ij", f_sh, right) - u_mid) * scale + 0.5 * rw
+        fy = 0.5 * rh - (np.einsum("ijk,k->ij", f_sh, up) - v_mid) * scale
+        fz = np.einsum("ijk,k->ij", f_sh, view_dir)
+        _rasterize_segments_zbuffer(fx, fy, fz, img_hi, zbuf_hi, line_rgb=(0.06, 0.09, 0.15), alpha=0.48, z_bias=0.45)
+
+    # 2x2 box filter downsample for clean anti-aliasing
+    img_aa = img_hi.reshape(out_h, ss, out_w, ss, 3).mean(axis=(1, 3))
+    ax2.imshow(np.clip(img_aa, 0.0, 1.0), interpolation="bilinear")
+    ax2.set_axis_off()
+
+    # Crisp 3D orientation triad & exact triangle count caption (no hidden truncation!)
+    triad_o = np.array([out_w * 0.085, out_h * 0.87])
+    triad_len = 52.0
+    for axis_vec, lbl, col, lbl_scale in (
+        (np.array([1.0, 0.0, 0.0]), "+X (E)", "#38bdf8", 1.42),
+        (np.array([0.0, 1.0, 0.0]), "+Y (N)", "#4ade80", 1.48),
+        (np.array([0.0, 0.0, 1.0]), "+Z", "#facc15", 1.28),
+    ):
+        du = float(np.dot(axis_vec, right)) * triad_len
+        dv = -float(np.dot(axis_vec, up)) * triad_len
+        ax2.annotate(
+            "",
+            xy=(triad_o[0] + du, triad_o[1] + dv),
+            xytext=(triad_o[0], triad_o[1]),
+            arrowprops={"arrowstyle": "->", "color": col, "lw": 1.5},
+        )
+        ax2.text(
+            triad_o[0] + du * lbl_scale,
+            triad_o[1] + dv * lbl_scale,
+            lbl,
+            color=col,
+            fontsize=7.8,
+            ha="center",
+            va="center",
+            fontweight="bold",
+        )
+
+    ax2.text(
+        0.985,
+        0.02,
+        f"Exact Z-buffer render: 100% of {len(v_vis):,} visible building tris + {len(t_verts):,} terrain tris (0 dropped)",
+        transform=ax2.transAxes,
+        color="#94a3b8",
+        fontsize=7.5,
+        ha="right",
+        va="bottom",
+    )
+    ax2.set_title("3D Watertight Stepped Shells (Exact Z-Buffer Isometric)", color="#e2e8f0", fontsize=10.5, pad=8)
 
     plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.90])
     png_path.parent.mkdir(parents=True, exist_ok=True)
