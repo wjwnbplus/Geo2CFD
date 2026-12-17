@@ -1,15 +1,16 @@
 """Full OSM object-graph parser: Node -> Way -> Multipolygon Ring Assembly -> type=building Relation.
 
-Implements Astra audit §3.2 P0 correction:
-- NEVER auto-closes open ways into bogus polygons;
-- Stitches fragmented open member ways into closed outer/inner rings by shared node identity
-  (handling reversed way directions and nested outer-inside-inner islands!);
-- Reconstructs ``type=building`` relations preserving ``outline`` and ``part`` roles,
-  including parts extending outside their parent outline (per OSM Simple 3D Buildings);
-- Resolves duplicate snapshots by highest ``version`` (then richest tags), NOT first encounter;
-- Properly handles mixed ``building`` + ``building:part`` tags and explicit uncovered-outline policy;
-- Treats ``height`` as top relative to ground and ``min_height`` as bottom relative to ground (never adds them);
-- Configurable height plausibility threshold (preserves credible measured heights above threshold with evidence flag).
+Key invariants:
+- Open ways are never auto-closed into synthetic polygons;
+- Fragmented open member ways are stitched into closed outer/inner rings by shared node identity
+  (handling reversed way orientations and nested outer-inside-inner islands);
+- ``type=building`` relations preserve ``outline`` and ``part`` roles, including parts extending
+  outside their parent outline (OSM Simple 3D Buildings);
+- Duplicate snapshots resolve by highest ``version`` and non-destructive metadata merging so
+  skeleton records never strip tags from full records;
+- Partial missing relation members (missing parts, outer rings, or inner courtyards) are detected,
+  audited, and never silently superseded or courtyard-filled;
+- ``height`` is treated as top relative to ground and ``min_height`` as bottom relative to ground.
 """
 from __future__ import annotations
 
@@ -36,6 +37,7 @@ class OSMParseResult:
     parts: list[NormalizedBuildingRecord] = field(default_factory=list)
     tombstones: list[NormalizedBuildingRecord] = field(default_factory=list)
     uncertain: list[NormalizedBuildingRecord] = field(default_factory=list)
+    incomplete_relations: list[dict[str, Any]] = field(default_factory=list)
     stats: dict[str, int] = field(default_factory=dict)
 
 
@@ -47,20 +49,31 @@ def _node_key_from_lonlat(lon: float, lat: float) -> tuple[int, int]:
 def _stitch_open_chains_into_rings(
     chains: list[list[tuple[Any, tuple[float, float]]]],
 ) -> list[list[tuple[float, float]]]:
+    rings, _ = _stitch_open_chains_with_stats(chains)
+    return rings
+
+
+def _stitch_open_chains_with_stats(
+    chains: list[list[tuple[Any, tuple[float, float]]]],
+) -> tuple[list[list[tuple[float, float]]], int]:
     """Assemble closed rings from fragmented open or closed chains by matching endpoint node keys.
 
     Handles arbitrary chain ordering and reversed way orientations. Open chains that cannot
-    form a closed ring are cleanly discarded rather than falsely auto-closed!
+    form a closed ring are discarded rather than auto-closed, and counted in ``unstitched``.
     """
     closed_rings: list[list[tuple[float, float]]] = []
     open_chains: list[list[tuple[Any, tuple[float, float]]]] = []
+    unstitched = 0
 
     for ch in chains:
         if len(ch) < 2:
+            unstitched += 1
             continue
         if ch[0][0] == ch[-1][0]:
             if len(ch) >= 4:
                 closed_rings.append([pt for _, pt in ch])
+            else:
+                unstitched += 1
         else:
             open_chains.append(list(ch))
 
@@ -76,6 +89,8 @@ def _stitch_open_chains_into_rings(
             if ring[0][0] == ring[-1][0]:
                 if len(ring) >= 4:
                     closed_rings.append([pt for _, pt in ring])
+                else:
+                    unstitched += 1
                 break
 
             head_k = ring[0][0]
@@ -110,10 +125,11 @@ def _stitch_open_chains_into_rings(
                     matched = True
                     break
             if not matched:
-                # Unclosed fragmented way -> DO NOT invent closing wall!
+                # Unclosed fragmented way: do not invent a closing wall
+                unstitched += 1
                 break
 
-    return closed_rings
+    return closed_rings, unstitched
 
 
 def _rings_to_projected_polygons(
@@ -171,8 +187,59 @@ def _rings_to_projected_polygons(
     return result
 
 
-def _merge_element_snapshots(elements: Sequence[dict[str, Any]]) -> dict[tuple[str, int], dict[str, Any]]:
-    """Deduplicate OSM elements across snapshots by highest version, then richest payload."""
+def merge_two_osm_elements(prev: dict[str, Any], el: dict[str, Any]) -> dict[str, Any]:
+    """Merge two snapshots of the same OSM element without letting skeletons strip tags/members."""
+    ver_new = int(el.get("version") or 0)
+    ver_old = int(prev.get("version") or 0)
+    aux_keys = ("nodes", "geometry", "members", "lat", "lon", "center", "bounds")
+
+    if ver_new > ver_old:
+        cand = dict(el)
+        if not cand.get("tags") and prev.get("tags") and ("tags" not in el):
+            cand["tags"] = dict(prev["tags"])
+        for aux_k in aux_keys:
+            if not cand.get(aux_k) and prev.get(aux_k):
+                cand[aux_k] = prev[aux_k]
+        return cand
+
+    if ver_new < ver_old:
+        cand = dict(prev)
+        for aux_k in aux_keys:
+            if not cand.get(aux_k) and el.get(aux_k):
+                cand[aux_k] = el[aux_k]
+        return cand
+
+    # Same version (including unversioned 0): prefer richer payload and union tags non-destructively
+    tags_old = dict(prev.get("tags") or {})
+    tags_new = dict(el.get("tags") or {})
+    score_new = (
+        len(tags_new),
+        len(el.get("members") or el.get("nodes") or el.get("geometry") or ()),
+        int(el.get("lat") is not None and el.get("lon") is not None),
+    )
+    score_old = (
+        len(tags_old),
+        len(prev.get("members") or prev.get("nodes") or prev.get("geometry") or ()),
+        int(prev.get("lat") is not None and prev.get("lon") is not None),
+    )
+    if score_new > score_old:
+        winner, loser = el, prev
+        merged_tags = {**tags_old, **tags_new}
+    else:
+        winner, loser = prev, el
+        merged_tags = {**tags_new, **tags_old}
+
+    cand = dict(winner)
+    if merged_tags:
+        cand["tags"] = merged_tags
+    for aux_k in aux_keys:
+        if not cand.get(aux_k) and loser.get(aux_k):
+            cand[aux_k] = loser[aux_k]
+    return cand
+
+
+def merge_osm_element_snapshots(elements: Sequence[dict[str, Any]]) -> dict[tuple[str, int], dict[str, Any]]:
+    """Deduplicate OSM elements across tiles/snapshots by highest version and richest non-skeleton payload."""
     merged: dict[tuple[str, int], dict[str, Any]] = {}
     for el in elements:
         etype = el.get("type")
@@ -181,44 +248,11 @@ def _merge_element_snapshots(elements: Sequence[dict[str, Any]]) -> dict[tuple[s
             continue
         key = (str(etype), int(eid))
         prev = merged.get(key)
-        if prev is None:
-            merged[key] = el
-            continue
-
-        ver_new = int(el.get("version") or 0)
-        ver_old = int(prev.get("version") or 0)
-        if ver_new > ver_old:
-            # Merge missing geometry/nodes from prev only if newer snapshot omitted skeleton
-            cand = dict(el)
-            for aux_k in ("nodes", "geometry", "members", "lat", "lon"):
-                if not cand.get(aux_k) and prev.get(aux_k):
-                    cand[aux_k] = prev[aux_k]
-            merged[key] = cand
-        elif ver_new == ver_old:
-            # Same version (or unversioned): prefer element with tags/members/geometry
-            score_new = (
-                len(el.get("tags") or {}),
-                len(el.get("members") or el.get("nodes") or el.get("geometry") or ()),
-            )
-            score_old = (
-                len(prev.get("tags") or {}),
-                len(prev.get("members") or prev.get("nodes") or prev.get("geometry") or ()),
-            )
-            if score_new > score_old:
-                cand = dict(el)
-                for aux_k in ("nodes", "geometry", "members", "lat", "lon"):
-                    if not cand.get(aux_k) and prev.get(aux_k):
-                        cand[aux_k] = prev[aux_k]
-                merged[key] = cand
-            else:
-                cand = dict(prev)
-                if not cand.get("tags") and el.get("tags"):
-                    cand["tags"] = el["tags"]
-                for aux_k in ("nodes", "geometry", "members", "lat", "lon"):
-                    if not cand.get(aux_k) and el.get(aux_k):
-                        cand[aux_k] = el[aux_k]
-                merged[key] = cand
+        merged[key] = el if prev is None else merge_two_osm_elements(prev, el)
     return merged
+
+
+_merge_element_snapshots = merge_osm_element_snapshots
 
 
 def parse_osm_object_graph(
@@ -288,8 +322,13 @@ def parse_osm_object_graph(
                 ]
         return []
 
-    # 3. Geometry builder for any Way or Multipolygon Relation
+    # 3. Geometry builder for any Way or Multipolygon Relation (with strict relation member auditing)
     geom_cache: dict[tuple[str, int], list[Polygon]] = {}
+    multipolygon_defects: dict[int, dict[str, Any]] = {}
+    req_ext = domain_spec.requested_aoi_local
+    req_aoi_poly = Polygon(
+        [(req_ext.xmin, req_ext.ymin), (req_ext.xmax, req_ext.ymin), (req_ext.xmax, req_ext.ymax), (req_ext.xmin, req_ext.ymax)]
+    )
 
     def _reconstruct_polygons(etype: str, eid: int, min_area: float) -> list[Polygon]:
         key = (etype, eid)
@@ -301,7 +340,7 @@ def parse_osm_object_graph(
         tags = el.get("tags") or {}
         if etype == "way":
             ch = _way_chain(el)
-            # A standalone building way MUST already be closed (first node == last node, >= 4 nodes)
+            # A standalone building way must already be closed (first node == last node, >= 4 nodes)
             if len(ch) < 4 or ch[0][0] != ch[-1][0]:
                 geom_cache[key] = []
                 return []
@@ -311,7 +350,7 @@ def parse_osm_object_graph(
                 to_proj,
                 origin_e,
                 origin_n,
-                min_area_m2=min_part_area_m2,
+                min_area_m2=1e-4,
                 unit_to_m=unit_to_m,
             )
             geom_cache[key] = polys
@@ -320,26 +359,65 @@ def parse_osm_object_graph(
         if etype == "relation" and tags.get("type") == "multipolygon":
             outer_chains: list[list[tuple[Any, tuple[float, float]]]] = []
             inner_chains: list[list[tuple[Any, tuple[float, float]]]] = []
+            missing_outer_refs: list[str] = []
+            missing_inner_refs: list[str] = []
+            declared_way_members = 0
             for mem in el.get("members") or []:
                 if mem.get("type") != "way":
                     continue
+                declared_way_members += 1
                 role = str(mem.get("role") or "outer").strip().lower()
+                ref_label = f"way/{mem.get('ref')}"
                 ch = _member_chain(mem)
                 if len(ch) < 2:
+                    if role == "inner":
+                        missing_inner_refs.append(ref_label)
+                    else:
+                        missing_outer_refs.append(ref_label)
                     continue
                 if role == "inner":
                     inner_chains.append(ch)
                 else:
                     outer_chains.append(ch)
-            outer_rings = _stitch_open_chains_into_rings(outer_chains)
-            inner_rings = _stitch_open_chains_into_rings(inner_chains)
+
+            outer_rings, unstitched_outer = _stitch_open_chains_with_stats(outer_chains)
+            inner_rings, unstitched_inner = _stitch_open_chains_with_stats(inner_chains)
+
+            if missing_outer_refs or missing_inner_refs or unstitched_outer > 0 or unstitched_inner > 0:
+                prov_outers = _rings_to_projected_polygons(
+                    outer_rings,
+                    [],
+                    to_proj,
+                    origin_e,
+                    origin_n,
+                    min_area_m2=min_part_area_m2,
+                    unit_to_m=unit_to_m,
+                )
+                in_req = any(p.intersects(req_aoi_poly) for p in prov_outers) if prov_outers else True
+                multipolygon_defects[eid] = {
+                    "relation_id": f"relation/{eid}",
+                    "relation_type": "multipolygon",
+                    "name": str(tags.get("name") or tags.get("name:en") or "").strip(),
+                    "declared_members": declared_way_members,
+                    "resolved_members": declared_way_members - len(missing_outer_refs) - len(missing_inner_refs),
+                    "missing_outer_refs": missing_outer_refs,
+                    "missing_inner_refs": missing_inner_refs,
+                    "unstitched_outer_chains": unstitched_outer,
+                    "unstitched_inner_chains": unstitched_inner,
+                    "in_requested_aoi": in_req,
+                    "decision": "quarantined_incomplete_multipolygon",
+                }
+                # Do not silently emit a courtyard-filled or missing-outer multipolygon
+                geom_cache[key] = []
+                return []
+
             polys = _rings_to_projected_polygons(
                 outer_rings,
                 inner_rings,
                 to_proj,
                 origin_e,
                 origin_n,
-                min_area_m2=min_part_area_m2,
+                min_area_m2=1e-4,
                 unit_to_m=unit_to_m,
             )
             geom_cache[key] = polys
@@ -347,11 +425,12 @@ def parse_osm_object_graph(
 
         return []
 
-    # 4. Inspect `type=building` relations to build explicit parent-part & outline graph!
+    # 4. Inspect `type=building` relations to build explicit parent-part & outline graph
     part_parent_by_member: dict[tuple[str, int], str] = {}
     part_role_by_member: dict[tuple[str, int], str] = {}
     outline_parent_id_by_member: dict[tuple[str, int], str] = {}
     relation_tags_by_member: dict[tuple[str, int], dict[str, Any]] = {}
+    building_rel_specs: list[dict[str, Any]] = []
     n_building_rels = 0
     n_multipolygon_rels = 0
 
@@ -390,6 +469,15 @@ def parse_osm_object_graph(
         # Parent ID is the first outline key if present, else the building relation itself
         parent_id = (
             f"{rel_outlines[0][0]}/{rel_outlines[0][1]}" if rel_outlines else rel_key
+        )
+        building_rel_specs.append(
+            {
+                "relation_id": rel_key,
+                "parent_id": parent_id,
+                "name": str(tags.get("name") or tags.get("name:en") or "").strip(),
+                "outlines": rel_outlines,
+                "parts": rel_parts,
+            }
         )
         if rel_parts:
             for ok in rel_outlines:
@@ -435,7 +523,7 @@ def parse_osm_object_graph(
         if not (has_bldg or has_part or mrole in ("part", "outline") or is_demolished_tag):
             continue
 
-        # Determine whether this element acts as a part vs building outline (Astra §3.2 mixed tag fix!)
+        # Determine whether this element acts as a part vs building outline
         if mrole == "part":
             is_part = True
         elif mrole == "outline":
@@ -461,7 +549,7 @@ def parse_osm_object_graph(
 
         ug_state, ug_reason = classify_underground_osm(tags, is_part=is_part)
 
-        # Parse height and min_height (NEVER add height + min_height — Astra §3.2!)
+        # Parse height and min_height (NEVER add height + min_height)
         h_q = parse_height_m(tags.get("height"))
         if h_q.status == "ambiguous":
             ambiguous_heights += 1
@@ -472,7 +560,7 @@ def parse_osm_object_graph(
             if h_exact < height_min_m:
                 h_exact = None
             elif h_exact > height_plausibility_max_m:
-                # Preserve credible measured heights with explicit review flag (Astra §3.3!)
+                # Preserve credible measured heights with explicit review flag
                 p_flag = True
                 p_reason = f"exceeds_plausibility_max_m({height_plausibility_max_m})"
                 plausibility_flagged += 1
@@ -539,7 +627,7 @@ def parse_osm_object_graph(
         if not recs_for_el:
             continue
 
-        # Defer outlines that belong to a `type=building` relation until ALL valid parts are reconstructed!
+        # Defer outlines that belong to a `type=building` relation until ALL declared parts are verified
         if (
             (not is_part)
             and ug_state == UndergroundState.ABOVE_GROUND
@@ -559,15 +647,83 @@ def parse_osm_object_graph(
             else:
                 res.buildings.append(rec)
 
-    # Resolve deferred outlines ONLY after verifying at least one valid part was actually reconstructed! (P1-6)
+    # Audit multipolygon relation defects (missing outer/inner members or unstitched rings)
+    for mp_eid in sorted(multipolygon_defects.keys()):
+        res.incomplete_relations.append(multipolygon_defects[mp_eid])
+
+    # Audit `type=building` relations for truly missing or unreconstructable members
+    # (distinguishing absent/broken/open members from valid members filtered by min_part_area_m2 or halo).
+    deferred_by_parent = {rel_pid for _ok, rel_pid, _recs in deferred_outlines}
+    incomplete_building_parents: set[str] = set()
+    for spec in building_rel_specs:
+        rel_parts = spec["parts"]
+        rel_outlines = spec["outlines"]
+        if not rel_parts:
+            continue
+        missing_part_refs: list[str] = []
+        missing_outline_refs: list[str] = []
+        any_valid_member = False
+        any_in_req = False
+        for mt, mid in rel_parts:
+            raw_polys = _reconstruct_polygons(mt, mid, min_area=1e-4)
+            if not raw_polys:
+                missing_part_refs.append(f"{mt}/{mid}")
+            else:
+                any_valid_member = True
+                if not any_in_req and any(p.intersects(req_aoi_poly) for p in raw_polys):
+                    any_in_req = True
+        for mt, mid in rel_outlines:
+            raw_polys = _reconstruct_polygons(mt, mid, min_area=1e-4)
+            if not raw_polys:
+                missing_outline_refs.append(f"{mt}/{mid}")
+            else:
+                any_valid_member = True
+                if not any_in_req and any(p.intersects(req_aoi_poly) for p in raw_polys):
+                    any_in_req = True
+
+        if missing_part_refs:
+            pid = spec["parent_id"]
+            incomplete_building_parents.add(pid)
+            in_req = any_in_req if any_valid_member else True
+            has_def_outline = pid in deferred_by_parent
+            res.incomplete_relations.append(
+                {
+                    "relation_id": spec["relation_id"],
+                    "relation_type": "building",
+                    "parent_id": pid,
+                    "name": spec["name"],
+                    "declared_members": len(rel_parts) + len(rel_outlines),
+                    "resolved_members": (len(rel_parts) - len(missing_part_refs))
+                    + (len(rel_outlines) - len(missing_outline_refs)),
+                    "declared_parts": len(rel_parts),
+                    "resolved_parts": len(rel_parts) - len(missing_part_refs),
+                    "missing_part_refs": missing_part_refs,
+                    "missing_outline_refs": missing_outline_refs,
+                    "in_requested_aoi": in_req,
+                    "decision": (
+                        "fallback_to_outline_incomplete_parts"
+                        if has_def_outline
+                        else "incomplete_parts_no_outline"
+                    ),
+                }
+            )
+
+    # Resolve deferred outlines ONLY when ALL declared parts are complete and >= 1 valid above-ground part exists
     reconstructed_part_parents = {p.parent_id for p in res.parts if p.parent_id}
+    fallback_outline_parents: set[str] = set()
     for _okey, rel_pid, recs_for_el in deferred_outlines:
-        if rel_pid in reconstructed_part_parents:
+        if (rel_pid in reconstructed_part_parents) and (rel_pid not in incomplete_building_parents):
             outlines_superseded_by_rel_parts += 1
         else:
             incomplete_rel_fallbacks += 1
+            fallback_outline_parents.add(rel_pid)
             res.buildings.extend(recs_for_el)
 
+    # Drop partial parts when falling back to the intact parent outline to avoid mixed partial stacks
+    if fallback_outline_parents:
+        res.parts = [p for p in res.parts if p.parent_id not in fallback_outline_parents]
+
+    n_inc_in_domain = sum(1 for r in res.incomplete_relations if r.get("in_requested_aoi"))
     res.stats = {
         "input_elements_deduped": len(by_key),
         "nodes": len(nodes),
@@ -575,6 +731,8 @@ def parse_osm_object_graph(
         "building_relations": n_building_rels,
         "outlines_superseded_by_rel_parts": outlines_superseded_by_rel_parts,
         "incomplete_building_relations_fallback_to_outline": incomplete_rel_fallbacks,
+        "incomplete_relations_total": len(res.incomplete_relations),
+        "incomplete_relations_in_domain": n_inc_in_domain,
         "buildings_kept": len(res.buildings),
         "parts_kept": len(res.parts),
         "tombstones": len(res.tombstones),

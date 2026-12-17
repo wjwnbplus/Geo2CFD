@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Geo2CFD v0.1.0 real-world showcases: fetch -> build --offline -> verify --full -> render PNGs."""
+"""Run Geo2CFD real-world showcases: fetch -> build --offline -> verify --full -> render PNGs."""
 from __future__ import annotations
 
 import json
@@ -18,14 +18,10 @@ from shapely import from_wkb
 
 from geo2cfd.config import ProjectConfig
 from geo2cfd.constants import CANONICAL_FILES, ROLE_FACADE, ROLE_ROOF, ROLE_SOFFIT
-from geo2cfd.contracts.audit import AssessmentCategory, VerificationLevel
-from geo2cfd.contracts.domain import Extent2D
+from geo2cfd.contracts.audit import VerificationLevel
 from geo2cfd.fetch import fetch_project_inputs
 from geo2cfd.pipeline import build_project
-from geo2cfd.regional import ProtectionAnchor, RegionalThinningConfig, run_experimental_regional_thinning
-from geo2cfd.terrain import build_flat_terrain
 from geo2cfd.verify import verify_artifact_directory
-from geo2cfd.verify.catalog import verify_regional_disjoint_inventory
 from geo2cfd.verify.stl import read_binary_stl
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -282,6 +278,7 @@ def run_showcase(name: str, yaml_rel: str, title: str, *, is_regional: bool = Fa
 
     q_audit = build_res.audits.get("quarantine") or {}
     bld_q = next((c["metrics"] for c in rep_dict["checks"] if c["check"] == "buildings_stl_structure_and_quality"), {})
+    gnd_m = next((c["metrics"] for c in rep_dict["checks"] if c["check"] == "buildings_grounding_exact_overlay"), {})
     summary = {
         "showcase": name,
         "recipe": yaml_rel,
@@ -296,6 +293,13 @@ def run_showcase(name: str, yaml_rel: str, title: str, *, is_regional: bool = Fa
             "min_angle_deg": bld_q.get("min_angle_deg"),
             "min_edge_len_m": bld_q.get("min_edge_len_m"),
         },
+        "roof_clearance_metrics": {
+            "roof_triangles_total": gnd_m.get("roof_triangles_total"),
+            "terrain_piercing_roof_triangles": gnd_m.get("terrain_piercing_roof_triangles"),
+            "affected_roof_triangle_area_m2": gnd_m.get("affected_roof_triangle_area_m2"),
+            "worst_roof_pierce_m": gnd_m.get("worst_roof_pierce_m"),
+            "min_roof_clearance_above_terrain_m": gnd_m.get("min_roof_clearance_above_terrain_m"),
+        },
         "build_elapsed_s": build_res.elapsed_s,
         "verify_elapsed_s": rep_dict["elapsed_s"],
         "overall_acceptance": rep_dict["overall_acceptance"],
@@ -303,55 +307,40 @@ def run_showcase(name: str, yaml_rel: str, title: str, *, is_regional: bool = Fa
         "terrain_mode": build_res.manifest["terrain"]["mode"],
         "terrain_suitability": build_res.manifest["terrain"]["suitability"],
         "geometry_changes_count": build_res.manifest["buildings"]["geometry_changes_count"],
+        "source_integrity": {
+            "incomplete_relations_total": build_res.manifest.get("source_integrity", {}).get("incomplete_relations_total", 0),
+            "incomplete_relations_in_domain": build_res.manifest.get("source_integrity", {}).get("incomplete_relations_in_domain", 0),
+        },
         "total_elapsed_s": round(time.perf_counter() - t0, 2),
     }
 
-    if is_regional:
-        # Run experimental regional thinning + disjoint inventory audit with actual meridian convergence!
-        dom_d = build_res.manifest["domain"]["delivered_domain_local"]
-        merid_conv = float(build_res.manifest["domain"]["local_transform"].get("meridian_convergence_deg", 0.0))
-        ext = Extent2D(dom_d["xmin"], dom_d["ymin"], dom_d["xmax"], dom_d["ymax"])
-        t_surf, _ = build_flat_terrain(ext, resolution_m=cfg.terrain.resolution_m)
+    if is_regional or cfg.regional_experimental.enabled:
         reg_dir = build_res.output_dir / "regional_experimental"
-        reg_cfg = RegionalThinningConfig(
-            soft_triangle_target=max(10_000, build_res.total_triangles // 3),
-            perimeter_clearance_m=200.0,
-            tile_size_m=250.0,
-            anchors=(ProtectionAnchor("domain_core", 0.0, 0.0, 2000.0),),
+        reg_summary = build_res.audits.get("regional_experimental") or json.loads(
+            (reg_dir / "regional_summary.json").read_text(encoding="utf-8")
         )
-        reg_res = run_experimental_regional_thinning(
-            build_res.output_dir / CANONICAL_FILES["buildings_stl"],
-            build_res.output_dir / CANONICAL_FILES["buildings_roles"],
-            build_res.output_dir / CANONICAL_FILES["buildings_catalog"],
-            t_surf,
-            ext,
-            reg_dir,
-            config=reg_cfg,
-            meridian_convergence_deg=merid_conv,
-        )
-        inv_chk = verify_regional_disjoint_inventory(
-            build_res.output_dir / CANONICAL_FILES["buildings_stl"],
-            build_res.output_dir / CANONICAL_FILES["buildings_catalog"],
-            reg_res.retained_stl_path,
-            reg_res.retained_catalog_path,
-            reg_res.removed_catalog_path,
-            residual_tiles_path=reg_res.residual_tiles_path,
-            perimeter_clearance_m=200.0,
-            domain_bounds_xy=(ext.xmin, ext.ymin, ext.xmax, ext.ymax),
-        )
+        inv_chk_d = next((c for c in rep_dict["checks"] if c["check"] == "regional_disjoint_inventory"), {})
+        inv_status = str(inv_chk_d.get("status", "MISSING"))
         summary["regional_experimental"] = {
-            **reg_res.summary,
-            "independent_disjoint_inventory_status": inv_chk.status.value,
-            "independent_disjoint_inventory_metrics": inv_chk.metrics,
+            **reg_summary,
+            "independent_disjoint_inventory_status": inv_status,
+            "independent_disjoint_inventory_metrics": inv_chk_d.get("metrics", {}),
         }
-        print("  Regional disjoint inventory:", inv_chk.status.value, reg_res.summary["retained_groups"], "/", reg_res.summary["full_groups"], flush=True)
+        print(
+            "  Regional disjoint inventory:",
+            inv_status,
+            reg_summary.get("retained_groups"),
+            "/",
+            reg_summary.get("full_groups"),
+            flush=True,
+        )
         render_regional_showcase(
             build_res.output_dir,
             reg_dir,
             SHOWCASE_DOCS_DIR / f"{name}_render.png",
             title,
-            f"Retained={reg_res.summary['retained_groups']:,} | Removed={reg_res.summary['removed_groups']:,} | "
-            f"Disjoint Inventory={inv_chk.status.value} | Geometry={rep_dict['assessments']['geometry_validity']}",
+            f"Retained={reg_summary['retained_groups']:,} | Removed={reg_summary['removed_groups']:,} | "
+            f"Disjoint Inventory={inv_status} | Geometry={rep_dict['assessments']['geometry_validity']}",
         )
     else:
         render_urban_showcase(

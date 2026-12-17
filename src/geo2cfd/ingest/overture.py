@@ -1,4 +1,4 @@
-"""Versioned Overture Maps Buildings & Building Parts GeoParquet loader (Astra audit §4.3).
+"""Versioned Overture Maps Buildings & Building Parts GeoParquet loader.
 
 Key P0/P1 requirements enforced:
 - Supports BOTH ``building`` and ``building_part`` datasets, preserving parent ``building_id``
@@ -121,7 +121,7 @@ def load_overture_parquet(
     ]
     read_cols = [c for c in desired if c in avail_cols]
 
-    # Exact bbox OVERLAP filter (Astra §4.3): xmin <= AOI.xmax AND xmax >= AOI.xmin AND ...
+    # Exact bbox OVERLAP filter: xmin <= AOI.xmax AND xmax >= AOI.xmin AND ...
     flt = None
     if aoi_lonlat_bbox is not None and "bbox" in avail_cols:
         lo0, la0, lo1, la1 = aoi_lonlat_bbox

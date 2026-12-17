@@ -1,4 +1,4 @@
-"""Copernicus GLO-30 COG DSM fetcher reading native raster transforms (Astra audit §4.4).
+"""Copernicus GLO-30 COG DSM fetcher reading native raster transforms.
 
 Explicitly tags every materialized GeoTIFF with ``GEO2CFD_SURFACE_TYPE=dsm`` and Copernicus
 attribution so the P0 DSM guardrail ALWAYS recognizes it (never mistaken for bare-earth DTM).

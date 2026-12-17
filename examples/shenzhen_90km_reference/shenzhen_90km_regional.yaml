@@ -50,11 +50,32 @@ regional_experimental:
   coastal_belt_m: 300.0
   z0_land_background_m: 0.03
   z0_water_background_m: 0.0005
-  anchors_local_xy_r_m:
-    futian_cbd: [31288.4, 15423.8, 2200.0]
-    houhai_szbay: [19819.7, 13008.3, 2200.0]
-    luohu_caiwuwei: [36895.1, 16322.0, 2200.0]
-    nanshan_hitech_south: [19862.5, 15510.1, 2200.0]
-    qianhai_cbd: [18150.0, 12650.0, 2200.0]
-    station_59493: [29200.0, 14650.0, 3000.0]
-    station_ZGSZ: [9500.0, 25300.0, 3000.0]
+  anchors:
+    - name: futian_cbd
+      x_local_m: 31288.4
+      y_local_m: 15423.8
+      radius_m: 2200.0
+    - name: houhai_szbay
+      x_local_m: 19819.7
+      y_local_m: 13008.3
+      radius_m: 2200.0
+    - name: luohu_caiwuwei
+      x_local_m: 36895.1
+      y_local_m: 16322.0
+      radius_m: 2200.0
+    - name: nanshan_hitech_south
+      x_local_m: 19862.5
+      y_local_m: 15510.1
+      radius_m: 2200.0
+    - name: qianhai_cbd
+      x_local_m: 18150.0
+      y_local_m: 12650.0
+      radius_m: 2200.0
+    - name: station_59493
+      x_local_m: 29200.0
+      y_local_m: 14650.0
+      radius_m: 3000.0
+    - name: station_ZGSZ
+      x_local_m: 9500.0
+      y_local_m: 25300.0
+      radius_m: 3000.0

@@ -12,8 +12,15 @@
     "min_angle_deg": 0.0463,
     "min_edge_len_m": 0.088388
   },
-  "build_elapsed_s": 0.545,
-  "verify_elapsed_s": 1.1405,
+  "roof_clearance_metrics": {
+    "roof_triangles_total": 1182,
+    "terrain_piercing_roof_triangles": 0,
+    "affected_roof_triangle_area_m2": 0.0,
+    "worst_roof_pierce_m": 0.0,
+    "min_roof_clearance_above_terrain_m": 9.9
+  },
+  "build_elapsed_s": 0.551,
+  "verify_elapsed_s": 1.1507,
   "overall_acceptance": "PASS",
   "assessments": {
     "geometry_validity": "PASS",
@@ -24,12 +31,10 @@
   },
   "terrain_mode": "flat",
   "terrain_suitability": "flat_idealized",
-  "geometry_changes_count": 20,
-  "total_elapsed_s": 1.69,
-  "roof_clearance_metrics": {
-    "roof_triangles_total": 1182,
-    "terrain_piercing_roof_triangles": 0,
-    "roof_pierced_area_m2": 0.0,
-    "worst_roof_pierce_m": 0.0
-  }
+  "geometry_changes_count": 65,
+  "source_integrity": {
+    "incomplete_relations_total": 0,
+    "incomplete_relations_in_domain": 0
+  },
+  "total_elapsed_s": 1.71
 }

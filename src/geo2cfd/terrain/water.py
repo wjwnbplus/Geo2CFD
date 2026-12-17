@@ -1,4 +1,4 @@
-"""Four-state spatial water classification and coastal belt utilities (Astra audit §1.4).
+"""Four-state spatial water classification and coastal belt utilities.
 
 Replaces global zero-elevation ocean heuristics with explicit four-state classification:
   - ``WaterState.LAND`` (0)
@@ -6,8 +6,7 @@ Replaces global zero-elevation ocean heuristics with explicit four-state classif
   - ``WaterState.WATER_OCEAN`` (2)
   - ``WaterState.UNKNOWN`` (3)
 
-Explicitly handles empty ocean masks in distance transforms (fixing Astra's reproduced
-79-cell false coastal belt bug on land-only rasters).
+Explicitly handles empty ocean masks in distance transforms (preventing false coastal-belt artifacts on land-only rasters).
 """
 from __future__ import annotations
 

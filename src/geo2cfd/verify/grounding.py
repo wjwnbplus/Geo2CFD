@@ -1,9 +1,9 @@
 """Independent building grounding verifier using exact terrain-triangle overlay.
 
-Instead of sampling only triangle vertices and centroid (which misses interior terrain
-peaks, ridges, and pits — Astra audit §6.1–6.2), every downward-facing building triangle
-is clipped analytically against all overlapping triangles of the delivered ``terrain.stl``
-to obtain exact ``[T_min, T_max]`` extrema over the full triangle interior.
+Instead of sampling only triangle vertices and centroid (which can miss interior terrain
+peaks, ridges, and pits), every downward-facing building triangle is clipped analytically
+against all overlapping triangles of the delivered ``terrain.stl`` to obtain exact
+``[T_min, T_max]`` extrema over the full triangle interior.
 
 Zero runtime imports from geo2cfd production geometry/terrain/fusion/regional modules.
 """
@@ -128,7 +128,7 @@ def verify_building_grounding(
             if pierce_amt > worst_pierce_m:
                 worst_pierce_m = pierce_amt
 
-    # Also verify upward roof triangles for terrain peak penetration (Astra P1-1!)
+    # Also verify upward roof triangles for terrain peak penetration
     up_indices = np.nonzero(unit_z > 0.95)[0]
     total_roof = int(len(up_indices))
     if sample_limit is not None and total_roof > sample_limit:
@@ -184,7 +184,8 @@ def verify_building_grounding(
         )
     if n_roof_piercing > 0:
         findings.append(
-            f"{n_roof_piercing} roof triangles ({roof_pierced_area_m2:.2f} m^2) are pierced by terrain "
+            f"{n_roof_piercing} roof triangle(s) (total affected roof triangle area: {roof_pierced_area_m2:.2f} m^2, "
+            f"upper bound on clipped intersection area) are pierced by terrain "
             f"(worst terrain-above-roof pierce: {worst_roof_pierce_m:.3f} m"
             f"{'; tolerated only under explicit DSM override' if allow_dsm_roof_overlap else ''})."
         )
@@ -211,6 +212,7 @@ def verify_building_grounding(
             "roof_triangles_total": total_roof,
             "terrain_piercing_roof_triangles": n_roof_piercing,
             "out_of_terrain_roof_triangles": n_roof_oob,
+            "affected_roof_triangle_area_m2": round(roof_pierced_area_m2, 3),
             "roof_pierced_area_m2": round(roof_pierced_area_m2, 3),
             "worst_roof_pierce_m": round(worst_roof_pierce_m, 5) if n_roof_piercing > 0 else 0.0,
             "min_roof_clearance_above_terrain_m": None if min_roof_clear_m == float("inf") else round(min_roof_clear_m, 5),
@@ -276,6 +278,10 @@ def verify_catalog_footprint_grounding(
     else:
         indices = np.arange(n_rows)
 
+    n_tested = 0
+    n_skipped_soffit = 0
+    n_skipped_missing_wkb = 0
+    n_skipped_missing_zbot = 0
     n_floating = 0
     n_oob = 0
     min_embed = float("inf")
@@ -284,8 +290,16 @@ def verify_catalog_footprint_grounding(
         i = int(i_idx)
         wkb = wkbs[i]
         zbot = zbots[i]
-        if not wkb or zbot is None or has_soffit[i]:
+        if has_soffit[i]:
+            n_skipped_soffit += 1
             continue
+        if not wkb:
+            n_skipped_missing_wkb += 1
+            continue
+        if zbot is None:
+            n_skipped_missing_zbot += 1
+            continue
+        n_tested += 1
         geom = from_wkb(wkb)
         t_min, _, uncovered = terrain_mesh.polygon_z_extrema(geom)
         if uncovered > 1e-3 or not np.isfinite(t_min):
@@ -297,7 +311,15 @@ def verify_catalog_footprint_grounding(
         if emb < min_acceptable_embed_m:
             n_floating += 1
 
-    passed = (n_floating == 0) and (n_oob == 0)
+    n_skipped_total = n_skipped_soffit + n_skipped_missing_wkb + n_skipped_missing_zbot
+    skip_reasons: dict[str, int] = {}
+    if n_skipped_soffit > 0:
+        skip_reasons["has_elevated_soffit"] = n_skipped_soffit
+    if n_skipped_missing_wkb > 0:
+        skip_reasons["missing_footprint_wkb"] = n_skipped_missing_wkb
+    if n_skipped_missing_zbot > 0:
+        skip_reasons["missing_z_bot_m"] = n_skipped_missing_zbot
+
     findings: list[str] = []
     if n_oob > 0:
         findings.append(f"{n_oob} catalog footprints extend outside delivered terrain.")
@@ -305,15 +327,39 @@ def verify_catalog_footprint_grounding(
         findings.append(
             f"{n_floating} grounded catalog groups have exact polygon embedding < {min_acceptable_embed_m} m."
         )
+    if n_skipped_soffit > 0:
+        findings.append(
+            f"Skipped {n_skipped_soffit} group(s) with elevated soffits (covered instead by triangle-level grounding)."
+        )
+    if n_skipped_missing_wkb > 0 or n_skipped_missing_zbot > 0:
+        findings.append(
+            f"Skipped {n_skipped_missing_wkb} group(s) missing footprint_wkb and {n_skipped_missing_zbot} missing z_bot_m."
+        )
+
+    if n_floating > 0 or n_oob > 0:
+        status = VerificationStatus.FAIL
+    elif n_tested == 0 and n_rows > 0:
+        status = (
+            VerificationStatus.NOT_APPLICABLE
+            if (n_skipped_soffit > 0 and n_skipped_missing_wkb == 0 and n_skipped_missing_zbot == 0)
+            else VerificationStatus.INCONCLUSIVE
+        )
+    elif n_rows == 0:
+        status = VerificationStatus.NOT_APPLICABLE
+    else:
+        status = VerificationStatus.PASS
 
     return CheckResult(
         check=check_name,
         category=AssessmentCategory.GEOMETRY_VALIDITY,
-        status=VerificationStatus.PASS if passed else VerificationStatus.FAIL,
+        status=status,
         required_for_full=False,
-        coverage=CoverageInfo(tested=int(len(indices)), total=n_rows, sampling=sampling),
+        coverage=CoverageInfo(tested=n_tested, total=n_rows, sampling=sampling),
         metrics={
             "total_groups": n_rows,
+            "tested_groups": n_tested,
+            "skipped_groups": n_skipped_total,
+            "skip_reasons": skip_reasons,
             "floating_groups": n_floating,
             "out_of_terrain_groups": n_oob,
             "measured_min_group_embed_m": None if min_embed == float("inf") else round(min_embed, 5),

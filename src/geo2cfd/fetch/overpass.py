@@ -1,4 +1,4 @@
-"""Conservative adaptive-tiling Overpass fetcher with relation recursion & HTTP-200 remark detection (§4.2)."""
+"""Conservative adaptive-tiling Overpass fetcher with relation recursion and HTTP-200 remark detection."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -14,6 +14,7 @@ import requests
 
 from geo2cfd.constants import PACKAGE_VERSION
 from geo2cfd.fetch.lockfile import LockInputEntry, sha256_bytes, sha256_file
+from geo2cfd.ingest.osm_graph import merge_two_osm_elements
 
 
 USER_AGENT = f"Geo2CFD/{PACKAGE_VERSION} (open-source urban CFD geometry builder; fair-use adaptive fetcher)"
@@ -94,7 +95,7 @@ def _split_bbox_tiles(
 
 
 def _check_overpass_http200_remark(payload: dict[str, Any]) -> None:
-    """Detect Overpass runtime errors disguised inside HTTP 200 JSON responses (Astra §4.2)."""
+    """Detect Overpass runtime errors returned inside HTTP 200 JSON responses."""
     remark = str(payload.get("remark") or "").strip()
     if not remark:
         return
@@ -254,8 +255,7 @@ def fetch_overpass_buildings(
             if et and eid is not None:
                 key = (str(et), int(eid))
                 prev = merged_elements.get(key)
-                if prev is None or int(el.get("version") or 0) >= int(prev.get("version") or 0):
-                    merged_elements[key] = el
+                merged_elements[key] = el if prev is None else merge_two_osm_elements(prev, el)
 
         tile_meta.append(
             {

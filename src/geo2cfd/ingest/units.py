@@ -1,6 +1,6 @@
 """Unit-aware height/level parsing and configurable building function / floor-height models.
 
-Fixes all three Astra audit §3.1 unit-parsing defects:
+Unit-parsing invariants:
   - ``parse_height_m("120 ft")`` -> ``36.576 m`` (valid)
   - ``parse_height_m("40'6\"")`` -> ``12.3444 m`` (valid)
   - ``parse_height_m("10;20")`` -> ``None`` with ``status="ambiguous"`` (flagged, never silently 10.0)

@@ -1,11 +1,11 @@
 """2.5D single-shell stepped manifold kernel with post-planar-partition policy arbitration.
 
-Architecture follows Astra audit §3.4 & §5.1:
+Pipeline stages:
   Planar partition
         -> Atomic faces + covering member IDs
-        -> SourceTrustPolicy evaluates eligible occupancies (NO hardcoded source names here!)
+        -> SourceTrustPolicy evaluates eligible occupancies
         -> Vertical interval union
-        -> Policy-gated repair (strictly logged into ``geometry_changes`` ledger)
+        -> Policy-gated repair (logged into ``geometry_changes`` ledger)
         -> Frozen wall poles, CDT triangulation, mandatory ``roles`` sidecar, planar evidence
 """
 from __future__ import annotations
@@ -314,6 +314,15 @@ def extrude_isolated_prism(
     roles[nt_top : nt_top + nt_bot] = bot_role
     roles[nt_top + nt_bot :] = ROLE_FACADE
 
+    raw_valid = raw_geom if raw_geom.is_valid else make_valid(raw_geom)
+    in_area = float(raw_valid.area)
+    out_area = float(clean_poly.area)
+    fp_drift_pct = 100.0 * abs(out_area - in_area) / max(in_area, 1e-9)
+    try:
+        fp_sym_pct = 100.0 * float(clean_poly.symmetric_difference(raw_valid).area) / max(in_area, 1e-9)
+    except Exception:
+        fp_sym_pct = fp_drift_pct
+
     artifact = GroupMeshArtifact(
         group_id=group_id,
         recs=recs,
@@ -331,6 +340,9 @@ def extrude_isolated_prism(
         max_ar=float(topo["max_ar"]),
         min_angle_deg=float(topo["min_angle_deg"]),
         footprint_wkb=clean_poly.wkb,
+        input_footprint_area_m2=in_area,
+        footprint_area_drift_pct=round(fp_drift_pct, 6),
+        footprint_sym_diff_pct=round(fp_sym_pct, 6),
         planar_evidence=[{"area_m2": exact_area, "intervals": [[float(z_bot), float(z_top)]]}],
         member_records=[
             {
@@ -371,7 +383,11 @@ def _build_stepped_shell_attempt(
 
         if simplify_tol > 0.0:
             gs = g.simplify(simplify_tol, preserve_topology=True)
-            if not gs.is_empty and gs.is_valid and gs.area >= (1.0 - max(0.10, repair_policy.max_simplify_area_drift_frac)) * g.area:
+            if (
+                not gs.is_empty
+                and gs.is_valid
+                and abs(gs.area - g.area) <= repair_policy.max_simplify_area_drift_frac * max(float(g.area), 1e-9)
+            ):
                 if abs(gs.area - g.area) > 1e-6 or len(gs.exterior.coords) != len(g.exterior.coords):
                     changes.append(
                         GeometryChangeRecord(
@@ -564,7 +580,7 @@ def _build_stepped_shell_attempt(
     if not faces:
         return SteppedShellResult(ok=False, error="empty_planar_partition")
 
-    # Stage 2: Post-planar-partition policy arbitration (Astra §5.1 critical boundary!)
+    # Stage 2: Post-planar-partition policy arbitration
     active_faces: list[Polygon] = []
     face_intervals: list[list[tuple[float, float]]] = []
     face_t_minmax: list[tuple[float, float]] = []
@@ -747,7 +763,7 @@ def _build_stepped_shell_attempt(
                 else:
                     edge_adj[(v, u)].append((f_idx, -1))
 
-    # Policy-gated horizontal chessboard / enclosed-void repairs (Astra audit §3.4!)
+    # Policy-gated horizontal chessboard / enclosed-void repairs
     face_bnd_edges: list[list[tuple[int, int]]] = [[] for _ in range(len(active_faces))]
     for ek, adj_list in edge_adj.items():
         for f_idx, _sgn in adj_list:
@@ -1071,6 +1087,67 @@ def _build_stepped_shell_attempt(
     z_bot_min = float(verts_f32[:, :, 2].min())
     z_top_max = float(verts_f32[:, :, 2].max())
 
+    # End-to-end input-vs-output footprint fidelity audit
+    raw_valid_geoms = [
+        m["geom"] if m["geom"].is_valid else make_valid(m["geom"])
+        for m in members
+        if m.get("geom") is not None and not m["geom"].is_empty
+    ]
+    raw_union = unary_union(raw_valid_geoms) if raw_valid_geoms else fp_union
+    in_area = float(raw_union.area)
+    out_area = float(fp_union.area)
+    area_diff = abs(out_area - in_area)
+    fp_drift_frac = area_diff / max(in_area, 1e-9)
+    try:
+        fp_sym_frac = float(fp_union.symmetric_difference(raw_union).area) / max(in_area, 1e-9)
+    except Exception:
+        fp_sym_frac = fp_drift_frac
+
+    has_auth_area_change = any(
+        c.operation
+        in (
+            "hole_dropped",
+            "ghost_skirt_suppressed",
+            "pinch_relief_cut",
+            "enclosed_void_filled",
+            "footprint_simplified",
+        )
+        for c in changes
+    )
+    if (
+        not has_auth_area_change
+        and not cross_source_contests
+        and area_diff > 0.25
+        and fp_drift_frac > max(repair_policy.max_simplify_area_drift_frac, 0.005)
+    ):
+        return SteppedShellResult(
+            ok=False,
+            error=f"footprint_fidelity_drift_exceeded({fp_drift_frac * 100.0:.2f}%)",
+            geometry_changes=changes,
+            cross_source_contests=cross_source_contests,
+        )
+
+    if area_diff > 1e-3 and not has_auth_area_change:
+        changes.append(
+            GeometryChangeRecord(
+                group_id=group_id,
+                operation="planar_quantization_cleanup",
+                reason="xy_grid_quantization_or_planar_partition_delta",
+                threshold=f"xy_grid={xy_grid:.6f}m",
+                affected_source_ids=tuple(sorted({str(m.get("src_id", "")) for m in members})),
+                area_before_m2=in_area,
+                area_after_m2=out_area,
+                volume_before_m3=float(v_ref * (in_area / max(out_area, 1e-9))),
+                volume_after_m3=float(v_ref),
+                holes_before=0,
+                holes_after=0,
+                elevation_delta_m=0.0,
+                changes_physical_connectivity=False,
+                original_wkb=raw_union.wkb,
+                resulting_wkb=fp_union.wkb,
+            )
+        )
+
     member_records = [
         {
             **{k: v for k, v in m.items() if k != "geom"},
@@ -1101,6 +1178,9 @@ def _build_stepped_shell_attempt(
         max_ar=float(topo["max_ar"]),
         min_angle_deg=float(topo["min_angle_deg"]),
         footprint_wkb=fp_union.wkb,
+        input_footprint_area_m2=in_area,
+        footprint_area_drift_pct=round(fp_drift_frac * 100.0, 6),
+        footprint_sym_diff_pct=round(fp_sym_frac * 100.0, 6),
         planar_evidence=planar_evidence,
         member_records=member_records,
         geometry_changes=changes,

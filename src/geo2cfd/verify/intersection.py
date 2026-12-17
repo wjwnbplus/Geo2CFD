@@ -292,7 +292,7 @@ def verify_self_intersections(
     bmin = tri_verts.min(axis=1) - eps
     bmax = tri_verts.max(axis=1) + eps
 
-    # Exact C++ R-tree broad phase in XY followed by vectorized Z-AABB filter (zero false negatives!)
+    # Exact C++ R-tree broad phase in XY followed by vectorized Z-AABB filter
     xy_boxes = shapely.box(bmin[:, 0], bmin[:, 1], bmax[:, 0], bmax[:, 1])
     tree = STRtree(xy_boxes)
     pairs = tree.query(xy_boxes, predicate="intersects")

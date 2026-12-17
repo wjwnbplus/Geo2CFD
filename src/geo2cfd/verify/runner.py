@@ -1,14 +1,15 @@
 """Top-level independent verification runner with --quick / --full / --profile levels.
 
-Computes five orthogonal assessments (Astra audit §6.3):
+Computes five orthogonal assessments:
   1. geometry_validity
   2. terrain_suitability
   3. input_completeness
   4. modeling_fidelity
   5. solver_acceptance
 
-Enforces the strict full-pass rule: in FULL mode, any missing required artifact or any
-FAIL / SKIPPED / INCONCLUSIVE required check prevents ``geometry_validity == PASS``.
+In FULL and PROFILE modes, any missing required artifact, incomplete SHA256 coverage,
+manifest semantic mismatch, unverified regional output, or FAIL / SKIPPED / INCONCLUSIVE
+required check prevents ``overall_acceptance == PASS``.
 
 Zero runtime imports from geo2cfd production geometry/terrain/fusion/regional modules.
 """
@@ -34,7 +35,12 @@ from geo2cfd.contracts.audit import (
     VerificationStatus,
 )
 from geo2cfd.contracts.terrain import TerrainMode, TerrainSuitability
-from geo2cfd.verify.catalog import verify_catalog_and_group_volumes, verify_roles_sidecar
+from geo2cfd.verify.catalog import (
+    verify_catalog_and_group_volumes,
+    verify_members_and_changes_parquets,
+    verify_regional_disjoint_inventory,
+    verify_roles_sidecar,
+)
 from geo2cfd.verify.features import verify_above_ground_features
 from geo2cfd.verify.grounding import verify_building_grounding, verify_catalog_footprint_grounding
 from geo2cfd.verify.intersection import verify_self_intersections
@@ -43,6 +49,25 @@ from geo2cfd.verify.terrain import verify_terrain_stl
 from geo2cfd.verify.topology import verify_closed_shell_topology, verify_with_trimesh_optional
 
 SUPPORTED_VERIFICATION_PROFILES = frozenset({"shenzhen-v31", "strict-quality"})
+PIPELINE_AUDIT_JSON_FILES = (
+    "underground_audit.json",
+    "fusion_and_height_audit.json",
+    "quarantine_audit.json",
+    "attribution_report.json",
+)
+REGIONAL_REQUIRED_FILES = (
+    "regional_experimental/buildings_retained.stl",
+    "regional_experimental/buildings_retained.roles.uint8",
+    "regional_experimental/buildings_retained_catalog.parquet",
+    "regional_experimental/buildings_removed_catalog.parquet",
+    "regional_experimental/z0_residual_tiles.parquet",
+    "regional_experimental/regional_summary.json",
+    "regional_experimental/regional_manifest.json",
+)
+
+
+class UnknownVerificationProfileError(ValueError):
+    """Raised when an unsupported verification ``--profile`` name is requested."""
 
 
 def _load_manifest(output_dir: pathlib.Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -59,7 +84,7 @@ def _load_manifest(output_dir: pathlib.Path) -> tuple[dict[str, Any] | None, str
 
 
 def _evaluate_terrain_suitability(manifest: dict[str, Any] | None) -> CheckResult:
-    """Evaluate terrain suitability independently from geometric correctness (Astra §1.1 & §6.3)."""
+    """Evaluate terrain suitability independently from geometric correctness."""
     if manifest is None:
         return CheckResult(
             check="terrain_suitability_declaration",
@@ -137,8 +162,8 @@ def _evaluate_contract_and_completeness(
     manifest: dict[str, Any] | None,
     manifest_err: str | None,
     actual_hashes: dict[str, str],
-) -> tuple[CheckResult, CheckResult, CheckResult]:
-    """Check canonical artifact presence, manifest SHA256 integrity, and geometry contract (P0-4)."""
+) -> tuple[CheckResult, CheckResult, CheckResult, CheckResult]:
+    """Check canonical artifact presence, complete SHA256 coverage, source relation integrity, and contract."""
     required_files = [
         CANONICAL_FILES["terrain_stl"],
         CANONICAL_FILES["buildings_stl"],
@@ -152,8 +177,15 @@ def _evaluate_contract_and_completeness(
     if features_declared:
         required_files.append(CANONICAL_FILES["features_obj"])
 
-    present = [f for f in required_files if (output_dir / f).exists()]
-    missing = [f for f in required_files if not (output_dir / f).exists()]
+    if bool((manifest or {}).get("pipeline_audits_required", False)):
+        required_files.extend(PIPELINE_AUDIT_JSON_FILES)
+
+    reg_enabled = bool(((manifest or {}).get("regional_experimental") or {}).get("enabled", False))
+    if reg_enabled:
+        required_files.extend(REGIONAL_REQUIRED_FILES)
+
+    present = [f for f in required_files if (output_dir / f).exists() and (output_dir / f).stat().st_size > 0]
+    missing = [f for f in required_files if f not in present]
 
     comp_check = CheckResult(
         check="canonical_artifacts_completeness",
@@ -162,10 +194,11 @@ def _evaluate_contract_and_completeness(
         required_for_full=True,
         coverage=CoverageInfo(tested=len(present), total=len(required_files), sampling=False),
         metrics={"present": present, "missing": missing},
-        findings=tuple(f"Missing required canonical artifact: {m}" for m in missing),
+        findings=tuple(f"Missing or empty required artifact: {m}" for m in missing),
     )
 
-    # Full manifest artifacts_sha256 integrity check (P0-4)
+    # Full manifest artifacts_sha256 integrity check: ALL required non-manifest files MUST be covered!
+    required_hashed = [f for f in required_files if f != CANONICAL_FILES["manifest"]]
     declared_hashes = (manifest or {}).get("artifacts_sha256")
     if manifest is None:
         hash_check = CheckResult(
@@ -173,7 +206,7 @@ def _evaluate_contract_and_completeness(
             category=AssessmentCategory.INPUT_COMPLETENESS,
             status=VerificationStatus.FAIL,
             required_for_full=True,
-            coverage=CoverageInfo(tested=0, total=1, sampling=False),
+            coverage=CoverageInfo(tested=0, total=len(required_hashed), sampling=False),
             findings=(manifest_err or "Cannot verify artifact hashes without manifest.json.",),
         )
     elif not isinstance(declared_hashes, dict) or not declared_hashes:
@@ -182,10 +215,11 @@ def _evaluate_contract_and_completeness(
             category=AssessmentCategory.INPUT_COMPLETENESS,
             status=VerificationStatus.FAIL,
             required_for_full=True,
-            coverage=CoverageInfo(tested=0, total=1, sampling=False),
+            coverage=CoverageInfo(tested=0, total=len(required_hashed), sampling=False),
             findings=("manifest.json is missing required non-empty 'artifacts_sha256' integrity map.",),
         )
     else:
+        missing_from_hash_map = [f for f in required_hashed if f not in declared_hashes]
         missing_declared: list[str] = []
         mismatched_declared: list[str] = []
         for fname, exp_sha in sorted(declared_hashes.items()):
@@ -198,6 +232,8 @@ def _evaluate_contract_and_completeness(
             if str(exp_sha).lower() != act_sha.lower():
                 mismatched_declared.append(str(fname))
         h_findings: list[str] = []
+        for uh in missing_from_hash_map:
+            h_findings.append(f"Required artifact is absent from manifest.artifacts_sha256: {uh}")
         for mf in missing_declared:
             h_findings.append(f"Artifact declared in manifest.artifacts_sha256 is missing: {mf}")
         for mm in mismatched_declared:
@@ -209,16 +245,43 @@ def _evaluate_contract_and_completeness(
             required_for_full=True,
             coverage=CoverageInfo(
                 tested=len(declared_hashes) - len(missing_declared),
-                total=len(declared_hashes),
+                total=max(len(declared_hashes), len(required_hashed)),
                 sampling=False,
             ),
             metrics={
                 "declared_artifacts": len(declared_hashes),
+                "required_hashed_artifacts": len(required_hashed),
+                "missing_from_hash_map": missing_from_hash_map,
                 "missing_declared": missing_declared,
                 "mismatched_sha256": mismatched_declared,
             },
             findings=tuple(h_findings),
         )
+
+    # Source OSM relation completeness check (missing relation members in delivered domain)
+    src_int = (manifest or {}).get("source_integrity") or {}
+    inc_in_domain = int(src_int.get("incomplete_relations_in_domain", 0) or 0)
+    inc_total = int(src_int.get("incomplete_relations_total", 0) or 0)
+    inc_list = src_int.get("incomplete_relations") or []
+    src_findings: list[str] = []
+    if inc_in_domain > 0:
+        sample_ids = [str(item.get("relation_id", "?")) for item in inc_list[:10] if isinstance(item, dict)]
+        src_findings.append(
+            f"{inc_in_domain} OSM building/multipolygon relation(s) inside the requested AOI have missing or "
+            f"unreconstructable members ({sample_ids}); cannot emit an unconditional completeness PASS."
+        )
+    source_rel_check = CheckResult(
+        check="source_relation_integrity",
+        category=AssessmentCategory.INPUT_COMPLETENESS,
+        status=VerificationStatus.PASS if not src_findings else VerificationStatus.FAIL,
+        required_for_full=True,
+        coverage=CoverageInfo(tested=1, total=1, sampling=False),
+        metrics={
+            "incomplete_relations_total": inc_total,
+            "incomplete_relations_in_domain": inc_in_domain,
+        },
+        findings=tuple(src_findings),
+    )
 
     if manifest is None:
         contract_check = CheckResult(
@@ -231,11 +294,16 @@ def _evaluate_contract_and_completeness(
         )
     else:
         gc = manifest.get("geometry_contract")
+        length_unit = manifest.get("length_unit")
         assembly = manifest.get("assembly") or {}
         findings: list[str] = []
         if gc != GEOMETRY_CONTRACT_EMBEDDED_SOLIDS:
             findings.append(
-                f"Unsupported or missing geometry_contract={gc!r} (v0.1 requires {GEOMETRY_CONTRACT_EMBEDDED_SOLIDS!r})."
+                f"Unsupported or missing geometry_contract={gc!r} (requires {GEOMETRY_CONTRACT_EMBEDDED_SOLIDS!r})."
+            )
+        if str(length_unit or "").strip().lower() != "m":
+            findings.append(
+                f"Unsupported or invalid manifest length_unit={length_unit!r} (delivered meshes must be in meters 'm')."
             )
         if assembly.get("closed_fluid_domain") is True:
             findings.append(
@@ -251,18 +319,18 @@ def _evaluate_contract_and_completeness(
             status=VerificationStatus.PASS if not findings else VerificationStatus.FAIL,
             required_for_full=True,
             coverage=CoverageInfo(tested=1, total=1, sampling=False),
-            metrics={"geometry_contract": gc, "assembly": assembly},
+            metrics={"geometry_contract": gc, "length_unit": length_unit, "assembly": assembly},
             findings=tuple(findings),
         )
 
-    return comp_check, hash_check, contract_check
+    return comp_check, hash_check, source_rel_check, contract_check
 
 
 def _compute_overall_acceptance(
     checks: list[CheckResult],
     level: VerificationLevel,
 ) -> VerificationStatus:
-    """Compute global acceptance strictly from ALL required checks across ALL categories (P0-2)."""
+    """Compute global acceptance strictly from ALL required checks across ALL categories."""
     if any(c.status == VerificationStatus.FAIL for c in checks):
         return VerificationStatus.FAIL
 
@@ -325,7 +393,7 @@ def verify_artifact_directory(
 ) -> VerificationReport:
     """Run independent verification on a Geo2CFD canonical artifact directory."""
     if profile is not None and profile not in SUPPORTED_VERIFICATION_PROFILES:
-        raise ValueError(
+        raise UnknownVerificationProfileError(
             f"Unknown verification profile {profile!r}. "
             f"Supported profiles: {sorted(SUPPORTED_VERIFICATION_PROFILES)}."
         )
@@ -341,11 +409,12 @@ def verify_artifact_directory(
             hashes[fname] = sha256_file(p)
 
     manifest, manifest_err = _load_manifest(output_dir)
-    comp_check, hash_check, contract_check = _evaluate_contract_and_completeness(
+    comp_check, hash_check, source_rel_check, contract_check = _evaluate_contract_and_completeness(
         output_dir, manifest, manifest_err, hashes
     )
     checks.append(comp_check)
     checks.append(hash_check)
+    checks.append(source_rel_check)
     checks.append(contract_check)
     terrain_suit_check = _evaluate_terrain_suitability(manifest)
     checks.append(terrain_suit_check)
@@ -354,10 +423,11 @@ def verify_artifact_directory(
     emb_meta = (manifest or {}).get("embedding") or {}
     req_embed_m = float(emb_meta.get("requested_depth_m", DEFAULT_EMBED_TARGET_M))
     min_acc_embed_m = float(emb_meta.get("min_acceptable_depth_m", DEFAULT_MIN_ACCEPTABLE_EMBED_M))
-    terrain_mode_str = str(((manifest or {}).get("terrain") or {}).get("mode", "")).lower()
-    is_dsm_override = terrain_mode_str == TerrainMode.DSM.value or bool(
-        ((manifest or {}).get("terrain") or {}).get("experimental_dsm_override", False)
-    )
+    terrain_meta = (manifest or {}).get("terrain") or {}
+    terrain_mode_str = str(terrain_meta.get("mode", "")).lower()
+    raw_dsm_override = terrain_meta.get("experimental_dsm_override", False)
+    # Require BOTH mode == "dsm" AND explicit boolean True override before tolerating roof overlap
+    is_dsm_override = (terrain_mode_str == TerrainMode.DSM.value) and (raw_dsm_override is True)
 
     # 1. Terrain STL
     terrain_path = output_dir / CANONICAL_FILES["terrain_stl"]
@@ -407,14 +477,56 @@ def verify_artifact_directory(
             checks.append(role_check)
 
             catalog_path = output_dir / CANONICAL_FILES["buildings_catalog"]
+            cat_check = verify_catalog_and_group_volumes(
+                bld_stl,
+                catalog_path,
+                roles=roles_arr,
+                require_planar_evidence=(not is_quick),
+            )
+            checks.append(cat_check)
+
             checks.append(
-                verify_catalog_and_group_volumes(
-                    bld_stl,
+                verify_members_and_changes_parquets(
+                    output_dir / CANONICAL_FILES["building_members"],
+                    output_dir / CANONICAL_FILES["geometry_changes"],
                     catalog_path,
-                    roles=roles_arr,
-                    require_planar_evidence=(not is_quick),
+                    manifest=manifest,
                 )
             )
+
+            # Manifest semantic count cross-checks against verified binary/Parquet artifacts
+            if manifest is not None:
+                sem_findings: list[str] = []
+                b_meta = manifest.get("buildings") or {}
+                t_meta = manifest.get("terrain") or {}
+                actual_groups = int(cat_check.metrics.get("total_groups", 0))
+                if "groups" in b_meta and int(b_meta["groups"]) != actual_groups:
+                    sem_findings.append(
+                        f"Manifest buildings.groups ({b_meta['groups']}) disagrees with buildings_catalog.parquet ({actual_groups})."
+                    )
+                if "triangles" in b_meta and int(b_meta["triangles"]) != bld_stl.n_triangles:
+                    sem_findings.append(
+                        f"Manifest buildings.triangles ({b_meta['triangles']}) disagrees with buildings.stl ({bld_stl.n_triangles})."
+                    )
+                if terrain_mesh is not None and "triangles" in t_meta and int(t_meta["triangles"]) != len(terrain_mesh.verts):
+                    sem_findings.append(
+                        f"Manifest terrain.triangles ({t_meta['triangles']}) disagrees with terrain.stl ({len(terrain_mesh.verts)})."
+                    )
+                checks.append(
+                    CheckResult(
+                        check="manifest_semantic_counts",
+                        category=AssessmentCategory.MODELING_FIDELITY,
+                        status=VerificationStatus.PASS if not sem_findings else VerificationStatus.FAIL,
+                        required_for_full=True,
+                        coverage=CoverageInfo(tested=3, total=3, sampling=False),
+                        metrics={
+                            "actual_building_groups": actual_groups,
+                            "actual_building_triangles": bld_stl.n_triangles,
+                            "actual_terrain_triangles": len(terrain_mesh.verts) if terrain_mesh is not None else None,
+                        },
+                        findings=tuple(sem_findings),
+                    )
+                )
 
             if terrain_mesh is not None:
                 checks.append(
@@ -500,6 +612,94 @@ def verify_artifact_directory(
     finally:
         if bld_stl is not None:
             bld_stl.close()
+
+    # 4a. Integrated regional_experimental verification whenever enabled or present on disk
+    reg_dir = output_dir / "regional_experimental"
+    reg_meta = (manifest or {}).get("regional_experimental") or {}
+    if bool(reg_meta.get("enabled", False)) or reg_dir.exists():
+        reg_manifest_path = reg_dir / "regional_manifest.json"
+        reg_man_data: dict[str, Any] = {}
+        reg_hash_findings: list[str] = []
+        if not reg_manifest_path.exists():
+            reg_hash_findings.append("regional_experimental/regional_manifest.json is missing.")
+        else:
+            try:
+                reg_man_data = json.loads(reg_manifest_path.read_text(encoding="utf-8"))
+                reg_hashes = reg_man_data.get("artifacts_sha256") or {}
+                if not isinstance(reg_hashes, dict) or not reg_hashes:
+                    reg_hash_findings.append("regional_manifest.json is missing non-empty artifacts_sha256.")
+                else:
+                    for rf_name, exp_sha in sorted(reg_hashes.items()):
+                        rp_file = reg_dir / str(rf_name)
+                        if not rp_file.exists() or rp_file.stat().st_size == 0:
+                            reg_hash_findings.append(f"Regional artifact missing or empty: {rf_name}")
+                            continue
+                        act_sha = sha256_file(rp_file)
+                        if act_sha.lower() != str(exp_sha).lower():
+                            reg_hash_findings.append(f"Regional artifact SHA256 mismatch: {rf_name}")
+            except Exception as exc:
+                reg_hash_findings.append(f"Failed parsing regional_manifest.json: {exc}")
+
+        checks.append(
+            CheckResult(
+                check="regional_manifest_integrity",
+                category=AssessmentCategory.INPUT_COMPLETENESS,
+                status=VerificationStatus.PASS if not reg_hash_findings else VerificationStatus.FAIL,
+                required_for_full=True,
+                coverage=CoverageInfo(tested=1, total=1, sampling=False),
+                findings=tuple(reg_hash_findings),
+            )
+        )
+
+        ret_stl_path = reg_dir / "buildings_retained.stl"
+        ret_roles_path = reg_dir / "buildings_retained.roles.uint8"
+        ret_cat_path = reg_dir / "buildings_retained_catalog.parquet"
+        rem_cat_path = reg_dir / "buildings_removed_catalog.parquet"
+        tiles_path = reg_dir / "z0_residual_tiles.parquet"
+
+        ret_struct_check, ret_stl_obj = verify_stl_structure_and_quality(
+            ret_stl_path,
+            check_name="regional_retained_stl_structure_and_quality",
+            enforce_quality_gate=(profile == "strict-quality"),
+        )
+        checks.append(ret_struct_check)
+        try:
+            if ret_stl_obj is not None and ret_stl_obj.n_triangles > 0:
+                ret_topo_check, _ = verify_closed_shell_topology(
+                    ret_stl_obj, check_name="regional_retained_closed_shell_topology"
+                )
+                checks.append(ret_topo_check)
+                ret_role_check, _ = verify_roles_sidecar(
+                    ret_stl_obj, ret_roles_path, check_name="regional_retained_role_sidecar"
+                )
+                checks.append(ret_role_check)
+        finally:
+            if ret_stl_obj is not None:
+                ret_stl_obj.close()
+
+        dom_bnds = reg_man_data.get("domain_bounds_xy")
+        if dom_bnds is None and isinstance((manifest or {}).get("domain"), dict):
+            dl = (manifest["domain"].get("delivered_domain_local") or {})
+            if all(k in dl for k in ("xmin", "ymin", "xmax", "ymax")):
+                dom_bnds = [dl["xmin"], dl["ymin"], dl["xmax"], dl["ymax"]]
+        bnds_tuple = (
+            (float(dom_bnds[0]), float(dom_bnds[1]), float(dom_bnds[2]), float(dom_bnds[3]))
+            if isinstance(dom_bnds, (list, tuple)) and len(dom_bnds) == 4
+            else None
+        )
+        perim_clr = float(reg_man_data.get("perimeter_clearance_m", reg_meta.get("perimeter_clearance_m", 0.0)) or 0.0)
+        checks.append(
+            verify_regional_disjoint_inventory(
+                buildings_path,
+                output_dir / CANONICAL_FILES["buildings_catalog"],
+                ret_stl_path,
+                ret_cat_path,
+                rem_cat_path,
+                residual_tiles_path=tiles_path,
+                perimeter_clearance_m=perim_clr,
+                domain_bounds_xy=bnds_tuple,
+            )
+        )
 
     # 4b. Profile-specific acceptance checks
     if profile == "shenzhen-v31":

@@ -1,4 +1,4 @@
-"""Typed project YAML configuration schema for Geo2CFD."""
+"""Typed project YAML configuration schema with strict unknown-key rejection for Geo2CFD."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -12,16 +12,122 @@ from geo2cfd.contracts.domain import OriginPolicy, VerticalDatumKind, VerticalRe
 from geo2cfd.contracts.terrain import GroundReferenceMethod, TerrainMode
 
 
+class ConfigValidationError(ValueError):
+    """Raised when a YAML project configuration contains unknown keys or invalid field types."""
+
+
+def _reject_unknown_keys(section: dict[str, Any], allowed: frozenset[str], path_prefix: str) -> None:
+    unknown = sorted(set(section.keys()) - allowed)
+    if unknown:
+        raise ConfigValidationError(
+            f"Unknown configuration key(s) in '{path_prefix}': {unknown}. "
+            f"Allowed keys: {sorted(allowed)}."
+        )
+
+
+def _ensure_mapping(raw: Any, field_name: str) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigValidationError(
+            f"Configuration section '{field_name}' must be a YAML mapping, got {type(raw).__name__}."
+        )
+    return raw
+
+
 def _parse_strict_bool(raw: Any, field_name: str, default: bool = False) -> bool:
-    """Strictly parse a YAML boolean; NEVER silently coerce strings like 'false' to True (P1-4)."""
+    """Strictly parse a YAML boolean; reject strings such as 'false' or 'true'."""
     if raw is None:
         return default
     if isinstance(raw, bool):
         return raw
-    raise ValueError(
+    raise ConfigValidationError(
         f"Configuration field '{field_name}' must be a native YAML boolean (true/false), "
         f"got {type(raw).__name__}: {raw!r}."
     )
+
+
+_TOP_KEYS = frozenset(
+    {
+        "name",
+        "profile",
+        "output_dir",
+        "aoi",
+        "coordinates",
+        "terrain",
+        "inputs",
+        "fetch",
+        "heights",
+        "regional_experimental",
+    }
+)
+_AOI_KEYS = frozenset(
+    {
+        "lon_min",
+        "lat_min",
+        "lon_max",
+        "lat_max",
+        "acquisition_halo_m",
+        "horizontal_crs",
+        "origin_policy",
+        "explicit_origin_en",
+        "boundary_clip_policy",
+    }
+)
+_COORD_KEYS = frozenset({"horizontal_crs", "origin", "explicit_origin_en", "vertical_offset_m"})
+_TERRAIN_KEYS = frozenset(
+    {
+        "mode",
+        "path",
+        "constant_elevation_m",
+        "resolution_m",
+        "elevation_units",
+        "vertical_reference",
+        "nodata_policy",
+        "pit_repair",
+        "experimental_dsm_override",
+        "ground_reference_method",
+        "water_polygons_geojson",
+        "fabdem_water_profile",
+    }
+)
+_VREF_KEYS = frozenset({"kind", "crs", "geoid_grid", "geoid_grid_sha256", "transform_pipeline"})
+_PIT_KEYS = frozenset({"enabled"})
+_INPUT_KEYS = frozenset({"osm_json", "overture_buildings", "overture_parts", "lockfile"})
+_FETCH_KEYS = frozenset(
+    {
+        "overpass_enabled",
+        "overpass_endpoint",
+        "overture_enabled",
+        "overture_release",
+        "overture_fetch_parts",
+        "copernicus_dsm_enabled",
+        "cache_dir",
+    }
+)
+_HEIGHT_KEYS = frozenset(
+    {
+        "unresolved_policy",
+        "min_height_m",
+        "height_plausibility_max_m",
+        "floor_height_profile",
+    }
+)
+_REGIONAL_KEYS = frozenset(
+    {
+        "enabled",
+        "hard_triangle_budget",
+        "soft_triangle_target",
+        "perimeter_clearance_m",
+        "coastal_belt_m",
+        "tile_size_m",
+        "z0_land_background_m",
+        "z0_water_background_m",
+        "z0_policy_cap_m",
+        "anchors",
+    }
+)
+_ANCHOR_KEYS = frozenset({"name", "x_local_m", "y_local_m", "radius_m"})
 
 
 @dataclass
@@ -72,6 +178,8 @@ class TerrainConfig:
     pit_repair_enabled: bool = False
     experimental_dsm_override: bool = False
     ground_reference_method: GroundReferenceMethod = GroundReferenceMethod.SAMPLE_MEDIAN
+    water_polygons_geojson: str | None = None
+    fabdem_water_profile: bool = False
 
 
 @dataclass
@@ -124,10 +232,14 @@ class ProjectConfig:
     @classmethod
     def from_yaml(cls, path: pathlib.Path) -> ProjectConfig:
         path = pathlib.Path(path).resolve()
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = _ensure_mapping(loaded, "root")
+        _reject_unknown_keys(data, _TOP_KEYS, "root")
 
-        aoi_raw = data.get("aoi") or {}
-        coords_raw = data.get("coordinates") or {}
+        aoi_raw = _ensure_mapping(data.get("aoi"), "aoi")
+        _reject_unknown_keys(aoi_raw, _AOI_KEYS, "aoi")
+        coords_raw = _ensure_mapping(data.get("coordinates"), "coordinates")
+        _reject_unknown_keys(coords_raw, _COORD_KEYS, "coordinates")
         origin_raw = coords_raw.get("origin", aoi_raw.get("origin_policy", "domain_center"))
         exp_en = coords_raw.get("explicit_origin_en") or aoi_raw.get("explicit_origin_en")
         aoi_cfg = AOIConfig(
@@ -143,8 +255,13 @@ class ProjectConfig:
             boundary_clip_policy=str(aoi_raw.get("boundary_clip_policy", "preserve_intersecting_groups")),
         )
 
-        t_raw = data.get("terrain") or {}
-        vr_raw = t_raw.get("vertical_reference") or {}
+        t_raw = _ensure_mapping(data.get("terrain"), "terrain")
+        _reject_unknown_keys(t_raw, _TERRAIN_KEYS, "terrain")
+        vr_raw = _ensure_mapping(t_raw.get("vertical_reference"), "terrain.vertical_reference")
+        _reject_unknown_keys(vr_raw, _VREF_KEYS, "terrain.vertical_reference")
+        pit_raw = _ensure_mapping(t_raw.get("pit_repair"), "terrain.pit_repair")
+        _reject_unknown_keys(pit_raw, _PIT_KEYS, "terrain.pit_repair")
+
         vref = VerticalReference(
             kind=VerticalDatumKind(vr_raw.get("kind", "local_engineering")),
             crs=vr_raw.get("crs"),
@@ -162,7 +279,7 @@ class ProjectConfig:
             vertical_reference=vref,
             nodata_policy=str(t_raw.get("nodata_policy", "error")),
             pit_repair_enabled=_parse_strict_bool(
-                (t_raw.get("pit_repair") or {}).get("enabled", False),
+                pit_raw.get("enabled", False),
                 "terrain.pit_repair.enabled",
                 default=False,
             ),
@@ -174,9 +291,16 @@ class ProjectConfig:
             ground_reference_method=GroundReferenceMethod(
                 t_raw.get("ground_reference_method", "sample_median")
             ),
+            water_polygons_geojson=t_raw.get("water_polygons_geojson"),
+            fabdem_water_profile=_parse_strict_bool(
+                t_raw.get("fabdem_water_profile", False),
+                "terrain.fabdem_water_profile",
+                default=False,
+            ),
         )
 
-        in_raw = data.get("inputs") or {}
+        in_raw = _ensure_mapping(data.get("inputs"), "inputs")
+        _reject_unknown_keys(in_raw, _INPUT_KEYS, "inputs")
         in_cfg = InputsConfig(
             osm_json=in_raw.get("osm_json"),
             overture_buildings=in_raw.get("overture_buildings"),
@@ -184,7 +308,8 @@ class ProjectConfig:
             lockfile=in_raw.get("lockfile"),
         )
 
-        f_raw = data.get("fetch") or {}
+        f_raw = _ensure_mapping(data.get("fetch"), "fetch")
+        _reject_unknown_keys(f_raw, _FETCH_KEYS, "fetch")
         f_cfg = FetchConfig(
             overpass_enabled=_parse_strict_bool(f_raw.get("overpass_enabled", True), "fetch.overpass_enabled", True),
             overpass_endpoint=str(f_raw.get("overpass_endpoint", "https://overpass.openstreetmap.fr/api/interpreter")),
@@ -199,7 +324,8 @@ class ProjectConfig:
             cache_dir=str(f_raw.get("cache_dir", "cache")),
         )
 
-        h_raw = data.get("heights") or {}
+        h_raw = _ensure_mapping(data.get("heights"), "heights")
+        _reject_unknown_keys(h_raw, _HEIGHT_KEYS, "heights")
         h_cfg = HeightConfig(
             unresolved_policy=str(h_raw.get("unresolved_policy", "configured_prior")),
             min_height_m=float(h_raw.get("min_height_m", 3.0)),
@@ -207,18 +333,34 @@ class ProjectConfig:
             floor_height_profile=str(h_raw.get("floor_height_profile", "global_default_v01")),
         )
 
-        reg_raw = data.get("regional_experimental") or {}
+        reg_raw = _ensure_mapping(data.get("regional_experimental"), "regional_experimental")
+        _reject_unknown_keys(reg_raw, _REGIONAL_KEYS, "regional_experimental")
+        raw_anchors = reg_raw.get("anchors")
+        if raw_anchors is not None and not isinstance(raw_anchors, list):
+            raise ConfigValidationError(
+                f"Configuration field 'regional_experimental.anchors' must be a YAML list of anchor mappings, "
+                f"got {type(raw_anchors).__name__}."
+            )
         reg_anchors: list[RegionalAnchorConfig] = []
-        for anc in reg_raw.get("anchors") or []:
-            if isinstance(anc, dict):
-                reg_anchors.append(
-                    RegionalAnchorConfig(
-                        name=str(anc.get("name", "anchor")),
-                        x_local_m=float(anc.get("x_local_m", 0.0)),
-                        y_local_m=float(anc.get("y_local_m", 0.0)),
-                        radius_m=float(anc.get("radius_m", 2000.0)),
-                    )
+        for idx, anc in enumerate(raw_anchors or []):
+            if not isinstance(anc, dict):
+                raise ConfigValidationError(
+                    f"regional_experimental.anchors[{idx}] must be a mapping with name/x_local_m/y_local_m/radius_m."
                 )
+            _reject_unknown_keys(anc, _ANCHOR_KEYS, f"regional_experimental.anchors[{idx}]")
+            for req_k in ("name", "x_local_m", "y_local_m", "radius_m"):
+                if req_k not in anc:
+                    raise ConfigValidationError(
+                        f"regional_experimental.anchors[{idx}] missing required field '{req_k}'."
+                    )
+            reg_anchors.append(
+                RegionalAnchorConfig(
+                    name=str(anc["name"]),
+                    x_local_m=float(anc["x_local_m"]),
+                    y_local_m=float(anc["y_local_m"]),
+                    radius_m=float(anc["radius_m"]),
+                )
+            )
         reg_cfg = RegionalExperimentalConfig(
             enabled=_parse_strict_bool(
                 reg_raw.get("enabled", False), "regional_experimental.enabled", default=False

@@ -1,6 +1,6 @@
 """Trust-ordered multi-source deduplication and anti-resurrection underground tombstone filter.
 
-Implements Astra audit §3.3 & §8 Fusion family:
+Design invariants:
 - Negative-identity tombstone suppression by exact ``osm_key`` AND spatial ``IoU >= 0.50``
   (prevents Overture or secondary sources from resurrecting underground stations/malls!);
 - Trust-ordered pairwise dedup (exact ``osm_key`` + symmetric ``IoU >= 0.55``);
@@ -126,7 +126,7 @@ def deduplicate_sources_with_tombstones(
 
     def _safe_enrich_primary(pb: NormalizedBuildingRecord, sb: NormalizedBuildingRecord) -> None:
         # Transfer missing attributes from matched secondary record ONLY when primary lacks them,
-        # NEVER promoting an anomaly-flagged low-trust height and ALWAYS preserving height_origin_source (P1-5).
+        # NEVER promoting an anomaly-flagged low-trust height and ALWAYS preserving height_origin_source.
         if pb.h_exact_m is None and sb.h_exact_m is not None:
             sb_origin = sb.height_origin_source or sb.source
             if sb.plausibility_flagged:

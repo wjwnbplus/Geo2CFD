@@ -1,6 +1,6 @@
 # Geo2CFD v0.1.0 — Terrain Suitability Guardrail Showcase: Hong Kong Central–Admiralty
 #
-# IMPORTANT TERRAIN SUITABILITY NOTICE (Astra Audit §1.1 & §9):
+# IMPORTANT TERRAIN SUITABILITY NOTICE:
 #   This showcase deliberately combines OSM explicit buildings with Copernicus GLO-30 DSM
 #   under `experimental_dsm_override: true` to demonstrate how Geo2CFD separates geometric
 #   validity (watertight stepped shells, exact grounding, zero self-intersections) from

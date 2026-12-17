@@ -39,3 +39,17 @@ heights:
   min_height_m: 3.0
   height_plausibility_max_m: 700.0
   floor_height_profile: global_default_v01
+
+regional_experimental:
+  enabled: true
+  soft_triangle_target: 165000
+  perimeter_clearance_m: 200.0
+  tile_size_m: 250.0
+  coastal_belt_m: 300.0
+  z0_land_background_m: 0.03
+  z0_water_background_m: 0.0005
+  anchors:
+    - name: domain_core
+      x_local_m: 0.0
+      y_local_m: 0.0
+      radius_m: 2000.0

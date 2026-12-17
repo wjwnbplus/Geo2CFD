@@ -1,21 +1,23 @@
-"""Independent triangle-role sidecar, catalog byte-span volume, and regional inventory verifiers.
+"""Independent triangle-role sidecar, catalog byte-span volume, Parquet provenance, and regional inventory verifiers.
 
-Key independent checks (Astra audit §5.3, §6.2, §7.3):
+Independent checks:
 - ``buildings.roles.uint8`` exact length, valid enum values, and normal-vector consistency;
 - Per-group SHA256 verification against raw 50-byte STL records at ``[triangle_start : start+count]``;
-- Per-group signed volume integrated DIRECTLY from serialized STL triangle bytes (NOT comparing two
-  catalog columns against each other!);
-- Optional independent planar-evidence reference volume ``sum(area * merged_interval_height)``;
+- Per-group signed volume integrated directly from serialized STL triangle bytes;
+- Independent planar-evidence reference volume ``sum(area * merged_interval_height)``;
+- Semantic validation of ``building_members.parquet`` and ``geometry_changes.parquet``;
 - Regional disjoint inventory check ``B_full == B_explicit ⊔ B_removed`` and byte-exact retained STL check.
 
 Zero runtime imports from geo2cfd production geometry/terrain/fusion/regional modules.
 """
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 import math
 import pathlib
+from typing import Any
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -62,8 +64,13 @@ def _independent_planar_reference_volume(planar_json: str) -> float | None:
         area = float(item["area_m2"])
         if not math.isfinite(area) or area < 0.0:
             raise ValueError(f"Invalid planar area_m2={area!r}")
+        intervals = item["intervals"]
+        if not isinstance(intervals, list):
+            raise ValueError("planar_evidence_json 'intervals' must be a JSON list.")
         raw_ivs = []
-        for pair in item["intervals"]:
+        for pair in intervals:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError(f"Malformed planar interval entry: {pair!r} (expected 2-element [z0, z1]).")
             b, t = float(pair[0]), float(pair[1])
             if not (math.isfinite(b) and math.isfinite(t)):
                 raise ValueError(f"Non-finite planar interval ({b}, {t})")
@@ -283,7 +290,7 @@ def verify_catalog_and_group_volumes(
         if ev_raw:
             try:
                 planar_ref = _independent_planar_reference_volume(str(ev_raw))
-            except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+            except (ValueError, TypeError, KeyError, IndexError, json.JSONDecodeError):
                 n_planar_parse_err += 1
                 n_planar_mismatch += 1
                 planar_ref = None
@@ -383,6 +390,196 @@ def verify_catalog_and_group_volumes(
     )
 
 
+def verify_members_and_changes_parquets(
+    members_path: pathlib.Path,
+    changes_path: pathlib.Path,
+    catalog_path: pathlib.Path,
+    *,
+    manifest: dict[str, Any] | None = None,
+    check_name: str = "parquet_provenance_and_changes_integrity",
+) -> CheckResult:
+    """Independently parse and validate ``building_members.parquet`` and ``geometry_changes.parquet``.
+
+    Verifies readability, required schema columns, finite numeric values, group_id linkage and
+    exact member counts against ``buildings_catalog.parquet``, and consistency with manifest counts.
+    """
+    required_member_cols = (
+        "group_id",
+        "src_id",
+        "source",
+        "height_m",
+        "min_height_m",
+        "is_part",
+        "height_source_tier",
+        "source_lineage_json",
+    )
+    required_change_cols = (
+        "group_id",
+        "operation",
+        "reason",
+        "area_before_m2",
+        "area_after_m2",
+        "volume_before_m3",
+        "volume_after_m3",
+        "changes_physical_connectivity",
+    )
+
+    findings: list[str] = []
+    metrics: dict[str, Any] = {}
+
+    if not members_path.exists() or members_path.stat().st_size == 0:
+        findings.append(f"building_members.parquet is missing or empty ({members_path.name}).")
+        return CheckResult(
+            check=check_name,
+            category=AssessmentCategory.INPUT_COMPLETENESS,
+            status=VerificationStatus.FAIL,
+            required_for_full=True,
+            coverage=CoverageInfo(tested=0, total=2, sampling=False),
+            findings=tuple(findings),
+        )
+    if not changes_path.exists() or changes_path.stat().st_size == 0:
+        findings.append(f"geometry_changes.parquet is missing or empty ({changes_path.name}).")
+        return CheckResult(
+            check=check_name,
+            category=AssessmentCategory.INPUT_COMPLETENESS,
+            status=VerificationStatus.FAIL,
+            required_for_full=True,
+            coverage=CoverageInfo(tested=0, total=2, sampling=False),
+            findings=tuple(findings),
+        )
+
+    try:
+        m_tbl = pq.read_table(members_path)
+    except Exception as exc:
+        findings.append(f"Failed to parse building_members.parquet: {exc}")
+        return CheckResult(
+            check=check_name,
+            category=AssessmentCategory.INPUT_COMPLETENESS,
+            status=VerificationStatus.FAIL,
+            required_for_full=True,
+            coverage=CoverageInfo(tested=0, total=2, sampling=False),
+            findings=tuple(findings),
+        )
+
+    try:
+        c_tbl = pq.read_table(changes_path)
+    except Exception as exc:
+        findings.append(f"Failed to parse geometry_changes.parquet: {exc}")
+        return CheckResult(
+            check=check_name,
+            category=AssessmentCategory.INPUT_COMPLETENESS,
+            status=VerificationStatus.FAIL,
+            required_for_full=True,
+            coverage=CoverageInfo(tested=1, total=2, sampling=False),
+            findings=tuple(findings),
+        )
+
+    m_cols = set(m_tbl.column_names)
+    c_cols = set(c_tbl.column_names)
+    miss_m = [c for c in required_member_cols if c not in m_cols]
+    miss_c = [c for c in required_change_cols if c not in c_cols]
+    if miss_m:
+        findings.append(f"building_members.parquet missing required columns: {miss_m}")
+    if miss_c:
+        findings.append(f"geometry_changes.parquet missing required columns: {miss_c}")
+
+    n_members = len(m_tbl)
+    n_changes = len(c_tbl)
+    metrics["member_rows"] = n_members
+    metrics["change_rows"] = n_changes
+
+    n_bad_member_vals = 0
+    if not miss_m:
+        hs = m_tbl["height_m"].to_pylist()
+        mhs = m_tbl["min_height_m"].to_pylist()
+        srcs = m_tbl["src_id"].to_pylist()
+        for h, mh, sid in zip(hs, mhs, srcs):
+            try:
+                hf = float(h)
+                mhf = float(mh)
+            except (TypeError, ValueError):
+                n_bad_member_vals += 1
+                continue
+            if (not math.isfinite(hf)) or hf <= 0.0 or (not math.isfinite(mhf)) or mhf < 0.0 or not sid:
+                n_bad_member_vals += 1
+        if n_bad_member_vals > 0:
+            findings.append(
+                f"building_members.parquet has {n_bad_member_vals} rows with non-finite/non-positive heights or empty src_id."
+            )
+
+    n_bad_change_vals = 0
+    if not miss_c:
+        for col in ("area_before_m2", "area_after_m2", "volume_before_m3", "volume_after_m3"):
+            for v in c_tbl[col].to_pylist():
+                try:
+                    vf = float(v)
+                    if not math.isfinite(vf) or vf < 0.0:
+                        n_bad_change_vals += 1
+                except (TypeError, ValueError):
+                    n_bad_change_vals += 1
+        if n_bad_change_vals > 0:
+            findings.append(
+                f"geometry_changes.parquet has {n_bad_change_vals} non-finite or negative area/volume entries."
+            )
+
+    # Cross-check group_id foreign keys and member_count against buildings_catalog.parquet
+    n_orphan_members = 0
+    n_count_mismatches = 0
+    if catalog_path.exists() and not miss_m:
+        try:
+            cat_tbl = pq.read_table(catalog_path, columns=["group_id", "member_count"])
+            cat_counts = {
+                str(g): int(mc)
+                for g, mc in zip(cat_tbl["group_id"].to_pylist(), cat_tbl["member_count"].to_pylist())
+            }
+            mem_counts = Counter(str(g) for g in m_tbl["group_id"].to_pylist())
+            for gid in mem_counts:
+                if gid not in cat_counts:
+                    n_orphan_members += 1
+            for gid, exp_mc in cat_counts.items():
+                if mem_counts.get(gid, 0) != exp_mc:
+                    n_count_mismatches += 1
+            if len(cat_counts) > 0 and n_members == 0:
+                findings.append("building_members.parquet has 0 rows while buildings_catalog.parquet is non-empty.")
+            if n_orphan_members > 0:
+                findings.append(
+                    f"building_members.parquet references {n_orphan_members} group_id(s) absent from buildings_catalog.parquet."
+                )
+            if n_count_mismatches > 0:
+                findings.append(
+                    f"{n_count_mismatches} catalog group(s) have member_count disagreeing with building_members.parquet."
+                )
+        except Exception as exc:
+            findings.append(f"Failed cross-checking building_members.parquet against catalog: {exc}")
+
+    # Cross-check against manifest counts when declared
+    b_meta = (manifest or {}).get("buildings") or {}
+    if "geometry_changes_count" in b_meta and int(b_meta["geometry_changes_count"]) != n_changes:
+        findings.append(
+            f"geometry_changes.parquet row count ({n_changes}) disagrees with manifest geometry_changes_count "
+            f"({b_meta['geometry_changes_count']})."
+        )
+    if "members" in b_meta and int(b_meta["members"]) != n_members:
+        findings.append(
+            f"building_members.parquet row count ({n_members}) disagrees with manifest buildings.members ({b_meta['members']})."
+        )
+
+    metrics["bad_member_values"] = n_bad_member_vals
+    metrics["bad_change_values"] = n_bad_change_vals
+    metrics["orphan_member_groups"] = n_orphan_members
+    metrics["member_count_mismatches"] = n_count_mismatches
+
+    return CheckResult(
+        check=check_name,
+        category=AssessmentCategory.INPUT_COMPLETENESS,
+        status=VerificationStatus.PASS if not findings else VerificationStatus.FAIL,
+        required_for_full=True,
+        coverage=CoverageInfo(tested=2, total=2, sampling=False),
+        metrics=metrics,
+        findings=tuple(findings),
+    )
+
+
 def verify_regional_disjoint_inventory(
     full_stl_path: pathlib.Path,
     full_catalog_path: pathlib.Path,
@@ -396,8 +593,45 @@ def verify_regional_disjoint_inventory(
     check_name: str = "regional_disjoint_inventory",
 ) -> CheckResult:
     """Independently verify B_full == B_explicit ⊔ B_removed, byte-exact retained STL, and zero-double-counting."""
-    full_stl = read_binary_stl(full_stl_path)
-    ret_stl = read_binary_stl(retained_stl_path)
+    for label, p in (
+        ("full buildings STL", full_stl_path),
+        ("full catalog", full_catalog_path),
+        ("retained buildings STL", retained_stl_path),
+        ("retained catalog", retained_catalog_path),
+        ("removed catalog", removed_catalog_path),
+    ):
+        if not p.exists() or p.stat().st_size == 0:
+            return CheckResult(
+                check=check_name,
+                category=AssessmentCategory.MODELING_FIDELITY,
+                status=VerificationStatus.FAIL,
+                required_for_full=True,
+                coverage=CoverageInfo(tested=0, total=1, sampling=False),
+                findings=(f"Regional inventory artifact missing or empty ({label}): {p.name}",),
+            )
+    try:
+        full_stl = read_binary_stl(full_stl_path)
+    except Exception as exc:
+        return CheckResult(
+            check=check_name,
+            category=AssessmentCategory.MODELING_FIDELITY,
+            status=VerificationStatus.FAIL,
+            required_for_full=True,
+            coverage=CoverageInfo(tested=0, total=1, sampling=False),
+            findings=(f"Failed reading full buildings STL: {exc}",),
+        )
+    try:
+        ret_stl = read_binary_stl(retained_stl_path)
+    except Exception as exc:
+        full_stl.close()
+        return CheckResult(
+            check=check_name,
+            category=AssessmentCategory.MODELING_FIDELITY,
+            status=VerificationStatus.FAIL,
+            required_for_full=True,
+            coverage=CoverageInfo(tested=0, total=1, sampling=False),
+            findings=(f"Failed reading retained buildings STL: {exc}",),
+        )
     try:
         t_full = pq.read_table(full_catalog_path)
         t_ret = pq.read_table(retained_catalog_path)

@@ -1,4 +1,4 @@
-"""Overture Maps STAC discovery + exact-bbox-overlap Parquet fetcher (Astra audit §4.3).
+"""Overture Maps STAC discovery + exact-bbox-overlap Parquet fetcher.
 
 Supports both ``building`` and ``building_part`` feature types, preserves full ``sources``
 and ``building_id`` columns, prunes STAC assets by spatial bbox overlap, and records
@@ -260,12 +260,22 @@ def discover_overture_stac_assets(
 
     target_release = release or (str(latest) if latest else None)
     rel_url = None
+    available_releases: list[str] = []
     for lk in child_links:
         href = str(lk.get("href") or "")
         title = str(lk.get("title") or "")
+        if title:
+            available_releases.append(title)
+        elif href:
+            available_releases.append(href.strip("/"))
         if target_release and (target_release in href or target_release == title):
             rel_url = urljoin(stac_root_url, href)
             break
+    if rel_url is None and release is not None:
+        raise RuntimeError(
+            f"Requested Overture release {release!r} was not found in STAC catalog {stac_root_url} "
+            f"(available: {available_releases[:10]}). Refusing to silently substitute another release."
+        )
     if rel_url is None and child_links:
         rel_url = urljoin(stac_root_url, str(child_links[-1]["href"]))
         target_release = str(child_links[-1].get("title") or "latest")

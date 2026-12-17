@@ -1,4 +1,4 @@
-"""Schema-versioned ``inputs.lock.json`` manager for offline-reproducible builds (Astra §4.1)."""
+"""Schema-versioned ``inputs.lock.json`` manager for offline-reproducible builds."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field

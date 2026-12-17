@@ -1,4 +1,4 @@
-"""Opt-in bounded harmonic construction-pit repair (DEFAULT OFF, Astra audit §1.4).
+"""Opt-in bounded harmonic construction-pit repair (DEFAULT OFF).
 
 When explicitly enabled, repairs only bounded non-water depressions using a constrained
 minimum-Dirichlet-energy obstacle solver (z_new >= z_old, fixed Dirichlet rim) and emits

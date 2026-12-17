@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import numpy as np
 
-PACKAGE_VERSION = "0.1.1"
-MANIFEST_SCHEMA_VERSION = "0.1.1"
-REPORT_SCHEMA_VERSION = "0.1.1"
+PACKAGE_VERSION = "0.1.2"
+MANIFEST_SCHEMA_VERSION = "0.1.2"
+REPORT_SCHEMA_VERSION = "0.1.2"
 
 # Canonical geometry contract in v0.1.0
 GEOMETRY_CONTRACT_EMBEDDED_SOLIDS = "embedded_solids"
@@ -54,7 +54,7 @@ DEFAULT_DEGENERATE_TERRAIN_AREA_M2 = 1e-4
 DEFAULT_NORMAL_DOT_MIN = 0.99
 DEFAULT_NORMAL_LEN_TOL = 1e-2
 
-# Embedding depth semantics (Astra audit §2.2: requested vs minimum acceptable)
+# Embedding depth semantics: requested target vs minimum acceptable measured depth
 DEFAULT_EMBED_TARGET_M = 4.0
 DEFAULT_MIN_ACCEPTABLE_EMBED_M = 2.5
 DEFAULT_FEATURE_CLEARANCE_TOL_M = 2e-3

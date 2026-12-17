@@ -1,6 +1,6 @@
 """Terrain builders with P0 DSM guardrails, raster classification inspection, and nodata enforcement.
 
-Implements Astra audit §1.1, §1.3, §1.4:
+Design invariants:
 - Three v0.1.0 modes: ``flat`` (stable default), ``dtm`` (stable bare-earth), ``dsm`` (guarded);
 - Known DSM combined with explicit buildings FAILS standard preflight unless
   ``experimental_dsm_override=True`` is explicitly set (in which case ``suitability='unvalidated'``);
@@ -49,7 +49,7 @@ DSM_TAG_MARKERS = (
 
 
 def inspect_raster_surface_classification(raster_path: pathlib.Path) -> str:
-    """Inspect GeoTIFF tags/descriptions to detect known DSMs regardless of filename (Astra §1.1)."""
+    """Inspect GeoTIFF tags/descriptions to detect known DSMs regardless of filename."""
     import rasterio
 
     with rasterio.open(raster_path) as src:
@@ -76,7 +76,7 @@ def validate_vertical_datum_compatibility(
     building_heights_are_absolute: bool = False,
     building_vref: VerticalReference | None = None,
 ) -> None:
-    """Reject incompatible absolute elevation datums unless an explicit transform is recorded (Astra §1.3)."""
+    """Reject incompatible absolute elevation datums unless an explicit transform is recorded."""
     if not building_heights_are_absolute:
         # Above-ground building heights (AGL) are relative to local terrain -> no geoid transform needed
         return
@@ -157,7 +157,7 @@ def build_terrain_from_raster(
     if mode == TerrainMode.DSM and explicit_buildings and not experimental_dsm_override:
         raise TerrainGuardrailError(
             "TerrainMode.DSM combined with explicit building extrusion fails standard CFD preflight "
-            "(Astra P0 guardrail). Set experimental_dsm_override=True to generate explicitly marked "
+            "(DSM preflight guardrail). Set experimental_dsm_override=True to generate explicitly marked "
             "unvalidated diagnostic geometry, or supply a bare-earth DTM / flat terrain."
         )
 

@@ -1,8 +1,8 @@
-"""Global source-aware height fusion and adaptive spatial CV (Astra audit §3.1 & §3.3).
+"""Global source-aware height fusion and adaptive spatial CV.
 
 Fixes all height-fusion generalization blockers:
 - Zero-donor, single-donor, sparse-donor, empty-fold, and all-part dataset graceful degradation
-  (eliminates the ``ValueError`` crash reproduced by Astra on 10 donors inside a 1 km block);
+  (handles sparse donor sets clustered inside a single spatial block without raising ``ValueError``);
 - Tuple-valued spatial block keys ``(bx, by)`` instead of colliding ``block_x * 10 + block_y``;
 - Scale-aware adaptive spatial CV folds;
 - Preserves all v3.1 anti-fake-skyscraper safeguards:
@@ -415,7 +415,7 @@ def fuse_building_heights(
     for idx, rec in enumerate(all_records):
         h_origin = rec.height_origin_source or rec.source
         origin_is_low_trust = tp.rank_of(h_origin) <= tp.low_trust_max_rank
-        # Reject flagged low-trust height anomalies from explicit Tier 1/2 (fall back to levels/donor/prior! P1-5)
+        # Reject flagged low-trust height anomalies from explicit Tier 1/2 (fall back to levels/donor/prior)
         allow_explicit = (
             rec.h_exact_m is not None
             and rec.h_exact_m >= min_height_m

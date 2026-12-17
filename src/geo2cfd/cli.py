@@ -15,8 +15,8 @@ import sys
 import click
 
 from geo2cfd import __version__
-from geo2cfd.contracts.audit import AssessmentCategory, VerificationLevel, VerificationStatus
-from geo2cfd.verify.runner import verify_artifact_directory
+from geo2cfd.contracts.audit import VerificationLevel, VerificationStatus
+from geo2cfd.verify.runner import UnknownVerificationProfileError, verify_artifact_directory
 
 
 @click.group()
@@ -54,8 +54,10 @@ def verify_cmd(
             profile=profile,
             check_trimesh=check_trimesh,
         )
-    except ValueError as exc:
+    except UnknownVerificationProfileError as exc:
         raise click.BadParameter(str(exc), param_hint="--profile") from exc
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
     payload = report.to_dict()
     text = json.dumps(payload, indent=2, ensure_ascii=False)
     if out_json is not None:
@@ -82,8 +84,8 @@ def fetch_cmd(
     from geo2cfd.config import ProjectConfig
     from geo2cfd.fetch import fetch_project_inputs
 
-    cfg = ProjectConfig.from_yaml(project_yaml)
     try:
+        cfg = ProjectConfig.from_yaml(project_yaml)
         payload = fetch_project_inputs(cfg, cache_dir_override=cache_dir, lock_path_override=lockfile)
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
@@ -99,8 +101,8 @@ def build_cmd(project_yaml: pathlib.Path, offline: bool, out_dir: pathlib.Path |
     from geo2cfd.config import ProjectConfig
     from geo2cfd.pipeline import build_project
 
-    cfg = ProjectConfig.from_yaml(project_yaml)
     try:
+        cfg = ProjectConfig.from_yaml(project_yaml)
         res = build_project(cfg, offline=offline, output_dir_override=out_dir)
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
@@ -134,5 +136,8 @@ def export_cmd(
     from geo2cfd.export import export_named_ascii_stl
 
     target = out_path or (output_dir / "buildings_named.ascii.stl")
-    counts = export_named_ascii_stl(output_dir, target, split_by_role=split_by_role)
+    try:
+        counts = export_named_ascii_stl(output_dir, target, split_by_role=split_by_role)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps({"format": fmt, "output": str(target), "solids": counts}, indent=2))

@@ -9,7 +9,7 @@ from geo2cfd.constants import REPORT_SCHEMA_VERSION
 
 
 class VerificationStatus(str, Enum):
-    """Five distinct check and assessment states (Astra audit §6.3)."""
+    """Five distinct check and assessment states."""
 
     PASS = "PASS"
     FAIL = "FAIL"

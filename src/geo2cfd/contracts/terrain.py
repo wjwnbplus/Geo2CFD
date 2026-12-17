@@ -26,7 +26,7 @@ class TerrainSuitability(str, Enum):
 
 
 class WaterState(IntEnum):
-    """Four-state spatial water classification (Astra audit §1.4)."""
+    """Four-state spatial water classification."""
 
     LAND = 0
     WATER_INLAND = 1

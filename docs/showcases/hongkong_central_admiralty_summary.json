@@ -1,19 +1,26 @@
 {
   "showcase": "hongkong_central_admiralty",
   "recipe": "examples/hongkong_central_admiralty/project.yaml",
-  "groups_built": 203,
+  "groups_built": 204,
   "groups_quarantined": 0,
   "quarantined_total_area_m2": 0,
   "quarantined_max_height_m": 0.0,
-  "total_triangles": 38544,
+  "total_triangles": 43478,
   "quality_metrics": {
-    "bad_quality_union_tris": 1617,
+    "bad_quality_union_tris": 2241,
     "max_ar": 55366.641,
     "min_angle_deg": 0.001,
     "min_edge_len_m": 0.000538
   },
-  "build_elapsed_s": 3.019,
-  "verify_elapsed_s": 3.3148,
+  "roof_clearance_metrics": {
+    "roof_triangles_total": 4836,
+    "terrain_piercing_roof_triangles": 93,
+    "affected_roof_triangle_area_m2": 4370.074,
+    "worst_roof_pierce_m": 17.20584,
+    "min_roof_clearance_above_terrain_m": -17.20584
+  },
+  "build_elapsed_s": 2.747,
+  "verify_elapsed_s": 3.8396,
   "overall_acceptance": "PASS",
   "assessments": {
     "geometry_validity": "PASS",
@@ -24,12 +31,10 @@
   },
   "terrain_mode": "dsm",
   "terrain_suitability": "unvalidated",
-  "geometry_changes_count": 145,
-  "total_elapsed_s": 6.34,
-  "roof_clearance_metrics": {
-    "roof_triangles_total": 4745,
-    "terrain_piercing_roof_triangles": 89,
-    "roof_pierced_area_m2": 4228.096,
-    "worst_roof_pierce_m": 17.20584
-  }
+  "geometry_changes_count": 307,
+  "source_integrity": {
+    "incomplete_relations_total": 0,
+    "incomplete_relations_in_domain": 0
+  },
+  "total_elapsed_s": 6.59
 }

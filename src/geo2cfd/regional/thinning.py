@@ -1,21 +1,19 @@
 """Experimental regional building selection and residual-only morphological Macdonald roughness.
 
-Status: **Experimental (opt-in)** (Astra audit §7).
+Status: **Experimental (opt-in)**.
 Public characterization:
   "Residual-only morphological roughness with explicit/removed building inventory separation."
   Aerodynamic drag equivalence to full explicit urban simulations is an empirical validation
-  question and is NOT guaranteed universally.
+  question and is not guaranteed universally.
 
-Improvements over Shenzhen v3.1 (Astra §7.2–§7.3):
-- Exact disjoint partition ``B_full == B_explicit ⊔ B_removed``;
-- Bit-exact STL slicing via explicit ``(triangle_start, triangle_count, triangle_sha256)`` spans
-  (never depends on catalog row ordering!);
-- True directional frontal widths via polygon vertex projection onto 16 wind-sector axes
-  (resolves 45-deg rotated slab vs square AABB distortion);
+Key design guarantees:
+- Disjoint partition ``B_full == B_explicit ⊔ B_removed``;
+- Bit-exact STL slicing via explicit ``(triangle_start, triangle_count, triangle_sha256)`` spans;
+- Directional frontal widths via polygon vertex projection onto 16 wind-sector axes;
 - Partial boundary tile support + polygon-tile intersection conserving removed area & volume;
-- Four-state ``WaterState`` area-weighted land/water integration + empty-ocean-mask safe coastal belt;
-- Preserves raw uncapped Macdonald ``z0_macdonald_raw_m`` separately from ``z0_policy_capped_m``;
-- Zero OpenFOAM-specific wall-function assumptions in core.
+- Area-weighted four-state ``WaterState`` land/water integration + empty-ocean-safe coastal belt;
+- Fail-closed hard triangle budget enforcement when mandatory structures exceed budget;
+- Raw uncapped Macdonald ``z0_macdonald_raw_m`` preserved separately from ``z0_policy_capped_m``.
 """
 from __future__ import annotations
 
@@ -47,6 +45,20 @@ KAPPA = 0.41
 
 # 16 compass azimuths (deg clockwise from Grid North, meteorological wind-from direction)
 SECTOR_DEGS = np.arange(0.0, 360.0, 22.5, dtype=np.float64)
+
+
+class RegionalBudgetInfeasibleError(ValueError):
+    """Raised when mandatory protected buildings exceed ``hard_triangle_budget``."""
+
+    def __init__(self, hard_budget: int, mandatory_triangles: int, mandatory_groups: int) -> None:
+        self.hard_triangle_budget = int(hard_budget)
+        self.mandatory_triangles = int(mandatory_triangles)
+        self.mandatory_groups = int(mandatory_groups)
+        super().__init__(
+            f"Hard triangle budget ({hard_budget}) is infeasible: {mandatory_groups} mandatory protected "
+            f"building group(s) already require {mandatory_triangles} triangles "
+            f"(minimum feasible hard_triangle_budget = {mandatory_triangles})."
+        )
 
 
 @dataclass(frozen=True)
@@ -115,7 +127,7 @@ def compute_directional_projected_widths(
       - Flow axis is ``(sin(theta), cos(theta))``;
       - Perpendicular frontal projection axis is ``(cos(theta), -sin(theta))``.
     For a ``MultiPolygon``, computes the 1D interval-union silhouette width across all polygon components
-    so no component is dropped and separated buildings are not over-counted as solid bridges (P0-6).
+    so no component is dropped and separated buildings are not over-counted as solid bridges.
     """
     comps = _extract_poly_components(geom)
     if not comps:
@@ -221,7 +233,7 @@ def run_experimental_regional_thinning(
     if n == 0:
         raise ValueError("Cannot run regional thinning on an empty building catalog.")
 
-    # Parse full Polygon/MultiPolygon footprints (NEVER drop secondary components! P0-6)
+    # Parse full Polygon/MultiPolygon footprints (preserving all components)
     polys: list[Polygon | MultiPolygon] = []
     poly_comps: list[list[Polygon]] = []
     bnds = np.zeros((n, 4), dtype=np.float64)
@@ -300,10 +312,18 @@ def run_experimental_regional_thinning(
     mandatory_raw = in_zone0 | is_coastal_barrier | is_tall
     mandatory = mandatory_raw & (~in_perim)
 
-    # Distinguish hard vs soft triangle budgets (Astra §7.2!)
+    # Distinguish hard vs soft triangle budgets; fail closed when mandatory buildings exceed hard budget
     mand_tris = int(nt[mandatory].sum())
     if cfg.hard_triangle_budget is not None:
-        rem_budget = max(0, int(cfg.hard_triangle_budget) - mand_tris)
+        if int(cfg.hard_triangle_budget) < 0:
+            raise ValueError(f"hard_triangle_budget must be non-negative, got {cfg.hard_triangle_budget}.")
+        if mand_tris > int(cfg.hard_triangle_budget):
+            raise RegionalBudgetInfeasibleError(
+                hard_budget=int(cfg.hard_triangle_budget),
+                mandatory_triangles=mand_tris,
+                mandatory_groups=int(mandatory.sum()),
+            )
+        rem_budget = int(cfg.hard_triangle_budget) - mand_tris
     else:
         rem_budget = max(0, int(cfg.soft_triangle_target) - mand_tris)
 
@@ -434,13 +454,23 @@ def run_experimental_regional_thinning(
     water_frac = np.zeros(n_tiles, dtype=np.float64)
     unknown_frac = np.zeros(n_tiles, dtype=np.float64)
 
-    # Precompute terrain cell grid for area-weighted water integration
+    # Precompute terrain Voronoi cell edges inside [xmin, xmax] x [ymin, ymax] for true area-weighted water integration
+    x_arr = np.asarray(terrain.x, dtype=np.float64)
+    y_arr = np.asarray(terrain.y, dtype=np.float64)
+    x_edges = np.empty(len(x_arr) + 1, dtype=np.float64)
+    y_edges = np.empty(len(y_arr) + 1, dtype=np.float64)
+    x_edges[0], x_edges[-1] = x_arr[0], x_arr[-1]
+    y_edges[0], y_edges[-1] = y_arr[0], y_arr[-1]
+    if len(x_arr) > 1:
+        x_edges[1:-1] = 0.5 * (x_arr[:-1] + x_arr[1:])
+    if len(y_arr) > 1:
+        y_edges[1:-1] = 0.5 * (y_arr[:-1] + y_arr[1:])
+
     for ty in range(ny_t):
         y0 = domain_extent.ymin + ty * tsize
         y1 = min(domain_extent.ymax, y0 + tsize)
-        iy_sel = np.nonzero((terrain.y >= y0 - 0.5 * res_t) & (terrain.y <= y1 + 0.5 * res_t))[0]
-        if len(iy_sel) == 0:
-            iy_sel = np.array([int(np.clip(round((0.5 * (y0 + y1) - terrain.ymin) / res_t), 0, terrain.ny - 1))])
+        wy = np.maximum(0.0, np.minimum(y_edges[1:], y1) - np.maximum(y_edges[:-1], y0))
+        iy_sel = np.nonzero(wy > 1e-12)[0]
         for tx in range(nx_t):
             tid = ty * nx_t + tx
             x0 = domain_extent.xmin + tx * tsize
@@ -450,13 +480,18 @@ def run_experimental_regional_thinning(
             tile_cx[tid] = 0.5 * (x0 + x1)
             tile_cy[tid] = 0.5 * (y0 + y1)
 
-            ix_sel = np.nonzero((terrain.x >= x0 - 0.5 * res_t) & (terrain.x <= x1 + 0.5 * res_t))[0]
-            if len(ix_sel) == 0:
-                ix_sel = np.array([int(np.clip(round((0.5 * (x0 + x1) - terrain.xmin) / res_t), 0, terrain.nx - 1))])
-            ws_sub = terrain.water_state[np.ix_(iy_sel, ix_sel)]
-            is_w = (ws_sub == np.uint8(WaterState.WATER_OCEAN)) | (ws_sub == np.uint8(WaterState.WATER_INLAND))
-            water_frac[tid] = float(np.mean(is_w))
-            unknown_frac[tid] = float(np.mean(ws_sub == np.uint8(WaterState.UNKNOWN)))
+            wx = np.maximum(0.0, np.minimum(x_edges[1:], x1) - np.maximum(x_edges[:-1], x0))
+            ix_sel = np.nonzero(wx > 1e-12)[0]
+            if len(iy_sel) > 0 and len(ix_sel) > 0:
+                cell_areas = np.outer(wy[iy_sel], wx[ix_sel])
+                cov_area = float(cell_areas.sum())
+                ws_sub = terrain.water_state[np.ix_(iy_sel, ix_sel)]
+                is_w = (ws_sub == np.uint8(WaterState.WATER_OCEAN)) | (ws_sub == np.uint8(WaterState.WATER_INLAND))
+                is_u = ws_sub == np.uint8(WaterState.UNKNOWN)
+                water_frac[tid] = float(np.sum(cell_areas * is_w)) / max(cov_area, 1e-12)
+                unknown_frac[tid] = float(np.sum(cell_areas * is_u)) / max(cov_area, 1e-12)
+            else:
+                unknown_frac[tid] = 1.0
 
     # Intersect every building polygon with overlapping tiles -> exact conservation of area & volume!
     a_full = np.zeros(n_tiles, dtype=np.float64)

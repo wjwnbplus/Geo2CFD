@@ -1,19 +1,26 @@
 {
   "showcase": "manhattan_midtown",
   "recipe": "examples/manhattan_midtown/project.yaml",
-  "groups_built": 79,
+  "groups_built": 78,
   "groups_quarantined": 2,
   "quarantined_total_area_m2": 18348.034,
   "quarantined_max_height_m": 156.0,
-  "total_triangles": 34448,
+  "total_triangles": 35380,
   "quality_metrics": {
-    "bad_quality_union_tris": 979,
+    "bad_quality_union_tris": 968,
     "max_ar": 12275.4224,
     "min_angle_deg": 0.0048,
     "min_edge_len_m": 0.015625
   },
-  "build_elapsed_s": 5.164,
-  "verify_elapsed_s": 2.7575,
+  "roof_clearance_metrics": {
+    "roof_triangles_total": 5846,
+    "terrain_piercing_roof_triangles": 0,
+    "affected_roof_triangle_area_m2": 0.0,
+    "worst_roof_pierce_m": 0.0,
+    "min_roof_clearance_above_terrain_m": 3.0
+  },
+  "build_elapsed_s": 4.677,
+  "verify_elapsed_s": 2.8647,
   "overall_acceptance": "PASS",
   "assessments": {
     "geometry_validity": "PASS",
@@ -24,12 +31,10 @@
   },
   "terrain_mode": "flat",
   "terrain_suitability": "flat_idealized",
-  "geometry_changes_count": 181,
-  "total_elapsed_s": 7.93,
-  "roof_clearance_metrics": {
-    "roof_triangles_total": 5835,
-    "terrain_piercing_roof_triangles": 0,
-    "roof_pierced_area_m2": 0.0,
-    "worst_roof_pierce_m": 0.0
-  }
+  "geometry_changes_count": 245,
+  "source_integrity": {
+    "incomplete_relations_total": 0,
+    "incomplete_relations_in_domain": 0
+  },
+  "total_elapsed_s": 7.55
 }

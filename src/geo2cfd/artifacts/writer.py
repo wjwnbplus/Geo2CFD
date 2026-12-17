@@ -1,6 +1,6 @@
-"""Authoritative canonical artifact writer for Geo2CFD (Astra audit §5.3).
+"""Authoritative canonical artifact writer for Geo2CFD.
 
-Writes the complete machine-verifiable canonical artifact directory:
+Writes the machine-verifiable canonical artifact directory:
   - ``buildings.stl`` (streamed binary STL with uint32 overflow check)
   - ``buildings.roles.uint8`` (mandatory triangle-role sidecar)
   - ``buildings_catalog.parquet`` (explicit spans, raw STL group SHA256, expected volume, planar evidence)
@@ -59,6 +59,9 @@ class GroupMeshArtifact:
     max_ar: float = 0.0
     min_angle_deg: float = 60.0
     footprint_wkb: bytes = b""
+    input_footprint_area_m2: float | None = None
+    footprint_area_drift_pct: float = 0.0
+    footprint_sym_diff_pct: float = 0.0
     planar_evidence: list[dict[str, Any]] = field(default_factory=list)
     member_records: list[dict[str, Any]] = field(default_factory=list)
     geometry_changes: list[GeometryChangeRecord] = field(default_factory=list)
@@ -159,7 +162,11 @@ def write_canonical_artifact_bundle(
     requested_embed_m: float = DEFAULT_EMBED_TARGET_M,
     min_acceptable_embed_m: float = DEFAULT_MIN_ACCEPTABLE_EMBED_M,
     attribution: list[dict[str, Any]] | None = None,
+    source_integrity: dict[str, Any] | None = None,
+    regional_experimental: dict[str, Any] | None = None,
+    extra_hashed_files: Sequence[tuple[str, pathlib.Path]] = (),
     sort_groups_deterministically: bool = True,
+    write_manifest: bool = True,
 ) -> dict[str, Any]:
     """Stream canonical Geo2CFD artifacts to ``out_dir`` and return the written manifest dict."""
     out_dir = pathlib.Path(out_dir)
@@ -229,6 +236,11 @@ def write_canonical_artifact_bundle(
                     "max_ar": float(g.max_ar),
                     "min_angle_deg": float(g.min_angle_deg),
                     "footprint_wkb": g.footprint_wkb,
+                    "input_footprint_area_m2": (
+                        float(g.input_footprint_area_m2) if g.input_footprint_area_m2 is not None else float("nan")
+                    ),
+                    "footprint_area_drift_pct": float(g.footprint_area_drift_pct),
+                    "footprint_sym_diff_pct": float(g.footprint_sym_diff_pct),
                     "planar_evidence_json": json.dumps(g.planar_evidence) if g.planar_evidence else "",
                 }
             )
@@ -292,6 +304,9 @@ def write_canonical_artifact_bundle(
                 ("max_ar", pa.float64()),
                 ("min_angle_deg", pa.float64()),
                 ("footprint_wkb", pa.binary()),
+                ("input_footprint_area_m2", pa.float64()),
+                ("footprint_area_drift_pct", pa.float64()),
+                ("footprint_sym_diff_pct", pa.float64()),
                 ("planar_evidence_json", pa.string()),
             ]
         )
@@ -321,6 +336,10 @@ def write_canonical_artifact_bundle(
         artifact_hashes[p.name] = _sha256_file(p)
     if features_path.exists():
         artifact_hashes[features_path.name] = _sha256_file(features_path)
+    for rel_key, fpath in extra_hashed_files:
+        fp = pathlib.Path(fpath)
+        if fp.exists() and fp.is_file():
+            artifact_hashes[str(rel_key)] = _sha256_file(fp)
 
     contract_dict = EmbeddedSolidsContract(
         requested_embedding_depth_m=requested_embed_m,
@@ -339,6 +358,7 @@ def write_canonical_artifact_bundle(
         "buildings": {
             **contract_dict["buildings"],
             "groups": len(ordered),
+            "members": len(member_rows),
             "triangles": total_tris,
             "geometry_changes_count": len(all_changes),
             "connectivity_changing_repairs": sum(1 for c in all_changes if c.changes_physical_connectivity),
@@ -351,8 +371,37 @@ def write_canonical_artifact_bundle(
             "segments": n_feature_segs,
         },
         "domain": domain_spec.to_dict() if domain_spec is not None else None,
+        "source_integrity": source_integrity or {
+            "incomplete_relations_total": 0,
+            "incomplete_relations_in_domain": 0,
+            "incomplete_relations": [],
+        },
+        "regional_experimental": regional_experimental or {"enabled": False},
         "artifacts_sha256": artifact_hashes,
         "attribution": attribution or [],
     }
+    if write_manifest:
+        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return manifest
+
+
+def finalize_manifest(
+    out_dir: pathlib.Path,
+    manifest: dict[str, Any],
+    *,
+    extra_hashed_files: Sequence[tuple[str, pathlib.Path]] = (),
+    regional_experimental: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Attach final audit/regional SHA256 entries and atomically write ``manifest.json``."""
+    out_dir = pathlib.Path(out_dir)
+    hashes = dict(manifest.get("artifacts_sha256") or {})
+    for rel_key, fpath in extra_hashed_files:
+        fp = pathlib.Path(fpath)
+        if fp.exists() and fp.is_file():
+            hashes[str(rel_key)] = _sha256_file(fp)
+    manifest["artifacts_sha256"] = dict(sorted(hashes.items()))
+    if regional_experimental is not None:
+        manifest["regional_experimental"] = regional_experimental
+    manifest_path = out_dir / CANONICAL_FILES["manifest"]
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return manifest

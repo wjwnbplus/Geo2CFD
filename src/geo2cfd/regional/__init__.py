@@ -5,6 +5,7 @@ from geo2cfd.regional.thinning import (
     MODEL_VARIANT_ID,
     SECTOR_DEGS,
     ProtectionAnchor,
+    RegionalBudgetInfeasibleError,
     RegionalThinningConfig,
     RegionalThinningResult,
     compute_directional_projected_widths,
@@ -15,6 +16,7 @@ from geo2cfd.regional.thinning import (
 __all__ = [
     "MODEL_VARIANT_ID",
     "ProtectionAnchor",
+    "RegionalBudgetInfeasibleError",
     "RegionalThinningConfig",
     "RegionalThinningResult",
     "SECTOR_DEGS",

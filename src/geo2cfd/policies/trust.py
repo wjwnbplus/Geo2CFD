@@ -1,4 +1,4 @@
-"""Source-trust arbitration policy evaluated AFTER planar partitioning (Astra audit §5.1).
+"""Source-trust arbitration policy evaluated AFTER planar partitioning.
 
 Keeps all source-name and trust-rank knowledge strictly inside ``geo2cfd.policies``,
 completely decoupled from ``geo2cfd.geometry`` primitives, while preserving the exact

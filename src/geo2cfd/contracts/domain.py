@@ -58,7 +58,7 @@ class Extent2D:
 
 @dataclass(frozen=True)
 class VerticalReference:
-    """First-class vertical datum contract (Astra audit §1.3)."""
+    """First-class vertical datum contract."""
 
     kind: VerticalDatumKind = VerticalDatumKind.LOCAL_ENGINEERING
     crs: str | None = None

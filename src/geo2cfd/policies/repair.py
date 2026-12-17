@@ -1,4 +1,4 @@
-"""Geometry repair policy profiles (`urban_explicit` vs `regional`, Astra audit §3.4).
+"""Geometry repair policy profiles (`urban_explicit` vs `regional`).
 
 Explicitly separates scientific modeling tolerances from geometry primitives so that
 silent passage filling, hole deletion, or aggressive simplification never happen without
@@ -83,7 +83,7 @@ class GeometryRepairPolicy:
 
     @classmethod
     def regional(cls, *, perimeter_clearance_m: float = 200.0) -> GeometryRepairPolicy:
-        """Resolution-aware regional CFD profile with logged recovery ladder (v3.1 compatible)."""
+        """Resolution-aware regional CFD profile with logged recovery ladder."""
         return cls(
             profile=GeometryPolicyProfile.REGIONAL,
             min_edge_len_m=0.50,

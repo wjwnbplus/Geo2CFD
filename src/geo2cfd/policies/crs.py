@@ -1,6 +1,6 @@
 """Global metric CRS selection, meridian convergence, wind conventions, and float32 precision preflight.
 
-Implements Astra audit §3.5:
+Design invariants:
 - Northern & southern hemisphere UTM support;
 - AOI-wide distortion evaluation (consistent single UTM zone when distortion is acceptable,
   custom local Transverse Mercator otherwise, explicit antimeridian handling, clean polar rejection);
@@ -140,7 +140,7 @@ def select_metric_crs(
     preferred_crs: str | None = None,
     max_utm_scale_distortion: float = 0.0025,
 ) -> SelectedCRS:
-    """Select an appropriate metric CRS for a global geographic AOI (Astra audit §3.5)."""
+    """Select an appropriate metric CRS for a global geographic AOI."""
     if not (-90.0 <= lat_min < lat_max <= 90.0):
         raise UnsupportedDomainCRSError(f"Invalid latitude bounds: [{lat_min}, {lat_max}]")
     if lat_max > 84.0 or lat_min < -80.0:
@@ -220,7 +220,7 @@ def validate_local_coordinate_precision(
     extent_local: Extent2D,
     policy: PrecisionPolicy,
 ) -> dict[str, float | bool]:
-    """Preflight float32 ULP spacing and round-trip quantization collision check (Astra §3.5)."""
+    """Preflight float32 ULP spacing and round-trip quantization collision check."""
     max_abs = max(
         abs(extent_local.xmin),
         abs(extent_local.xmax),
@@ -312,7 +312,7 @@ def build_domain_spec_from_lonlat(
         xmax=req_local.xmax + acquisition_halo_m,
         ymax=req_local.ymax + acquisition_halo_m,
     )
-    # Delivered terrain extent snaps upward to integer grid cell counts (Astra §2.3!)
+    # Delivered terrain extent snaps upward to integer grid cell counts
     res = float(terrain_resolution_m)
     nx_cells = max(1, int(math.ceil(req_local.width / res - 1e-12)))
     ny_cells = max(1, int(math.ceil(req_local.height / res - 1e-12)))
@@ -350,7 +350,7 @@ def build_domain_spec_from_lonlat(
 
 
 # ---------------------------------------------------------------------------
-# Wind direction & azimuth conventions (Astra audit §3.5)
+# Wind direction & azimuth conventions
 # ---------------------------------------------------------------------------
 def true_azimuth_to_grid_azimuth(true_azimuth_deg: float, meridian_convergence_deg: float) -> float:
     """Convert clockwise azimuth from True North to clockwise azimuth from Grid North.

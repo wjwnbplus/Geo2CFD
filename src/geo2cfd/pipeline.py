@@ -1,25 +1,32 @@
-"""Offline-reproducible end-to-end Geo2CFD build pipeline (ZERO implicit network access).
+"""Offline-reproducible end-to-end Geo2CFD build pipeline (zero implicit network access).
 
-Consumes local cached inputs (optionally pinned via ``inputs.lock.json``) and writes the
-authoritative canonical artifact bundle + auditable fusion, underground, quarantine, and
-attribution reports.
+Consumes local cached inputs (strictly verified when ``inputs.lock.json`` is present) and
+atomically commits the authoritative canonical artifact bundle, audit JSONs, optional regional
+thinning outputs, and complete SHA256-verified ``manifest.json``.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import gc
 import hashlib
 import json
 import math
+import os
 import pathlib
+import shutil
 import time
 from typing import Any
 
 import numpy as np
+import pyproj
+from shapely.geometry import shape as shapely_shape
+from shapely.ops import transform as shapely_transform
 
-from geo2cfd.artifacts import GroupMeshArtifact, write_canonical_artifact_bundle
+from geo2cfd.artifacts import GroupMeshArtifact, finalize_manifest, write_canonical_artifact_bundle
 from geo2cfd.config import ProjectConfig
 from geo2cfd.constants import CANONICAL_FILES
 from geo2cfd.contracts.buildings import GeometryChangeRecord
+from geo2cfd.contracts.domain import DomainSpec
 from geo2cfd.contracts.terrain import TerrainMode
 from geo2cfd.fusion import build_group_plans, deduplicate_sources_with_tombstones, fuse_building_heights
 from geo2cfd.fusion.heights import ResolvedBuildingRecord
@@ -36,12 +43,14 @@ from geo2cfd.terrain import (
     TerrainSurface,
     build_flat_terrain,
     build_terrain_from_raster,
+    build_water_state_from_geometries,
+    classify_fabdem_zero_ocean_profile,
     repair_construction_pits_opt_in,
 )
 
 
 class LockfileVerificationError(ValueError):
-    """Raised when inputs.lock.json fails existence, SHA256, AOI, completeness, or conflict checks."""
+    """Raised when inputs.lock.json fails schema, existence, SHA256, AOI, completeness, or conflict checks."""
 
 
 @dataclass
@@ -64,7 +73,7 @@ def _sha256_file(path: pathlib.Path) -> str:
 
 
 def _load_and_verify_lockfile(cfg: ProjectConfig) -> tuple[dict[str, Any], dict[str, tuple[pathlib.Path, str]]]:
-    """Load inputs.lock.json (if declared or present) and strictly verify AOI, completeness, files, and SHA256 (P0-3)."""
+    """Load inputs.lock.json (if declared or present) and strictly verify schema, AOI, completeness, and SHA256."""
     lock_p: pathlib.Path | None = None
     if cfg.inputs.lockfile:
         lock_p = cfg.resolve_path(cfg.inputs.lockfile)
@@ -82,32 +91,48 @@ def _load_and_verify_lockfile(cfg: ProjectConfig) -> tuple[dict[str, Any], dict[
     if not isinstance(lock_data, dict):
         raise LockfileVerificationError(f"Invalid lockfile JSON object: {lock_p}")
 
-    # Verify AOI match when recorded in lockfile
+    # Strictly require 4-element finite numeric aoi_lonlat matching project config within 1e-6 deg
     lock_aoi = lock_data.get("aoi_lonlat")
-    if isinstance(lock_aoi, list) and len(lock_aoi) == 4:
-        cfg_aoi = [cfg.aoi.lon_min, cfg.aoi.lat_min, cfg.aoi.lon_max, cfg.aoi.lat_max]
-        if any(abs(float(a) - float(b)) > 1e-4 for a, b in zip(lock_aoi, cfg_aoi)):
-            raise LockfileVerificationError(
-                f"Lockfile AOI {lock_aoi} does not match project configuration AOI {cfg_aoi}."
-            )
+    if not isinstance(lock_aoi, list) or len(lock_aoi) != 4:
+        raise LockfileVerificationError(
+            f"Lockfile {lock_p.name} is missing required 4-element 'aoi_lonlat' list (got {lock_aoi!r})."
+        )
+    try:
+        lock_aoi_f = [float(x) for x in lock_aoi]
+    except (TypeError, ValueError) as exc:
+        raise LockfileVerificationError(f"Lockfile 'aoi_lonlat' contains non-numeric coordinates: {lock_aoi!r}") from exc
+    if not all(math.isfinite(x) for x in lock_aoi_f):
+        raise LockfileVerificationError(f"Lockfile 'aoi_lonlat' contains non-finite values: {lock_aoi!r}")
+    cfg_aoi = [cfg.aoi.lon_min, cfg.aoi.lat_min, cfg.aoi.lon_max, cfg.aoi.lat_max]
+    if any(abs(a - b) > 1e-6 for a, b in zip(lock_aoi_f, cfg_aoi)):
+        raise LockfileVerificationError(
+            f"Lockfile AOI {lock_aoi_f} does not match project configuration AOI {cfg_aoi} (tolerance 1e-6 deg)."
+        )
 
     verified: dict[str, tuple[pathlib.Path, str]] = {}
-    inputs_map = lock_data.get("inputs") or {}
-    if not isinstance(inputs_map, dict):
-        raise LockfileVerificationError("Lockfile 'inputs' field must be a JSON object.")
+    inputs_map = lock_data.get("inputs")
+    if not isinstance(inputs_map, dict) or not inputs_map:
+        raise LockfileVerificationError("Lockfile 'inputs' field must be a non-empty JSON object.")
 
     for key, entry in inputs_map.items():
         if not isinstance(entry, dict):
             raise LockfileVerificationError(f"Lockfile entry '{key}' is malformed.")
 
         comp = entry.get("completeness")
-        if isinstance(comp, dict):
-            c_status = str(comp.get("status", "complete")).lower()
-            c_fails = comp.get("failures") or []
-            if c_status != "complete" or len(c_fails) > 0:
-                raise LockfileVerificationError(
-                    f"Lockfile input '{key}' is marked incomplete/failed (status={c_status!r}, failures={c_fails})."
-                )
+        if not isinstance(comp, dict) or "status" not in comp:
+            raise LockfileVerificationError(
+                f"Lockfile input '{key}' is missing required 'completeness.status' declaration."
+            )
+        c_status = str(comp.get("status") or "").strip().lower()
+        c_fails = comp.get("failures")
+        if c_fails is None:
+            c_fails = []
+        if not isinstance(c_fails, list):
+            raise LockfileVerificationError(f"Lockfile input '{key}' has non-list 'completeness.failures'.")
+        if c_status != "complete" or len(c_fails) > 0:
+            raise LockfileVerificationError(
+                f"Lockfile input '{key}' is marked incomplete/failed (status={c_status!r}, failures={c_fails})."
+            )
 
         raw_path = entry.get("path")
         if not raw_path:
@@ -119,7 +144,7 @@ def _load_and_verify_lockfile(cfg: ProjectConfig) -> tuple[dict[str, Any], dict[
             raise FileNotFoundError(f"Lockfile input '{key}' missing on disk: {p}")
 
         exp_sha = str(entry.get("sha256") or "").strip().lower()
-        if len(exp_sha) != 64:
+        if len(exp_sha) != 64 or any(ch not in "0123456789abcdef" for ch in exp_sha):
             raise LockfileVerificationError(f"Lockfile input '{key}' missing valid 64-hex SHA256 (got {exp_sha!r}).")
         act_sha = _sha256_file(p)
         if act_sha != exp_sha:
@@ -128,7 +153,7 @@ def _load_and_verify_lockfile(cfg: ProjectConfig) -> tuple[dict[str, Any], dict[
             )
         verified[str(key)] = (p, act_sha)
 
-    # Reject silent conflicts between explicit YAML paths and lockfile entries
+    # Reject conflicts or unpinned YAML explicit paths when a lockfile is active
     explicit_map = {
         "osm": cfg.inputs.osm_json,
         "overture_buildings": cfg.inputs.overture_buildings,
@@ -136,12 +161,17 @@ def _load_and_verify_lockfile(cfg: ProjectConfig) -> tuple[dict[str, Any], dict[
         "terrain": cfg.terrain.path,
     }
     for key, exp_str in explicit_map.items():
-        if exp_str and key in verified:
-            exp_p = cfg.resolve_path(exp_str)
-            if exp_p is not None and exp_p.resolve() != verified[key][0].resolve():
-                raise LockfileVerificationError(
-                    f"Conflict for input '{key}': YAML specifies {exp_p}, but inputs.lock.json pins {verified[key][0]}."
-                )
+        if not exp_str:
+            continue
+        if key not in verified:
+            raise LockfileVerificationError(
+                f"Input '{key}' is specified in YAML ({exp_str}) but is not pinned in {lock_p.name}."
+            )
+        exp_p = cfg.resolve_path(exp_str)
+        if exp_p is not None and exp_p.resolve() != verified[key][0].resolve():
+            raise LockfileVerificationError(
+                f"Conflict for input '{key}': YAML specifies {exp_p}, but {lock_p.name} pins {verified[key][0]}."
+            )
 
     return lock_data, verified
 
@@ -152,7 +182,7 @@ def _resolve_input_path(
     verified_lock: dict[str, tuple[pathlib.Path, str]],
     lock_key: str,
 ) -> tuple[pathlib.Path | None, str | None]:
-    """Resolve input file path and verified SHA256; NEVER silently skip a missing declared file (P0-3)."""
+    """Resolve input file path and verified SHA256; never silently skip a missing declared file."""
     if explicit:
         p = cfg.resolve_path(explicit)
         if p is None or not p.exists() or not p.is_file():
@@ -163,6 +193,83 @@ def _resolve_input_path(
     return None, None
 
 
+def _load_water_state_from_geojson(
+    geojson_path: pathlib.Path,
+    domain_spec: DomainSpec,
+    x_arr: np.ndarray,
+    y_arr: np.ndarray,
+) -> np.ndarray:
+    """Load ocean/inland water polygons from GeoJSON and rasterize onto the local terrain grid."""
+    payload = json.loads(geojson_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"Water GeoJSON must be a JSON object: {geojson_path}")
+
+    is_local = str(payload.get("crs") or "").strip().lower() == "local"
+    local_tf = domain_spec.local_transform
+    to_proj = None if is_local else pyproj.Transformer.from_crs("EPSG:4326", local_tf.horizontal_crs, always_xy=True)
+    origin_e = float(local_tf.origin_easting_m)
+    origin_n = float(local_tf.origin_northing_m)
+    unit_to_m = float(local_tf.horizontal_unit_to_m)
+
+    def _to_local_geom(geom_dict: dict[str, Any]) -> Any:
+        g = shapely_shape(geom_dict)
+        if is_local or to_proj is None:
+            return g
+
+        def _tx(xs: Any, ys: Any, zs: Any = None) -> Any:
+            e, n = to_proj.transform(xs, ys)
+            lx = np.asarray(e, dtype=np.float64) * unit_to_m - origin_e
+            ly = np.asarray(n, dtype=np.float64) * unit_to_m - origin_n
+            if isinstance(xs, (int, float)):
+                return (float(lx), float(ly)) if zs is None else (float(lx), float(ly), zs)
+            return (lx, ly) if zs is None else (lx, ly, zs)
+
+        return shapely_transform(_tx, g)
+
+    features: list[dict[str, Any]]
+    gtype = payload.get("type")
+    if gtype == "FeatureCollection":
+        features = [f for f in (payload.get("features") or []) if isinstance(f, dict)]
+    elif gtype == "Feature":
+        features = [payload]
+    elif gtype in ("Polygon", "MultiPolygon"):
+        features = [{"type": "Feature", "properties": {}, "geometry": payload}]
+    else:
+        raise ValueError(f"Unsupported GeoJSON root type for water polygons: {gtype!r}")
+
+    ocean_geoms = []
+    inland_geoms = []
+    for feat in features:
+        gdict = feat.get("geometry")
+        if not isinstance(gdict, dict):
+            continue
+        props = feat.get("properties") or {}
+        kind = str(props.get("water_kind") or props.get("water_type") or props.get("water") or "ocean").strip().lower()
+        geom_loc = _to_local_geom(gdict)
+        if geom_loc.is_empty:
+            continue
+        if kind in ("inland", "lake", "river", "reservoir", "pond", "canal"):
+            inland_geoms.append(geom_loc)
+        else:
+            ocean_geoms.append(geom_loc)
+
+    return build_water_state_from_geometries(
+        x_arr,
+        y_arr,
+        ocean_geoms=ocean_geoms or None,
+        inland_geoms=inland_geoms or None,
+    )
+
+
+def _is_synthetic_non_osm_input(lock_data: dict[str, Any]) -> bool:
+    osm_entry = (lock_data.get("inputs") or {}).get("osm")
+    if not isinstance(osm_entry, dict):
+        return False
+    provider = str(osm_entry.get("provider") or "").strip().lower()
+    lic = str(osm_entry.get("license") or "").strip().lower()
+    return ("synthetic" in provider) or (lic == "mit" and "odbl" not in lic and "osm" not in provider)
+
+
 def _build_attribution_report(
     cfg: ProjectConfig,
     lock_data: dict[str, Any],
@@ -171,7 +278,11 @@ def _build_attribution_report(
     terrain_mode: TerrainMode,
 ) -> list[dict[str, Any]]:
     report: list[dict[str, Any]] = []
-    if any(s.startswith("osm") or s == "overture_osm" for s in used_sources):
+    synthetic_only_osm = _is_synthetic_non_osm_input(lock_data) and not any(
+        s == "overture_osm" for s in used_sources
+    )
+
+    if any(s.startswith("osm") or s == "overture_osm" for s in used_sources) and not synthetic_only_osm:
         report.append(
             {
                 "dataset": "OpenStreetMap",
@@ -237,6 +348,61 @@ def _member_to_shell_dict(m: ResolvedBuildingRecord) -> dict[str, Any]:
     }
 
 
+def _rename_with_retry(src: pathlib.Path, dst: pathlib.Path, retries: int = 8) -> bool:
+    """Rename ``src`` to ``dst`` with bounded retry for transient Windows file/indexer locks."""
+    for attempt in range(retries):
+        try:
+            src.rename(dst)
+            return True
+        except PermissionError:
+            if attempt + 1 >= retries:
+                return False
+            gc.collect()
+            time.sleep(min(0.25, 0.02 * (2 ** attempt)))
+        except OSError:
+            return False
+    return False
+
+
+def _replace_dir_contents(src: pathlib.Path, dst: pathlib.Path) -> None:
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in list(dst.iterdir()):
+        if item.is_dir():
+            shutil.rmtree(item)
+        else:
+            item.unlink()
+    for item in list(src.iterdir()):
+        target = dst / item.name
+        if not _rename_with_retry(item, target, retries=4):
+            if item.is_dir():
+                shutil.copytree(item, target)
+            else:
+                shutil.copy2(item, target)
+    shutil.rmtree(src, ignore_errors=True)
+
+
+def _commit_staged_output(stage_dir: pathlib.Path, out_dir: pathlib.Path) -> None:
+    """Atomically swap staged output directory into ``out_dir`` without leaving mixed stale artifacts."""
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    if not out_dir.exists():
+        if not _rename_with_retry(stage_dir, out_dir):
+            _replace_dir_contents(stage_dir, out_dir)
+        return
+
+    backup_dir = out_dir.parent / f".{out_dir.name}.backup_{os.getpid()}_{time.time_ns()}"
+    if not _rename_with_retry(out_dir, backup_dir):
+        _replace_dir_contents(stage_dir, out_dir)
+        return
+
+    if not _rename_with_retry(stage_dir, out_dir):
+        if not out_dir.exists() and backup_dir.exists():
+            _rename_with_retry(backup_dir, out_dir)
+        _replace_dir_contents(stage_dir, out_dir)
+        return
+
+    shutil.rmtree(backup_dir, ignore_errors=True)
+
+
 def build_project(
     cfg: ProjectConfig,
     *,
@@ -248,17 +414,21 @@ def build_project(
     """Execute the complete offline Geo2CFD build pipeline from cached local inputs."""
     if not offline:
         raise ValueError(
-            "Implicit network downloads during `build` are disabled by design (Astra §4.1). "
+            "Implicit network downloads during `build` are disabled by design. "
             "Run `geo2cfd fetch <project.yaml>` first, then `geo2cfd build <project.yaml> --offline`."
         )
 
     t0 = time.perf_counter()
-    out_dir = pathlib.Path(output_dir_override) if output_dir_override else (cfg.resolve_path(cfg.output_dir) or (cfg.base_dir / "output"))
+    out_dir = (
+        pathlib.Path(output_dir_override)
+        if output_dir_override
+        else (cfg.resolve_path(cfg.output_dir) or (cfg.base_dir / "output"))
+    )
 
     rp = repair_policy or GeometryRepairPolicy.from_profile(cfg.profile)
     tp = trust_policy or SourceTrustPolicy()
 
-    # 0. Strict lockfile integrity check BEFORE constructing outputs (P0-3)
+    # 0. Strict lockfile integrity check before constructing outputs
     lock_data, verified_lock = _load_and_verify_lockfile(cfg)
     verified_input_shas: dict[str, str] = {}
 
@@ -279,7 +449,7 @@ def build_project(
         boundary_clip_policy=cfg.aoi.boundary_clip_policy,
     )
 
-    # 2. Terrain construction (with P0 DSM guardrail & strict nodata policy)
+    # 2. Terrain construction (with DSM guardrail & strict nodata policy)
     if cfg.terrain.mode == TerrainMode.FLAT:
         terrain_surf, terrain_contract = build_flat_terrain(
             domain_spec.requested_aoi_local,
@@ -310,6 +480,31 @@ def build_project(
             name=f"{cfg.name}_{cfg.terrain.mode.value}",
         )
 
+    # 2b. Optional water-state wiring from GeoJSON polygons or opt-in FABDEM coastal profile
+    if cfg.terrain.water_polygons_geojson:
+        water_path = cfg.resolve_path(cfg.terrain.water_polygons_geojson)
+        if water_path is None or not water_path.exists() or not water_path.is_file():
+            raise FileNotFoundError(f"Configured terrain.water_polygons_geojson not found: {water_path}")
+        ws = _load_water_state_from_geojson(water_path, domain_spec, terrain_surf.x, terrain_surf.y)
+        terrain_surf = TerrainSurface(
+            terrain_surf.x_f32,
+            terrain_surf.y_f32,
+            terrain_surf.z_f32,
+            water_state=ws,
+            name=terrain_surf.name,
+        )
+        terrain_metrics["water_source"] = "water_polygons_geojson"
+    elif cfg.terrain.fabdem_water_profile and cfg.terrain.mode != TerrainMode.FLAT:
+        ws = classify_fabdem_zero_ocean_profile(terrain_surf.z)
+        terrain_surf = TerrainSurface(
+            terrain_surf.x_f32,
+            terrain_surf.y_f32,
+            terrain_surf.z_f32,
+            water_state=ws,
+            name=terrain_surf.name,
+        )
+        terrain_metrics["water_source"] = "fabdem_zero_ocean_profile"
+
     # 3. Ingestion (OSM object graph + Overture building / building_part)
     fhm = (
         FloorHeightModel.manhattan_profile()
@@ -323,6 +518,7 @@ def build_project(
     sec_p: list[NormalizedBuildingRecord] = []
     tombstones: list[NormalizedBuildingRecord] = []
     uncertain: list[NormalizedBuildingRecord] = []
+    incomplete_relations: list[dict[str, Any]] = []
     ingest_stats: dict[str, Any] = {}
     n_input_sources_loaded = 0
 
@@ -344,6 +540,7 @@ def build_project(
         pri_p.extend(osm_res.parts)
         tombstones.extend(osm_res.tombstones)
         uncertain.extend(osm_res.uncertain)
+        incomplete_relations.extend(osm_res.incomplete_relations)
         ingest_stats["osm"] = osm_res.stats
 
     aoi_bbox = (cfg.aoi.lon_min, cfg.aoi.lat_min, cfg.aoi.lon_max, cfg.aoi.lat_max)
@@ -388,7 +585,7 @@ def build_project(
     if n_input_sources_loaded == 0:
         raise ValueError(
             "No building inputs configured or resolved from YAML or inputs.lock.json; "
-            "refusing to emit an empty build (P0-3)."
+            "refusing to emit an empty build."
         )
 
     # 4. Underground tombstone suppression + trust-ordered dedup + adaptive height fusion
@@ -405,7 +602,7 @@ def build_project(
         run_cv=True,
     )
 
-    # 4b. Opt-in construction pit repair when explicitly enabled in YAML (§8.1)
+    # 4b. Opt-in construction pit repair when explicitly enabled in YAML
     pit_repair_audit: dict[str, Any] | None = None
     if cfg.terrain.pit_repair_enabled and cfg.terrain.mode != TerrainMode.FLAT:
         b_xy = (
@@ -440,8 +637,6 @@ def build_project(
         )
         pit_repair_audit = pit_res.audit
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     # 5. Deterministic grouping & watertight 2.5D shell extrusion
     plans = build_group_plans(height_res.resolved, domain_spec)
     built_artifacts: list[GroupMeshArtifact] = []
@@ -452,7 +647,29 @@ def build_project(
 
     dom_cx, dom_cy = domain_spec.requested_aoi_local.center
 
-    # Record unresolved-height quarantined records with physical impact metrics (§6.2 & P1-7)
+    # Record quarantined incomplete OSM multipolygons
+    for inc in incomplete_relations:
+        if inc.get("decision") == "quarantined_incomplete_multipolygon":
+            quarantined.append(
+                {
+                    "group_id": f"INCOMPLETE_RELATION:{inc['relation_id']}",
+                    "stage": "osm_relation_integrity",
+                    "member_count": int(inc.get("declared_members", 0)),
+                    "src_ids": [str(inc["relation_id"])],
+                    "error": (
+                        f"incomplete_multipolygon("
+                        f"missing_outer={inc.get('missing_outer_refs', [])}, "
+                        f"missing_inner={inc.get('missing_inner_refs', [])})"
+                    ),
+                    "area_m2": 0.0,
+                    "estimated_volume_m3": 0.0,
+                    "max_height_m": 0.0,
+                    "distance_to_domain_center_m": 0.0,
+                    "pinch_xy": [],
+                }
+            )
+
+    # Record unresolved-height quarantined records with physical impact metrics
     for q_rec in height_res.quarantined_unresolved:
         q_area = float(q_rec.record.geom.area)
         q_h = float(q_rec.height_m)
@@ -511,7 +728,10 @@ def build_project(
                 all_cross_source_contests.append({"group_id": plan.group_id, **c_rec})
         else:
             g_area = sum(float(m.record.geom.area) for m in plan.members)
-            g_est_vol = sum(float(m.record.geom.area) * max(float(m.height_m) - float(m.min_height_m), 0.0) for m in plan.members)
+            g_est_vol = sum(
+                float(m.record.geom.area) * max(float(m.height_m) - float(m.min_height_m), 0.0)
+                for m in plan.members
+            )
             g_max_h = max((float(m.height_m) for m in plan.members), default=0.0)
             g_dist = min(
                 (
@@ -546,91 +766,164 @@ def build_project(
         feat_stats = {"above_ground_segments": 0, "total_length_m": 0.0}
 
     attribution = _build_attribution_report(cfg, lock_data, verified_input_shas, used_sources, cfg.terrain.mode)
+    source_integrity = {
+        "incomplete_relations_total": len(incomplete_relations),
+        "incomplete_relations_in_domain": sum(1 for inc in incomplete_relations if inc.get("in_requested_aoi")),
+        "incomplete_relations": incomplete_relations[:200],
+    }
 
-    # 7. Write authoritative canonical bundle + audit JSONs
-    manifest = write_canonical_artifact_bundle(
-        out_dir,
-        groups=built_artifacts,
-        terrain_surface=terrain_surf,
-        terrain_contract=terrain_contract,
-        domain_spec=domain_spec,
-        feature_verts=f_verts,
-        feature_edges=f_edges,
-        extra_geometry_changes=extra_geometry_changes,
-        requested_embed_m=rp.embed_target_m,
-        min_acceptable_embed_m=rp.min_acceptable_embed_m,
-        attribution=attribution,
-    )
+    # 7. Stage all canonical, regional, audit, and manifest outputs atomically before commit
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = out_dir.parent / f".{out_dir.name}.staging_{os.getpid()}_{time.time_ns()}"
+    stage_dir.mkdir(parents=True, exist_ok=False)
 
-    # 7b. Optional experimental regional thinning wired directly from YAML (§8.1)
     regional_summary: dict[str, Any] | None = None
-    if cfg.regional_experimental.enabled and built_artifacts:
-        reg_cfg = RegionalThinningConfig(
-            hard_triangle_budget=cfg.regional_experimental.hard_triangle_budget,
-            soft_triangle_target=cfg.regional_experimental.soft_triangle_target,
-            perimeter_clearance_m=cfg.regional_experimental.perimeter_clearance_m,
-            coastal_belt_m=cfg.regional_experimental.coastal_belt_m,
-            tile_size_m=cfg.regional_experimental.tile_size_m,
-            z0_land_background_m=cfg.regional_experimental.z0_land_background_m,
-            z0_water_background_m=cfg.regional_experimental.z0_water_background_m,
-            z0_policy_cap_m=cfg.regional_experimental.z0_policy_cap_m,
-            anchors=tuple(
-                ProtectionAnchor(a.name, a.x_local_m, a.y_local_m, a.radius_m)
-                for a in cfg.regional_experimental.anchors
-            ),
+    try:
+        manifest = write_canonical_artifact_bundle(
+            stage_dir,
+            groups=built_artifacts,
+            terrain_surface=terrain_surf,
+            terrain_contract=terrain_contract,
+            domain_spec=domain_spec,
+            feature_verts=f_verts,
+            feature_edges=f_edges,
+            extra_geometry_changes=extra_geometry_changes,
+            requested_embed_m=rp.embed_target_m,
+            min_acceptable_embed_m=rp.min_acceptable_embed_m,
+            attribution=attribution,
+            source_integrity=source_integrity,
+            write_manifest=False,
         )
-        reg_res = run_experimental_regional_thinning(
-            out_dir / CANONICAL_FILES["buildings_stl"],
-            out_dir / CANONICAL_FILES["buildings_roles"],
-            out_dir / CANONICAL_FILES["buildings_catalog"],
-            terrain_surf,
-            domain_spec.delivered_domain_local,
-            out_dir / "regional_experimental",
-            config=reg_cfg,
-            meridian_convergence_deg=crs_sel.meridian_convergence_deg,
-        )
-        regional_summary = reg_res.summary
-        (out_dir / "regional_experimental" / "regional_summary.json").write_text(
-            json.dumps(regional_summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        manifest["pipeline_audits_required"] = True
+
+        extra_hashed: list[tuple[str, pathlib.Path]] = []
+        regional_meta: dict[str, Any] = {"enabled": False}
+
+        # 7b. Optional experimental regional thinning wired directly from YAML & hashed into manifest
+        if cfg.regional_experimental.enabled and built_artifacts:
+            reg_cfg = RegionalThinningConfig(
+                hard_triangle_budget=cfg.regional_experimental.hard_triangle_budget,
+                soft_triangle_target=cfg.regional_experimental.soft_triangle_target,
+                perimeter_clearance_m=cfg.regional_experimental.perimeter_clearance_m,
+                coastal_belt_m=cfg.regional_experimental.coastal_belt_m,
+                tile_size_m=cfg.regional_experimental.tile_size_m,
+                z0_land_background_m=cfg.regional_experimental.z0_land_background_m,
+                z0_water_background_m=cfg.regional_experimental.z0_water_background_m,
+                z0_policy_cap_m=cfg.regional_experimental.z0_policy_cap_m,
+                anchors=tuple(
+                    ProtectionAnchor(a.name, a.x_local_m, a.y_local_m, a.radius_m)
+                    for a in cfg.regional_experimental.anchors
+                ),
+            )
+            reg_dir = stage_dir / "regional_experimental"
+            reg_res = run_experimental_regional_thinning(
+                stage_dir / CANONICAL_FILES["buildings_stl"],
+                stage_dir / CANONICAL_FILES["buildings_roles"],
+                stage_dir / CANONICAL_FILES["buildings_catalog"],
+                terrain_surf,
+                domain_spec.delivered_domain_local,
+                reg_dir,
+                config=reg_cfg,
+                meridian_convergence_deg=crs_sel.meridian_convergence_deg,
+            )
+            regional_summary = reg_res.summary
+            reg_sum_path = reg_dir / "regional_summary.json"
+            reg_sum_path.write_text(json.dumps(regional_summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+            reg_files = [
+                reg_res.retained_stl_path,
+                reg_res.retained_roles_path,
+                reg_res.retained_catalog_path,
+                reg_res.removed_catalog_path,
+                reg_res.residual_tiles_path,
+                reg_sum_path,
+            ]
+            reg_hashes = {fp.name: _sha256_file(fp) for fp in reg_files}
+            dl = domain_spec.delivered_domain_local
+            reg_manifest_payload = {
+                "enabled": True,
+                "perimeter_clearance_m": float(cfg.regional_experimental.perimeter_clearance_m),
+                "domain_bounds_xy": [float(dl.xmin), float(dl.ymin), float(dl.xmax), float(dl.ymax)],
+                "hard_triangle_budget": cfg.regional_experimental.hard_triangle_budget,
+                "soft_triangle_target": int(cfg.regional_experimental.soft_triangle_target),
+                "summary": regional_summary,
+                "artifacts_sha256": reg_hashes,
+            }
+            reg_manifest_path = reg_dir / "regional_manifest.json"
+            reg_manifest_path.write_text(
+                json.dumps(reg_manifest_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+
+            for fp in reg_files + [reg_manifest_path]:
+                extra_hashed.append((f"regional_experimental/{fp.name}", fp))
+            regional_meta = {
+                "enabled": True,
+                "manifest_path": "regional_experimental/regional_manifest.json",
+                "perimeter_clearance_m": float(cfg.regional_experimental.perimeter_clearance_m),
+                "retained_groups": int(regional_summary.get("retained_groups", 0)),
+                "retained_triangles": int(regional_summary.get("retained_triangles", 0)),
+                "removed_groups": int(regional_summary.get("removed_groups", 0)),
+            }
+
+        underground_audit = {
+            "tombstones_count": len(tombstones),
+            "uncertain_count": len(uncertain),
+            "suppressed_by_tombstone_count": len(dedup_res.suppressed_by_tombstone),
+            "suppressed_records": dedup_res.suppressed_by_tombstone[:200],
+        }
+        fusion_audit = {
+            "crs": crs_sel.__dict__,
+            "precision_preflight": prec_report,
+            "terrain_metrics": terrain_metrics,
+            "ingest_stats": ingest_stats,
+            "dedup_stats": dedup_res.stats,
+            "rejected_height_enrichments": dedup_res.rejected_height_enrichments[:200],
+            "height_stats": height_res.stats,
+            "height_cv_audit": height_res.cv_audit,
+            "cross_source_contests_count": len(all_cross_source_contests),
+            "cross_source_contests": all_cross_source_contests[:500],
+            "feature_stats": feat_stats,
+            "verified_input_sha256": verified_input_shas,
+        }
+        quarantine_audit = {
+            "profile": cfg.profile.value,
+            "groups_planned": len(plans),
+            "groups_built": len(built_artifacts),
+            "groups_quarantined": len(quarantined),
+            "quarantined_total_area_m2": round(sum(float(q["area_m2"]) for q in quarantined), 3),
+            "quarantined_total_estimated_volume_m3": round(sum(float(q["estimated_volume_m3"]) for q in quarantined), 3),
+            "quarantined_max_height_m": round(max((float(q["max_height_m"]) for q in quarantined), default=0.0), 3),
+            "incomplete_relations_in_domain": source_integrity["incomplete_relations_in_domain"],
+            "incomplete_relations": incomplete_relations[:200],
+            "quarantined_groups": quarantined,
+        }
+
+        audit_file_payloads: list[tuple[str, Any]] = [
+            ("underground_audit.json", underground_audit),
+            ("fusion_and_height_audit.json", fusion_audit),
+            ("quarantine_audit.json", quarantine_audit),
+            ("attribution_report.json", attribution),
+        ]
+        if pit_repair_audit is not None:
+            audit_file_payloads.append(("pit_repair_audit.json", pit_repair_audit))
+
+        for fname, payload in audit_file_payloads:
+            ap = stage_dir / fname
+            ap.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            extra_hashed.append((fname, ap))
+
+        # Write final authoritative manifest.json covering ALL canonical, audit, and regional artifacts
+        manifest = finalize_manifest(
+            stage_dir,
+            manifest,
+            extra_hashed_files=extra_hashed,
+            regional_experimental=regional_meta,
         )
 
-    underground_audit = {
-        "tombstones_count": len(tombstones),
-        "uncertain_count": len(uncertain),
-        "suppressed_by_tombstone_count": len(dedup_res.suppressed_by_tombstone),
-        "suppressed_records": dedup_res.suppressed_by_tombstone[:200],
-    }
-    fusion_audit = {
-        "crs": crs_sel.__dict__,
-        "precision_preflight": prec_report,
-        "terrain_metrics": terrain_metrics,
-        "ingest_stats": ingest_stats,
-        "dedup_stats": dedup_res.stats,
-        "rejected_height_enrichments": dedup_res.rejected_height_enrichments[:200],
-        "height_stats": height_res.stats,
-        "height_cv_audit": height_res.cv_audit,
-        "cross_source_contests_count": len(all_cross_source_contests),
-        "cross_source_contests": all_cross_source_contests[:500],
-        "feature_stats": feat_stats,
-        "verified_input_sha256": verified_input_shas,
-    }
-    quarantine_audit = {
-        "profile": cfg.profile.value,
-        "groups_planned": len(plans),
-        "groups_built": len(built_artifacts),
-        "groups_quarantined": len(quarantined),
-        "quarantined_total_area_m2": round(sum(float(q["area_m2"]) for q in quarantined), 3),
-        "quarantined_total_estimated_volume_m3": round(sum(float(q["estimated_volume_m3"]) for q in quarantined), 3),
-        "quarantined_max_height_m": round(max((float(q["max_height_m"]) for q in quarantined), default=0.0), 3),
-        "quarantined_groups": quarantined,
-    }
-
-    (out_dir / "underground_audit.json").write_text(json.dumps(underground_audit, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    (out_dir / "fusion_and_height_audit.json").write_text(json.dumps(fusion_audit, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    (out_dir / "quarantine_audit.json").write_text(json.dumps(quarantine_audit, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    (out_dir / "attribution_report.json").write_text(json.dumps(attribution, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    if pit_repair_audit is not None:
-        (out_dir / "pit_repair_audit.json").write_text(json.dumps(pit_repair_audit, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _commit_staged_output(stage_dir, out_dir)
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
 
     audits_out: dict[str, Any] = {
         "underground": underground_audit,

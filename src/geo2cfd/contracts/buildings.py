@@ -15,7 +15,7 @@ class UndergroundState(str, Enum):
 
 
 class GeometryPolicyProfile(str, Enum):
-    """v0.1.0 geometry repair policy profiles (Astra audit §3.4)."""
+    """v0.1.0 geometry repair policy profiles."""
 
     URBAN_EXPLICIT = "urban_explicit"
     REGIONAL = "regional"

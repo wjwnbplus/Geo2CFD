@@ -1,6 +1,6 @@
 """Exact-affine piecewise-linear TerrainSurface matching exported float32 terrain.stl.
 
-Implements Astra audit §1.3 & §5.2:
+Design invariants:
 - Immutable float32 XYZ grid matching ``terrain.stl`` triangle-for-triangle;
 - Exact pixel-center affine grid supporting arbitrary local origins (domain center or SW corner);
 - Four-state ``water_state`` array (LAND / WATER_INLAND / WATER_OCEAN / UNKNOWN);

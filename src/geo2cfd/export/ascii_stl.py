@@ -1,10 +1,10 @@
-"""Optional compatibility exporter: Named ASCII STL with 9-digit float32 precision (§2.4).
+"""Optional compatibility exporter: Named ASCII STL with 9-digit float32 precision.
 
-Note on patch semantics (Astra audit §2.4):
+Note on patch semantics:
   Splitting a closed building shell into named semantic patches (``roof``, ``facade``,
-  ``foundation_bottom``, ``soffit``) creates individually OPEN solid blocks whose union
+  ``foundation_bottom``, ``soffit``) creates individually open solid blocks whose union
   remains closed. Moreover, ``facade`` includes buried wall portions beneath terrain and
-  must NOT be used directly as exposed above-ground thermal heat-transfer area.
+  must not be used directly as exposed above-ground thermal heat-transfer area.
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from geo2cfd.constants import (
     STL_DTYPE,
     STL_HEADER_BYTES,
     STL_PREFIX_BYTES,
+    VALID_ROLE_VALUES,
 )
 
 
@@ -39,10 +40,24 @@ def export_named_ascii_stl(
         _ = f.read(STL_HEADER_BYTES)
         n_tris = int(struct.unpack("<I", f.read(4))[0])
 
+    roles: np.ndarray | None = None
+    if split_by_role:
+        if not roles_path.exists():
+            raise FileNotFoundError(
+                f"Semantic ASCII STL export (split_by_role=True) requires {roles_path.name}, which is missing."
+            )
+        roles = np.frombuffer(roles_path.read_bytes(), dtype=np.uint8)
+        if len(roles) != n_tris:
+            raise ValueError(f"Role sidecar length ({len(roles)}) != triangle count ({n_tris}).")
+        uniq_roles = {int(x) for x in np.unique(roles)}
+        invalid_roles = sorted(uniq_roles - VALID_ROLE_VALUES)
+        if invalid_roles:
+            raise ValueError(
+                f"Role sidecar contains unknown role byte(s) {invalid_roles}; "
+                f"valid values are {sorted(VALID_ROLE_VALUES)}. Refusing to drop triangles."
+            )
+
     recs = np.memmap(stl_path, dtype=STL_DTYPE, mode="r", offset=STL_PREFIX_BYTES, shape=(n_tris,))
-    roles = np.frombuffer(roles_path.read_bytes(), dtype=np.uint8) if (split_by_role and roles_path.exists()) else None
-    if roles is not None and len(roles) != n_tris:
-        raise ValueError(f"Role sidecar length ({len(roles)}) != triangle count ({n_tris}).")
 
     counts: dict[str, int] = {}
     try:
@@ -86,4 +101,9 @@ def export_named_ascii_stl(
         if mm is not None:
             mm.close()
 
+    exported_total = sum(counts.values())
+    if exported_total != n_tris:
+        raise RuntimeError(
+            f"ASCII STL export triangle count conservation violated: exported {exported_total} != input {n_tris}."
+        )
     return counts

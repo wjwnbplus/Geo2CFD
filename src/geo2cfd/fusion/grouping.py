@@ -37,7 +37,7 @@ def build_group_plans(
     """Cluster touching / near-touching / same-parent records into deterministic GroupPlans.
 
     Preserves all valid MultiPolygon parts after boundary clipping without mutating original
-    input records in place, and records every clip delta as a GeometryChangeRecord (P1-7).
+    input records in place, and records every clip delta as a GeometryChangeRecord.
     """
     deliv = domain_spec.delivered_domain_local
     req = domain_spec.requested_aoi_local

@@ -1,7 +1,7 @@
 """Independent terrain STL verifier and actual-triangulation terrain evaluator.
 
-Unlike regular-grid evaluators that reconstruct a grid and assume a diagonal convention
-(Astra audit §6.2), ``DeliveredTerrainMesh`` evaluates elevations, exact triangle/polygon
+Unlike regular-grid evaluators that reconstruct a grid and assume a diagonal convention,
+``DeliveredTerrainMesh`` evaluates elevations, triangle/polygon
 extrema, and exact segment crossings directly against the ACTUAL delivered triangles in
 ``terrain.stl``. Alternate diagonals produce the true interpolated elevation of the STL.
 
@@ -356,7 +356,7 @@ class DeliveredTerrainMesh:
         return t_min, t_max, uncovered
 
     def count_xy_overlaps(self) -> int:
-        """Exact positive-area XY overlap check via STRtree + vectorized 2D SAT + exact clipping (P0-5)."""
+        """Exact positive-area XY overlap check via STRtree + vectorized 2D SAT + exact clipping."""
         from shapely import box as shp_box
         from shapely.strtree import STRtree
 

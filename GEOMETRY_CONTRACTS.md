@@ -1,10 +1,10 @@
-# Geometry Contracts (`v0.1.1`)
+# Geometry Contracts (`v0.1.2`)
 
 Geo2CFD is strictly **solver-independent**. Rather than making vague claims of universal "CFD readiness" or "watertight domain" compatibility, every output directory declares an explicit, machine-readable geometry contract in `manifest.json`.
 
 ---
 
-## 1. The `embedded_solids` Contract (Stable in `v0.1.0`)
+## 1. The `embedded_solids` Contract (Alpha in `v0.1.x`)
 
 ```text
              Building solid (closed, outward-oriented, manifold, 0 self-intersections)
@@ -16,7 +16,7 @@ Terrain ──────┼──────────┼──────
               └──────────┘  FOUNDATION_BOTTOM (strictly below terrain)
 ```
 
-In `v0.1.0`, Geo2CFD ships **only** the `embedded_solids` contract:
+In `v0.1.x`, Geo2CFD ships **only** the `embedded_solids` contract:
 
 - **Buildings (`buildings.stl`)**: Individually closed, outward-oriented, 2-manifold stepped shells with zero boundary edges, zero non-manifold edges, zero circular vertex-link pinches, positive signed volume per connected shell, and zero 3D triangle-triangle self-intersections.
 - **Terrain (`terrain.stl`)**: An open, single-valued, upward-oriented piecewise-linear surface with exactly 1 outer boundary loop.
@@ -56,7 +56,7 @@ Machine-readable block emitted in `manifest.json`:
   - `1` = `facade` (vertical wall — **NOTE: includes buried wall portions beneath terrain; do NOT use raw `facade` area as exposed above-ground heat-transfer area!**)
   - `2` = `roof` (upward horizontal cap)
   - `3` = `soffit` (elevated downward cap strictly above terrain, e.g. skybridges/cantilevers)
-- **Named ASCII STL (`geo2cfd export --format ascii-stl`)**: Exports 9-significant-digit (`%.9g`) float32-exact solids split by role. Individual semantic patches are open surfaces; their union remains closed.
+- **Named ASCII STL (`geo2cfd export --format ascii-stl`)**: Exports 9-significant-digit (`%.9g`) float32-exact solids split by role. Semantic-role export requires a valid `buildings.roles.uint8` sidecar, rejects unknown role bytes, and verifies exported triangle count conservation (`exported == input`). Individual semantic patches are open surfaces; their union remains closed.
 
 ---
 

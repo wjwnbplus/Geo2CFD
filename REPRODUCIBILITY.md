@@ -15,11 +15,13 @@ geo2cfd export output/ --format ...   # Optional compatibility export (e.g., nam
 ```
 
 Before running any offline build when a lockfile is present or declared, `geo2cfd build --offline` strictly verifies:
-1. Lockfile `aoi_lonlat` matches `project.yaml` AOI bounds;
-2. Every locked entry has `completeness.status == "complete"` and zero failures;
-3. Every locked input file exists on disk and its recomputed SHA256 matches the lockfile verbatim;
-4. Explicit YAML input paths do not silently conflict with locked paths;
+1. Lockfile contains a valid 4-element finite numeric `aoi_lonlat` list matching `project.yaml` AOI bounds within `1e-6` deg;
+2. Lockfile `inputs` is a non-empty object and every locked entry explicitly declares `completeness.status == "complete"` with zero failures;
+3. Every locked input file exists on disk and its recomputed SHA256 matches the lockfile's 64-hex digest verbatim;
+4. Every explicit YAML input path is pinned in the active lockfile and resolves to the identical file (no unpinned overrides or silent conflicts);
 5. Missing declared inputs or zero configured building inputs raise an explicit error instead of emitting an empty bundle.
+
+When fetching Overture Maps via `geo2cfd fetch`, explicitly pinning `fetch.overture_release` fails closed if that release is absent from the STAC catalog (it never substitutes a different release). All build outputs (canonical artifacts, audit JSONs, optional `regional_experimental/` directory, and final `manifest.json`) are staged and atomically swapped into the output directory so failed builds or rebuilds never leave mixed stale artifacts behind.
 
 ---
 

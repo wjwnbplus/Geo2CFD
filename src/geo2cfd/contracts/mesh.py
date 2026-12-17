@@ -54,7 +54,7 @@ class GroupCatalogRecord:
 
 @dataclass(frozen=True)
 class EmbeddedSolidsContract:
-    """Machine-readable ``embedded_solids`` manifest block (Astra audit §2.1)."""
+    """Machine-readable ``embedded_solids`` manifest block."""
 
     geometry_contract: str = GEOMETRY_CONTRACT_EMBEDDED_SOLIDS
     length_unit: str = "m"

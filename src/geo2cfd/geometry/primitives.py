@@ -332,7 +332,12 @@ def clean_ring_coords(
     min_edge: float = 0.25,
     xy_scale: int = XY_SCALE_DEFAULT,
 ) -> np.ndarray | None:
-    """Convergent short-edge contraction + collinear/hairpin spike removal quantized to ``1/xy_scale``."""
+    """Convergent short-edge contraction + collinear/micro-spike cleanup quantized to ``1/xy_scale``.
+
+    Only prunes near-collinear points with sub-5 cm chord deviation and genuinely sub-scale
+    hairpin needles (mouth width < 0.15 m or micro-protrusions <= max(min_edge, 0.25 m)),
+    preserving legitimate multi-meter concave notches and courtyards.
+    """
     pts = np.asarray(coords_2d, dtype=np.float64)
     if len(pts) < 4:
         return None
@@ -342,6 +347,8 @@ def clean_ring_coords(
         return None
 
     pts = np.round(pts * xy_scale) / float(xy_scale)
+    min_vertex_edge = min(0.10, max(0.5 * min_edge, 1.0 / float(xy_scale)))
+    max_micro_spike_len = max(min_edge, 0.25)
 
     for _ in range(15):
         m = len(pts)
@@ -371,17 +378,21 @@ def clean_ring_coords(
             e2x, e2y = p2[0] - p1[0], p2[1] - p1[1]
             l1 = math.hypot(e1x, e1y)
             l2 = math.hypot(e2x, e2y)
-            if l1 < 0.10 or l2 < 0.10:
+            if l1 < min_vertex_edge or l2 < min_vertex_edge:
                 changed = True
                 continue
             base = math.hypot(p2[0] - p0[0], p2[1] - p0[1])
-            if base < 0.10:
+            if base < min_vertex_edge:
                 changed = True
                 continue
             cross = abs(e1x * e2y - e1y * e2x)
             alt = cross / base
             dot = (e1x * e2x + e1y * e2y) / (l1 * l2)
-            if (alt < 0.05 and dot > 0.0) or (dot > 0.99965) or (dot < -0.9990):
+            is_collinear = (alt < 0.05 and dot > 0.0) or (dot > 0.99965 and alt < 0.05)
+            is_micro_spike = (dot < -0.9990) and (
+                base < 0.15 or (min(l1, l2) <= max_micro_spike_len and alt < 0.25)
+            )
+            if is_collinear or is_micro_spike:
                 changed = True
                 continue
             keep.append(p1)
@@ -391,7 +402,7 @@ def clean_ring_coords(
         if not changed:
             break
 
-    if len(pts) == 3 and math.hypot(pts[-1, 0] - pts[0, 0], pts[-1, 1] - pts[0, 1]) < 0.10:
+    if len(pts) == 3 and math.hypot(pts[-1, 0] - pts[0, 0], pts[-1, 1] - pts[0, 1]) < min_vertex_edge:
         return None
     pts_f32 = np.where(pts.astype(np.float32) == 0.0, np.float32(0.0), pts.astype(np.float32))
     if len(np.unique(pts_f32, axis=0)) != len(pts_f32) or len(pts_f32) < 3:
@@ -399,20 +410,20 @@ def clean_ring_coords(
     return pts_f32.astype(np.float64)
 
 
-def prepare_clean_polygon(
+def _assemble_clean_polygon_once(
     poly: Polygon,
     *,
-    min_area: float = 0.25,
-    min_edge: float = 0.25,
-    min_hole_area: float = 4.0,
-    max_simplify_area_drift_frac: float = 0.01,
-    xy_scale: int = XY_SCALE_DEFAULT,
+    min_area: float,
+    min_edge: float,
+    min_hole_area: float,
+    allow_simplify: bool,
+    max_simplify_area_drift_frac: float,
+    xy_scale: int,
 ) -> tuple[np.ndarray, list[np.ndarray], float, int, bool] | None:
-    """Clean exterior and holes with policy-bounded drift; returns (ext, holes, net_area, n_dropped_holes, simplified)."""
     orig_area = float(poly.area)
     ps = poly
     simplified = False
-    if max_simplify_area_drift_frac > 0.0 and min_edge >= 0.25:
+    if allow_simplify and max_simplify_area_drift_frac > 0.0 and min_edge >= 0.25:
         cand = poly.simplify(min(0.25, min_edge), preserve_topology=True)
         if (
             not cand.is_empty
@@ -507,6 +518,87 @@ def prepare_clean_polygon(
     if net_area < min_area:
         return None
     return ext, holes, net_area, n_dropped_holes, simplified
+
+
+def prepare_clean_polygon(
+    poly: Polygon,
+    *,
+    min_area: float = 0.25,
+    min_edge: float = 0.25,
+    min_hole_area: float = 4.0,
+    max_simplify_area_drift_frac: float = 0.01,
+    xy_scale: int = XY_SCALE_DEFAULT,
+) -> tuple[np.ndarray, list[np.ndarray], float, int, bool] | None:
+    """Clean exterior and holes with end-to-end fidelity bounds against raw input geometry.
+
+    Compares the final cleaned polygon against the valid raw input (accounting for explicitly
+    policy-dropped holes below ``min_hole_area``) using both relative area drift and symmetric
+    difference. Falls back to minimal lossless quantization if standard cleaning exceeds policy
+    drift, and fails closed (returning ``None``) if drift remains outside bounds.
+    """
+    raw_valid = poly if poly.is_valid else make_valid(poly)
+    raw_polys = extract_polygons(raw_valid, min_area=1e-6)
+    if not raw_polys:
+        return None
+    raw_ref = max(raw_polys, key=lambda p: p.area)
+    orig_area = float(raw_ref.area)
+    if orig_area < min_area:
+        return None
+
+    # Reference geometry after dropping only policy-authorized sub-threshold holes
+    kept_ref_holes = [ir for ir in raw_ref.interiors if Polygon(ir).area >= min_hole_area]
+    policy_ref = Polygon(raw_ref.exterior, kept_ref_holes)
+    if not policy_ref.is_valid:
+        policy_ref = make_valid(policy_ref)
+    policy_ref_area = max(float(policy_ref.area), 1e-9)
+
+    drift_cap = max_simplify_area_drift_frac if max_simplify_area_drift_frac > 0.0 else 0.005
+    sym_cap = max(2.0 * drift_cap, 0.015)
+
+    attempts = [
+        (True, min_edge),
+        (False, min(0.05, min_edge)),
+    ]
+    for allow_simp, try_me in attempts:
+        res = _assemble_clean_polygon_once(
+            raw_ref,
+            min_area=min_area,
+            min_edge=try_me,
+            min_hole_area=min_hole_area,
+            allow_simplify=allow_simp,
+            max_simplify_area_drift_frac=max_simplify_area_drift_frac,
+            xy_scale=xy_scale,
+        )
+        if res is None:
+            continue
+        ext, holes, net_area, n_dropped_holes, simplified = res
+        clean_poly = Polygon(ext, holes)
+        if not clean_poly.is_valid:
+            continue
+
+        # Check end-to-end drift against policy reference (unintended exterior or valid-hole loss)
+        area_diff = abs(float(clean_poly.area) - policy_ref_area)
+        area_drift = area_diff / policy_ref_area
+        try:
+            sym_area_policy = float(clean_poly.symmetric_difference(policy_ref).area)
+            sym_area_raw = float(clean_poly.symmetric_difference(raw_ref).area)
+        except Exception:
+            sym_area_policy = area_diff
+            sym_area_raw = abs(float(clean_poly.area) - orig_area)
+        sym_drift = sym_area_policy / policy_ref_area
+
+        # Allow small absolute quantization tolerance (< 0.15 m^2) on tiny footprints
+        if area_diff <= 0.15 or (area_drift <= drift_cap and sym_drift <= sym_cap):
+            modified = bool(
+                simplified
+                or n_dropped_holes > 0
+                or abs(float(clean_poly.area) - orig_area) > 1e-4
+                or sym_area_raw > 1e-3
+                or len(ext) != (len(raw_ref.exterior.coords) - 1)
+            )
+            return ext, holes, net_area, n_dropped_holes, modified
+
+    return None
 
 
 def triangulate_2d_polygon_cdt(poly: Polygon) -> tuple[np.ndarray, np.ndarray] | None:
