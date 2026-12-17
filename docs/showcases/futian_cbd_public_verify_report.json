@@ -1,5 +1,5 @@
 {
-  "schema_version": "0.1.5",
+  "schema_version": "0.1.6",
   "target_dir": "examples/futian_cbd_public/output",
   "level": "full",
   "profile": null,
@@ -12,20 +12,20 @@
     "solver_acceptance": "NOT_APPLICABLE"
   },
   "evidence_hashes": {
-    "buildings.stl": "9c8d447687ef3776fc955943d9aa6538783de6e36b6f3534dde57a74cc476fb4",
+    "buildings.stl": "39b3cb34a892e3339cf400a39f7f294398021cf3a732363ff417b297ceb06481",
     "buildings.roles.uint8": "4c5a57ce672f2abd676b05569774f5d3d74cb5b7ea2afb283642c75ae3b1dcca",
-    "buildings_catalog.parquet": "d21ca6cc48db847e52f3faa1a77ef92aa6fcc8f31416b7490beffd9a851696ef",
-    "building_members.parquet": "109af7f8c0f99fe11d6e7736cc67dc4eb3e5367bbfd7a6a9f7dfdf97707fe355",
-    "geometry_changes.parquet": "719733ccc824408a0e8e2644aab6f2bc2c634b10e6386d4758a30bee7d848888",
-    "terrain.stl": "c568665dd2532a8640c76a5cd57417cc719383f9999b72f2d5cec5cd3efa5037",
-    "buildings_above.obj": "f70a4fabf17a35064bfacdc11bd98ea9a17fbe4961fb3208a0398b4d6c6ba37b",
-    "manifest.json": "c8c17880ed311bf3444a938151d6773ab26042d77807f26f01481080e83615d1",
+    "buildings_catalog.parquet": "6d469170d5131d38fae958af573fd9094d8f5dcc13c86ab4281a1bfc2dffab2a",
+    "building_members.parquet": "45b6e06be8f05befc15493d80c7878ac233fef326ab378450b9b50fff207002d",
+    "geometry_changes.parquet": "c22fb41e168a7c8887a377e203d9536528a98f10a11dd5098c0c1b7ece1549e7",
+    "terrain.stl": "57e0a209ddb0cd201ed620054ab95520e33bbb697c6945afd3557f51c00003ce",
+    "buildings_above.obj": "5e0ad713057065aab38ced4455998288dc49fdaaf41040dc4724dc5f2a5f388e",
+    "manifest.json": "bdea8ebc10642a9ad543c108a54f9efbea16dd4db31c80c6bf6d3649075f62ae",
     "attribution_report.json": "9727756f942253d70b6d6302887b8a945cbc41ac839af5fc25024b4979739d63",
-    "fusion_and_height_audit.json": "7c466e17c2ea7e9b185eaa48f6bf09726c9cb1376620aa3b7ae9c6d433fcafd4",
-    "quarantine_audit.json": "213b9d1aadfe1dc9502fb48e32ebb7feafa673bf72a8e2e9591f799b60a79d26",
+    "fusion_and_height_audit.json": "f40ceb53dd83014775e41456fc6f9f099cd201b6eb687ede4c1fffa74198d7eb",
+    "quarantine_audit.json": "4cb214c4bebe4e02a8e2478f32835cde4e74dae2bfc519f0834f459e216e119b",
     "underground_audit.json": "1c40c04d8730a0da9e24e79fe26894af0a635c936444dd70e740a773fae33c18"
   },
-  "elapsed_s": 1.2021,
+  "elapsed_s": 1.1461,
   "checks": [
     {
       "check": "canonical_artifacts_completeness",
@@ -145,7 +145,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.5 TERRAIN UNITS=m",
+        "header": "GEO2CFD v0.1.6 TERRAIN UNITS=m",
         "file_bytes": 133284,
         "triangles": 2664,
         "nan_or_inf_triangles": 0,
@@ -188,7 +188,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.5 EMBEDDED_SOLIDS UNITS=m",
+        "header": "GEO2CFD v0.1.6 EMBEDDED_SOLIDS UNITS=m",
         "file_bytes": 326284,
         "triangles": 6524,
         "nan_or_inf_triangles": 0,
@@ -245,7 +245,7 @@
         "negative_volume_shells": 0,
         "zero_volume_shells": 0,
         "min_shell_volume_m3": 1406.652182,
-        "total_signed_volume_m3": 24936568.560139,
+        "total_signed_volume_m3": 24948872.670624,
         "is_watertight": true,
         "is_winding_consistent": true
       },
@@ -293,7 +293,7 @@
         "is_watertight": true,
         "is_winding_consistent": true,
         "is_volume": true,
-        "volume_m3": 24936568.560139
+        "volume_m3": 24948872.670624
       },
       "tolerances": {},
       "findings": []
@@ -358,8 +358,8 @@
         "planar_reference_volume_mismatches": 0,
         "planar_area_mismatches": 0,
         "max_per_group_rel_vol_err": 0.0,
-        "global_stl_volume_m3": 24936568.5601,
-        "sum_group_volume_m3": 24936568.5601,
+        "global_stl_volume_m3": 24948872.6706,
+        "sum_group_volume_m3": 24948872.6706,
         "global_volume_diff_m3": 0.0
       },
       "tolerances": {
@@ -510,7 +510,7 @@
         "degenerate_segments": 0,
         "detached_from_buildings_vertices": 0,
         "detached_from_buildings_segments": 0,
-        "total_length_m": 75707.7418,
+        "total_length_m": 75712.3977,
         "underground_length_m": 0.0,
         "underground_segments": 0,
         "out_of_terrain_segments": 0,

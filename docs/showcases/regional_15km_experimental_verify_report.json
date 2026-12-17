@@ -1,5 +1,5 @@
 {
-  "schema_version": "0.1.5",
+  "schema_version": "0.1.6",
   "target_dir": "examples/regional_15km_experimental/output",
   "level": "full",
   "profile": null,
@@ -12,27 +12,27 @@
     "solver_acceptance": "NOT_APPLICABLE"
   },
   "evidence_hashes": {
-    "buildings.stl": "9905dcad5a442ecf9d4d4d42feeaf8bc84fbda5f12fafa66b602710a48a6523e",
+    "buildings.stl": "6e22a5414527dfd549cbeb06ffbaf563433b8d7fc817a43d349c2c8a6bf3a396",
     "buildings.roles.uint8": "6bfe382f8242faa8ffb37b46ffcb6b614a043e36c333947a7647e4534d8c4d77",
     "buildings_catalog.parquet": "de6e79ae8a3a014ddd241c557fdc1ca9736850464fbd13e889cd9bdbd5b72c72",
     "building_members.parquet": "3e5ad1689a0edb23659e500ca2c2c2e9d08f020e97578e8ecb9c5d3dd245e618",
-    "geometry_changes.parquet": "7245d9db700e83632f0b713ae7174e90bd2162456befeb603a7dfc6281be30ed",
-    "terrain.stl": "3b4f6e4ee975e49f5272d6f335c709ff9138e670adbbf86d0ff1ec7a737776cb",
-    "buildings_above.obj": "195e6e7026d94d7204826112d3b73fa9230597ca123efcd784e3d8e69914076f",
-    "manifest.json": "68530579bd160b831f811cc02e4a60c35284b74cb473d0a74712251642642713",
+    "geometry_changes.parquet": "597a40fbf2e67b2eef5565563da2987dbf5b52c9d0e5815453f60eb0e470b4c8",
+    "terrain.stl": "dc2092176716fc18f8bf5df36933e7d781df4587e74a79362e3f649e1d9b4b64",
+    "buildings_above.obj": "bc218b5e0ccc1b091ec865b8f593c9cd90a4a549ac0f969e960604c98b15eb16",
+    "manifest.json": "cb74880dfe0b933444d641adc256232696df8c28a46c9e2bea0ed520b2d3c48e",
     "attribution_report.json": "52f189868964739ac220360099bdfe8fd56fe1430b116245de0b7e8987a6f1ab",
-    "fusion_and_height_audit.json": "1bbbf47bc764faf1e6400ade3f2f27920c9f3309708e9b73b9c2f6679b5b86f6",
+    "fusion_and_height_audit.json": "558ef86a69ea9f701a401f921b93d051a9167adb7c6ee2a73bc6e84274311751",
     "quarantine_audit.json": "cfff914623a40975199147bea2df1b7395459f1d274ab61c5c01abcafcf2a56e",
     "regional_experimental/buildings_removed_catalog.parquet": "7968aabb1f56ca43a1c44f8c84a9cc7dd25f1a893612bb9c7ee41563f60b4816",
     "regional_experimental/buildings_retained.roles.uint8": "47b513120d663696aac92aed39e1ac0f4821153b025ba1a68cc7b1c947cc8cdd",
-    "regional_experimental/buildings_retained.stl": "cff432ee7ca41fe58942e623459540ed882ba0d550dabc71f68fe9c4f3d31b7a",
+    "regional_experimental/buildings_retained.stl": "a6a9243ad534d6295c2885595fa85ae62561ec74d5eaf8fbbf618bcd4775d42c",
     "regional_experimental/buildings_retained_catalog.parquet": "cb861fb6593cac968da90b39ca657527c5c07b6a5167a804e1c52c31cd4fd062",
-    "regional_experimental/regional_manifest.json": "c82157a44d48f4539aa26d19b30da2e00b7cd8a69d41a75ef1591c3b07bd9cf3",
+    "regional_experimental/regional_manifest.json": "e1e4c3022b92b138a27fe06bd7b79011106dcdfceb79fa61ad787621a640b3e9",
     "regional_experimental/regional_summary.json": "9a88e1668c2a63791c1bcd2e03817410ef54d39f267cd6ae335044809994143f",
     "regional_experimental/z0_residual_tiles.parquet": "a08e8ec8beb536a57636ed36678e57f23f9f0b07248a9c37b921028ac430abde",
     "underground_audit.json": "e70b66f4ce67486c5d21f7205ab0febd3a624b322db86a067660b4d7e974a50c"
   },
-  "elapsed_s": 58.5804,
+  "elapsed_s": 54.9721,
   "checks": [
     {
       "check": "canonical_artifacts_completeness",
@@ -159,7 +159,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.5 TERRAIN UNITS=m",
+        "header": "GEO2CFD v0.1.6 TERRAIN UNITS=m",
         "file_bytes": 9954084,
         "triangles": 199080,
         "nan_or_inf_triangles": 0,
@@ -202,7 +202,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.5 EMBEDDED_SOLIDS UNITS=m",
+        "header": "GEO2CFD v0.1.6 EMBEDDED_SOLIDS UNITS=m",
         "file_bytes": 25483684,
         "triangles": 509672,
         "nan_or_inf_triangles": 0,
@@ -540,7 +540,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.5 EMBEDDED_SOLIDS UNITS=m",
+        "header": "GEO2CFD v0.1.6 EMBEDDED_SOLIDS UNITS=m",
         "file_bytes": 8202684,
         "triangles": 164052,
         "nan_or_inf_triangles": 0,

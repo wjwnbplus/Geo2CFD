@@ -793,6 +793,25 @@ def _build_stepped_shell_attempt(
     # 3D Exterior-Air Reachability BFS: fill 100% sealed internal hollow cavities unreachable
     # by exterior airflow (eliminates negative-volume internal cavity shells without affecting
     # any exterior-reachable underpass, courtyard, or elevated soffit!).
+    def _run_air_bfs(
+        air_lists: list[list[tuple[float, float]]],
+        neighbors: list[set[int]],
+        seeds: list[tuple[int, int]],
+    ) -> set[tuple[int, int]]:
+        visited: set[tuple[int, int]] = set(seeds)
+        queue: list[tuple[int, int]] = list(seeds)
+        while queue:
+            cf, ca = queue.pop()
+            za0, za1 = air_lists[cf][ca]
+            for nf in neighbors[cf]:
+                for na, (zb0, zb1) in enumerate(air_lists[nf]):
+                    if (nf, na) in visited:
+                        continue
+                    if max(za0, zb0) < min(za1, zb1) - 1e-4:
+                        visited.add((nf, na))
+                        queue.append((nf, na))
+        return visited
+
     if len(active_faces) >= 2:
         n_af = len(active_faces)
         face_air: list[list[tuple[float, float]]] = []
@@ -814,36 +833,19 @@ def _build_stepped_shell_attempt(
                     face_neighbors[fa].add(fb)
                     face_neighbors[fb].add(fa)
 
-        visited_air: set[tuple[int, int]] = set()
-        queue_air: list[tuple[int, int]] = []
+        seeds_air: list[tuple[int, int]] = []
         for f_idx in range(n_af):
             # Top sky air interval is always exterior
-            top_node = (f_idx, len(face_air[f_idx]) - 1)
-            visited_air.add(top_node)
-            queue_air.append(top_node)
+            seeds_air.append((f_idx, len(face_air[f_idx]) - 1))
             # Bottom subterranean/ground air interval is exterior (below solid foundation)
-            bot_node = (f_idx, 0)
             if face_is_exterior_edge[f_idx] or float(face_intervals[f_idx][0][0]) <= face_t_minmax[f_idx][1] + 0.5:
-                visited_air.add(bot_node)
-                queue_air.append(bot_node)
+                seeds_air.append((f_idx, 0))
             # Any air interval on a face touching the exterior group boundary is exterior-reachable
             if face_is_exterior_edge[f_idx]:
                 for a_i in range(len(face_air[f_idx])):
-                    nd = (f_idx, a_i)
-                    if nd not in visited_air:
-                        visited_air.add(nd)
-                        queue_air.append(nd)
+                    seeds_air.append((f_idx, a_i))
 
-        while queue_air:
-            cf, ca = queue_air.pop()
-            za0, za1 = face_air[cf][ca]
-            for nf in face_neighbors[cf]:
-                for na, (zb0, zb1) in enumerate(face_air[nf]):
-                    if (nf, na) in visited_air:
-                        continue
-                    if max(za0, zb0) < min(za1, zb1) - 1e-4:
-                        visited_air.add((nf, na))
-                        queue_air.append((nf, na))
+        visited_air = _run_air_bfs(face_air, face_neighbors, seeds_air)
 
         # Any unvisited finite air interval is a completely sealed internal hollow cavity!
         for f_idx in range(n_af):
@@ -875,27 +877,53 @@ def _build_stepped_shell_attempt(
                     )
                 )
 
-    if repair_policy.allow_enclosed_void_fill:
-        for f_idx, ivs in enumerate(face_intervals):
-            b0, _t0 = ivs[0]
-            f_tmin, f_tmax = face_t_minmax[f_idx]
-            if float(b0) <= f_tmax + 0.5 or not face_bnd_edges[f_idx]:
-                continue
-            all_collar = True
-            collar_bots = []
-            for ek in face_bnd_edges[f_idx]:
-                adj_list = edge_adj[ek]
-                if len(adj_list) != 2:
-                    all_collar = False
-                    break
-                other_f = adj_list[0][0] if adj_list[1][0] == f_idx else adj_list[1][0]
-                other_ivs = face_intervals[other_f]
-                if not any(ob < b0 - 1e-4 and ot >= b0 - 1e-3 for ob, ot in other_ivs):
-                    all_collar = False
-                    break
-                collar_bots.append(other_ivs[0][0])
-            if all_collar and collar_bots:
-                base_z = min(min(collar_bots), canon_f32(f_tmin - repair_policy.embed_target_m))
+        # Policy-gated sub-soffit enclosed-void fill unified with above-ground 3D exterior-air BFS:
+        # only fills an elevated sub-soffit pocket when strictly unreachable from exterior above-ground
+        # airflow (never fills exterior-reachable elevated courtyards or rings with open clearance/doorways).
+        if repair_policy.allow_enclosed_void_fill:
+            atomic_clr = float(repair_policy.atomic_soffit_clearance_m)
+            ag_air: list[list[tuple[float, float]]] = []
+            has_sub_soffit = [False] * n_af
+            snapshot_grounded_bot: dict[int, float] = {}
+            for f_idx, ivs in enumerate(face_intervals):
+                f_tmin, f_tmax = face_t_minmax[f_idx]
+                f_tmin_f = float(f_tmin)
+                b0_f = float(ivs[0][0])
+                airs_ag: list[tuple[float, float]] = []
+                if b0_f > float(f_tmax) + atomic_clr:
+                    airs_ag.append((f_tmin_f, b0_f))
+                    has_sub_soffit[f_idx] = True
+                else:
+                    snapshot_grounded_bot[f_idx] = b0_f
+                for k in range(len(ivs) - 1):
+                    lo_a = max(float(ivs[k][1]), f_tmin_f)
+                    hi_a = float(ivs[k + 1][0])
+                    if hi_a > lo_a + 1e-4:
+                        airs_ag.append((lo_a, hi_a))
+                airs_ag.append((max(float(ivs[-1][1]), f_tmin_f), 1e9))
+                ag_air.append(airs_ag)
+
+            ag_seeds: list[tuple[int, int]] = []
+            for f_idx in range(n_af):
+                # Sky above every face is exterior
+                ag_seeds.append((f_idx, len(ag_air[f_idx]) - 1))
+                # Every above-ground air interval on a face touching the exterior group boundary is exterior
+                if face_is_exterior_edge[f_idx]:
+                    for a_i in range(len(ag_air[f_idx])):
+                        ag_seeds.append((f_idx, a_i))
+
+            visited_ag = _run_air_bfs(ag_air, face_neighbors, ag_seeds)
+            unreached_sub_soffits = [
+                f_idx
+                for f_idx in range(n_af)
+                if has_sub_soffit[f_idx] and face_bnd_edges[f_idx] and (f_idx, 0) not in visited_ag
+            ]
+            for f_idx in unreached_sub_soffits:
+                ivs = face_intervals[f_idx]
+                b0 = ivs[0][0]
+                f_tmin, _f_tmax = face_t_minmax[f_idx]
+                collar_bots = [snapshot_grounded_bot[nf] for nf in face_neighbors[f_idx] if nf in snapshot_grounded_bot]
+                base_z = canon_f32(min(collar_bots + [canon_f32(f_tmin - repair_policy.embed_target_m)]))
                 vol_before = sum(face_exact_areas[f_idx] * (t - b) for b, t in ivs)
                 face_intervals[f_idx] = merge_intervals_1d(ivs + [(base_z, b0)])
                 vol_after = sum(face_exact_areas[f_idx] * (t - b) for b, t in face_intervals[f_idx])
@@ -903,8 +931,8 @@ def _build_stepped_shell_attempt(
                     GeometryChangeRecord(
                         group_id=group_id,
                         operation="enclosed_void_filled",
-                        reason="elevated_void_surrounded_by_grounded_collar",
-                        threshold="all_boundary_edges_enclosed",
+                        reason="elevated_void_unreachable_from_exterior_above_ground",
+                        threshold="above_ground_3d_exterior_air_bfs",
                         affected_source_ids=face_source_ids[f_idx],
                         area_before_m2=face_exact_areas[f_idx],
                         area_after_m2=face_exact_areas[f_idx],
@@ -1198,18 +1226,33 @@ def _build_stepped_shell_attempt(
         for m in members
     ]
 
-    # Compute tall_height_supported strictly from members actually contributing to the highest exposed roof
+    # Compute tall_height_supported strictly from members winning the actual highest exposed roof
+    # (never credit a lower buried member merely within 0.5 m of z_top_max).
     contributing_tall_indices: set[int] = set()
+    roof_top_tol_m = max(1e-4, 1e-6 * abs(float(z_top_max)))
     for f_idx, ivs in enumerate(face_intervals):
-        if any(float(t) >= z_top_max - 0.5 for _b, t in ivs):
-            for k in face_winner_indices[f_idx]:
-                if float(member_intervals[k][1]) >= z_top_max - 0.5:
-                    contributing_tall_indices.add(k)
-    tall_supported = any(
-        bool(member_dicts[k].get("height_supported", True))
-        and not bool(member_dicts[k].get("height_plausibility_flagged", False))
-        for k in contributing_tall_indices
-    ) if contributing_tall_indices else False
+        if not ivs or not face_winner_indices[f_idx]:
+            continue
+        face_top = float(ivs[-1][1])
+        if face_top < z_top_max - roof_top_tol_m:
+            continue
+        win_tops = [
+            (k, float(roof_f_map.get(canon_f32(member_intervals[k][1]), member_intervals[k][1])))
+            for k in face_winner_indices[f_idx]
+        ]
+        max_win_top = max(mt for _k, mt in win_tops)
+        for k, mt in win_tops:
+            if mt >= max_win_top - roof_top_tol_m:
+                contributing_tall_indices.add(k)
+    tall_supported = (
+        any(
+            bool(member_dicts[k].get("height_supported", True))
+            and not bool(member_dicts[k].get("height_plausibility_flagged", False))
+            for k in contributing_tall_indices
+        )
+        if contributing_tall_indices
+        else False
+    )
 
     artifact = GroupMeshArtifact(
         group_id=group_id,

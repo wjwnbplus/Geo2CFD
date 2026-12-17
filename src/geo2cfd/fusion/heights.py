@@ -421,7 +421,7 @@ def fuse_building_heights(
         h_origin = rec.height_origin_source or rec.source
         origin_is_low_trust = tp.rank_of(h_origin) <= tp.low_trust_max_rank
         raw_top_cand = rec.raw_top_height_m if rec.raw_top_height_m is not None else rec.h_exact_m
-        raw_bot_cand = rec.raw_min_height_m if rec.raw_min_height_m > 0.0 else rec.min_height_m
+        raw_bot_cand = rec.raw_min_height_m if rec.raw_min_height_m != 0.0 else rec.min_height_m
         # Reject flagged low-trust height anomalies from explicit Tier 1/2 (fall back to levels/donor/prior)
         if rec.plausibility_flagged and origin_is_low_trust:
             raw_top_eff: float | None = None
@@ -436,7 +436,44 @@ def fuse_building_heights(
             min_ground_building_height_m=min_height_m,
         )
 
-        if iv_decl.status in (DeclaredIntervalStatus.EXPLICIT_GROUNDED, DeclaredIntervalStatus.EXPLICIT_ELEVATED):
+        ingest_terminal_invalid = rec.vertical_evidence_status in (
+            DeclaredIntervalStatus.INVALID_INTERVAL.value,
+            DeclaredIntervalStatus.INVALID_NUMERIC.value,
+        )
+        if ingest_terminal_invalid or iv_decl.status in (
+            DeclaredIntervalStatus.INVALID_INTERVAL,
+            DeclaredIntervalStatus.INVALID_NUMERIC,
+        ):
+            is_inv_num = (
+                iv_decl.status == DeclaredIntervalStatus.INVALID_NUMERIC
+                or rec.vertical_evidence_status == DeclaredIntervalStatus.INVALID_NUMERIC.value
+            )
+            q_h_safe = (
+                max(0.0, float(iv_decl.raw_top_m))
+                if (iv_decl.raw_top_m is not None and math.isfinite(float(iv_decl.raw_top_m)))
+                else 0.0
+            )
+            q_mh_safe = (
+                max(0.0, float(iv_decl.raw_min_height_m))
+                if math.isfinite(float(iv_decl.raw_min_height_m))
+                else 0.0
+            )
+            q_reason = (
+                iv_decl.reason
+                if iv_decl.status in (DeclaredIntervalStatus.INVALID_INTERVAL, DeclaredIntervalStatus.INVALID_NUMERIC)
+                else f"ingest_{rec.vertical_evidence_status}_vertical_interval"
+            )
+            prelim[idx] = ResolvedBuildingRecord(
+                record=rec,
+                height_m=q_h_safe,
+                min_height_m=q_mh_safe,
+                height_source_tier="Invalid_numeric_quarantined" if is_inv_num else "Invalid_interval_quarantined",
+                height_source_detail=f"invalid_declared_vertical_interval:{q_reason}",
+                height_supported=False,
+                height_origin_source=h_origin,
+                quarantined_unresolved=True,
+            )
+        elif iv_decl.status in (DeclaredIntervalStatus.EXPLICIT_GROUNDED, DeclaredIntervalStatus.EXPLICIT_ELEVATED):
             assert iv_decl.accepted_top_m is not None
             tier = "Tier1_explicit_part" if rec.is_part else "Tier2_explicit_height"
             h_val = float(iv_decl.accepted_top_m)
@@ -479,30 +516,26 @@ def fuse_building_heights(
                 height_supported=(not rec.plausibility_flagged) and (not origin_is_low_trust),
                 height_origin_source=h_origin,
             )
-        elif iv_decl.status == DeclaredIntervalStatus.INVALID_INTERVAL:
-            prelim[idx] = ResolvedBuildingRecord(
-                record=rec,
-                height_m=float(iv_decl.raw_top_m or 0.0),
-                min_height_m=float(iv_decl.raw_min_height_m),
-                height_source_tier="Invalid_interval_quarantined",
-                height_source_detail=f"invalid_declared_vertical_interval:{iv_decl.reason}",
-                height_supported=False,
-                height_origin_source=h_origin,
-                quarantined_unresolved=True,
-            )
         elif rec.levels is not None and rec.levels >= 1.0:
+            lv_origin = rec.levels_origin_source or rec.source
+            lv_origin_is_low_trust = tp.rank_of(lv_origin) <= tp.low_trust_max_rank
             h_val = max(min_height_m, float(rec.levels) * fhm.floor_height_m(rec.func_cls))
             mh = normalize_declared_min_height(raw_bot_cand, h_val)
+            detail_prefix = (
+                f"enriched_levels({rec.levels:.1f}:{lv_origin})"
+                if lv_origin != rec.source
+                else f"levels({rec.levels:.1f})"
+            )
             prelim[idx] = ResolvedBuildingRecord(
                 record=rec,
                 height_m=h_val,
                 min_height_m=mh,
                 height_source_tier="Tier3_levels_model",
-                height_source_detail=f"levels({rec.levels:.1f})*{fhm.name}",
-                height_supported=True,
-                height_origin_source=rec.source,
+                height_source_detail=f"{detail_prefix}*{fhm.name}",
+                height_supported=(not lv_origin_is_low_trust),
+                height_origin_source=lv_origin,
             )
-            if (not rec.is_part) and (rec.src_id not in rejected):
+            if (not rec.is_part) and (rec.src_id not in rejected) and (not lv_origin_is_low_trust):
                 c = rec.geom.centroid
                 donor_pts_l.append((float(c.x), float(c.y)))
                 donor_hs_l.append(h_val)
@@ -513,9 +546,14 @@ def fuse_building_heights(
         elif iv_decl.status == DeclaredIntervalStatus.TOO_LOW_GROUNDED:
             # Explicit grounded height below min_height_m without levels: quarantine instead of
             # silently fabricating a tall building from neighboring donors.
+            q_low_safe = (
+                max(0.0, float(iv_decl.raw_top_m))
+                if (iv_decl.raw_top_m is not None and math.isfinite(float(iv_decl.raw_top_m)))
+                else 0.0
+            )
             prelim[idx] = ResolvedBuildingRecord(
                 record=rec,
-                height_m=float(iv_decl.raw_top_m or 0.0),
+                height_m=q_low_safe,
                 min_height_m=0.0,
                 height_source_tier="Low_height_quarantined",
                 height_source_detail=f"explicit_grounded_height_below_min:{iv_decl.reason}",

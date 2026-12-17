@@ -12,6 +12,8 @@ from typing import Any, Sequence
 from shapely.geometry import Polygon
 
 from geo2cfd.policies.repair import (
+    DEFAULT_MIN_ELEVATED_MIN_HEIGHT_M,
+    VERTICAL_TOL_M,
     GeometryRepairPolicy,
     VerticalEvidence,
     VerticalRelation,
@@ -35,6 +37,18 @@ DEFAULT_TRUST_RANKS: dict[str, int] = {
     "GBA_gapfill": 0,
     "fallback": 0,
 }
+
+
+def record_osm_keys(rec: Any) -> frozenset[str]:
+    """Return the full order-independent set of canonical OSM identity keys on a record."""
+    keys: set[str] = set()
+    primary = getattr(rec, "osm_key", None)
+    if primary:
+        keys.add(str(primary))
+    for k in getattr(rec, "osm_candidate_keys", ()) or ():
+        if k:
+            keys.add(str(k))
+    return frozenset(keys)
 
 
 @dataclass(frozen=True)
@@ -96,12 +110,9 @@ class SourceTrustPolicy:
         """
         t_rank = self.rank_of(str(getattr(tombstone, "source", "")))
         c_rank = self.rank_of(str(getattr(candidate, "source", "")))
-        t_key = getattr(tombstone, "osm_key", None)
-        c_key = getattr(candidate, "osm_key", None)
-        c_cand_keys = tuple(getattr(candidate, "osm_candidate_keys", ()) or ())
-        if c_key and c_key not in c_cand_keys:
-            c_cand_keys = (c_key,) + c_cand_keys
-        id_match = bool(t_key and (t_key == c_key or t_key in c_cand_keys))
+        t_keys = record_osm_keys(tombstone)
+        c_keys = record_osm_keys(candidate)
+        id_match = bool(t_keys & c_keys)
 
         c_src = str(getattr(candidate, "source", "")).strip().lower()
         c_h = getattr(candidate, "h_exact_m", None)
@@ -113,7 +124,7 @@ class SourceTrustPolicy:
 
         above_evid = "none"
         if not c_plaus:
-            if c_mh >= 1.5 and c_h is not None and c_h > c_mh:
+            if c_mh >= DEFAULT_MIN_ELEVATED_MIN_HEIGHT_M - VERTICAL_TOL_M and c_h is not None and c_h > c_mh:
                 above_evid = "explicit_elevated_interval"
             elif c_h is not None and c_h > 0.0:
                 above_evid = "explicit_height"
@@ -186,7 +197,7 @@ class SourceTrustPolicy:
             )
 
         # Distinct-identity Overture-OSM with credible above-ground evidence also coexists
-        if is_ov_osm and c_key and t_key and c_key != t_key and above_evid != "none":
+        if is_ov_osm and c_keys and t_keys and not (c_keys & t_keys) and above_evid != "none":
             return SuppressionDecision(
                 suppress=False,
                 decision="KEEP",

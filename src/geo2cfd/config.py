@@ -357,6 +357,11 @@ class ProjectConfig:
                 default=False,
             ),
         )
+        if t_cfg.experimental_dsm_override and t_cfg.mode != TerrainMode.DSM:
+            raise ConfigValidationError(
+                f"Contradictory terrain configuration: terrain.experimental_dsm_override=true is only permitted "
+                f"when terrain.mode='dsm' (got mode={t_cfg.mode.value!r})."
+            )
 
         in_raw = _ensure_mapping(data.get("inputs"), "inputs")
         _reject_unknown_keys(in_raw, _INPUT_KEYS, "inputs")

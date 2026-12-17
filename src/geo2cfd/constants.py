@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-PACKAGE_VERSION = "0.1.5"
+PACKAGE_VERSION = "0.1.6"
 MANIFEST_SCHEMA_VERSION = PACKAGE_VERSION
 REPORT_SCHEMA_VERSION = PACKAGE_VERSION
 OUTPUT_DIR_MARKER = ".geo2cfd_output_dir"

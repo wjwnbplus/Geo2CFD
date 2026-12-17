@@ -5,9 +5,9 @@
   "groups_quarantined": 3,
   "quarantined_total_area_m2": 18360.455,
   "quarantined_max_height_m": 156.0,
-  "total_triangles": 35448,
+  "total_triangles": 35494,
   "quality_metrics": {
-    "bad_quality_union_tris": 966,
+    "bad_quality_union_tris": 973,
     "max_ar": 12275.4224,
     "min_angle_deg": 0.0048,
     "min_edge_len_m": 0.015625
@@ -19,8 +19,8 @@
     "worst_roof_pierce_m": 0.0,
     "min_roof_clearance_above_terrain_m": 3.0
   },
-  "build_elapsed_s": 5.16,
-  "verify_elapsed_s": 3.4453,
+  "build_elapsed_s": 4.96,
+  "verify_elapsed_s": 2.7765,
   "overall_acceptance": "PASS",
   "assessments": {
     "geometry_validity": "PASS",
@@ -36,5 +36,5 @@
     "incomplete_relations_total": 0,
     "incomplete_relations_in_domain": 0
   },
-  "total_elapsed_s": 8.62
+  "total_elapsed_s": 7.75
 }

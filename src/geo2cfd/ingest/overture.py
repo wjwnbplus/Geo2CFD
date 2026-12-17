@@ -12,6 +12,9 @@ Key P0/P1 requirements enforced:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date, datetime, time as dt_time
+from decimal import Decimal
+import math
 import pathlib
 from typing import Any
 
@@ -28,7 +31,7 @@ from geo2cfd.contracts.domain import DomainSpec
 from geo2cfd.geometry.primitives import extract_polygons
 from geo2cfd.ingest.schema import NormalizedBuildingRecord, classify_underground_overture, infer_negative_kind
 from geo2cfd.ingest.units import FloorHeightModel, classify_function
-from geo2cfd.policies.repair import classify_declared_interval
+from geo2cfd.policies.repair import DeclaredIntervalStatus, classify_declared_interval
 
 
 @dataclass
@@ -38,6 +41,32 @@ class OvertureLoadResult:
     tombstones: list[NormalizedBuildingRecord] = field(default_factory=list)
     uncertain: list[NormalizedBuildingRecord] = field(default_factory=list)
     stats: dict[str, int] = field(default_factory=dict)
+
+
+def _sanitize_json_value(val: Any) -> Any:
+    """Recursively normalize Arrow/NumPy/datetime scalars into strictly JSON-serializable primitives."""
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, np.generic):
+        return _sanitize_json_value(val.item())
+    if isinstance(val, (datetime, date, dt_time)):
+        return val.isoformat()
+    if isinstance(val, Decimal):
+        fv = float(val)
+        return fv if math.isfinite(fv) else str(val)
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return bytes(val).decode("utf-8", errors="replace")
+    if isinstance(val, dict):
+        return {str(k): _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_json_value(x) for x in val]
+    if hasattr(val, "isoformat") and callable(val.isoformat):
+        return str(val.isoformat())
+    if hasattr(val, "as_py") and callable(val.as_py):
+        return _sanitize_json_value(val.as_py())
+    return str(val)
 
 
 def normalize_all_overture_osm_record_ids(sources_raw: Any) -> tuple[str, ...]:
@@ -209,7 +238,7 @@ def load_overture_parquet(
         neg_kind = infer_negative_kind(ug_reason) if ug_state == UndergroundState.UNDERGROUND_TOMBSTONE else "legacy_unspecified"
 
         raw_sources = sources_col[i] or []
-        lineage = [dict(s) for s in raw_sources if isinstance(s, dict)]
+        lineage = [_sanitize_json_value(dict(s)) for s in raw_sources if isinstance(s, dict)]
         osm_cand_keys = normalize_all_overture_osm_record_ids(lineage)
         osm_key = osm_cand_keys[0] if osm_cand_keys else None
         is_osm_src = (
@@ -222,36 +251,56 @@ def load_overture_parquet(
         raw_top_h = None
         p_flag = False
         p_reason = ""
-        if h_v is not None and isinstance(h_v, (int, float, np.number)) and np.isfinite(h_v) and float(h_v) > 0.0:
-            raw_top_h = float(h_v)
-            if raw_top_h > height_plausibility_max_m:
+        if h_v is not None and not isinstance(h_v, bool) and isinstance(h_v, (int, float, np.number)):
+            hf = float(h_v)
+            raw_top_h = hf
+            if math.isfinite(hf) and raw_top_h > height_plausibility_max_m:
                 p_flag = True
                 p_reason = f"exceeds_plausibility_max_m({height_plausibility_max_m})"
 
         fl_v = floors[i]
         lv = (
             float(fl_v)
-            if (fl_v is not None and isinstance(fl_v, (int, float, np.number)) and np.isfinite(fl_v) and 1.0 <= float(fl_v) <= 200.0)
+            if (
+                fl_v is not None
+                and not isinstance(fl_v, bool)
+                and isinstance(fl_v, (int, float, np.number))
+                and np.isfinite(fl_v)
+                and 1.0 <= float(fl_v) <= 200.0
+            )
             else None
         )
         fcls = classify_function(classes[i], subtypes[i])
 
         mh_v = min_heights[i]
-        raw_mh = (
-            float(mh_v)
-            if (mh_v is not None and isinstance(mh_v, (int, float, np.number)) and np.isfinite(mh_v) and float(mh_v) > 0.0)
-            else 0.0
-        )
-        bot_origin = "explicit_min_height" if raw_mh > 0.0 else "ground"
-        if raw_mh == 0.0 and min_floors[i] is not None and isinstance(min_floors[i], (int, float, np.number)) and np.isfinite(min_floors[i]) and float(min_floors[i]) >= 1.0:
+        raw_mh_val: float | None = None
+        mh_explicit_zero = False
+        if mh_v is not None and not isinstance(mh_v, bool) and isinstance(mh_v, (int, float, np.number)):
+            mf = float(mh_v)
+            if (not math.isfinite(mf)) or mf != 0.0:
+                raw_mh_val = mf
+            else:
+                mh_explicit_zero = True
+        raw_mh = raw_mh_val if (raw_mh_val is not None and math.isfinite(raw_mh_val)) else 0.0
+        bot_origin = "explicit_min_height" if raw_mh_val is not None else "ground"
+        if (
+            raw_mh_val is None
+            and not mh_explicit_zero
+            and min_floors[i] is not None
+            and not isinstance(min_floors[i], bool)
+            and isinstance(min_floors[i], (int, float, np.number))
+            and np.isfinite(min_floors[i])
+            and float(min_floors[i]) >= 1.0
+        ):
             raw_mh = float(min_floors[i]) * fhm.floor_height_m(fcls)
+            raw_mh_val = raw_mh
             bot_origin = "explicit_min_floor"
 
         top_origin = "explicit_height" if raw_top_h is not None else ("explicit_levels" if lv is not None else "missing")
         est_top_for_cls = raw_top_h if raw_top_h is not None else (lv * fhm.floor_height_m(fcls) if lv is not None else None)
         iv_cls = classify_declared_interval(
             raw_top_m=est_top_for_cls,
-            raw_bottom_m=raw_mh if raw_mh > 0.0 else None,
+            raw_bottom_m=raw_mh_val,
             top_origin=top_origin,
             bottom_origin=bot_origin,
             min_ground_building_height_m=height_min_m,
@@ -281,9 +330,18 @@ def load_overture_parquet(
                 raw_top_height_m=raw_top_h,
                 h_raw="" if h_v is None else str(h_v),
                 h_unit="m" if raw_top_h is not None else None,
-                h_parse_status="valid" if h_exact is not None else ("filtered" if raw_top_h is not None else "empty"),
+                h_parse_status=(
+                    "valid"
+                    if h_exact is not None
+                    else (
+                        "invalid"
+                        if iv_cls.status in (DeclaredIntervalStatus.INVALID_NUMERIC, DeclaredIntervalStatus.INVALID_INTERVAL)
+                        else ("filtered" if raw_top_h is not None else "empty")
+                    )
+                ),
                 height_origin_source=source_name if h_exact is not None else None,
                 levels=lv,
+                levels_origin_source=source_name if lv is not None else None,
                 min_height_m=mh,
                 raw_min_height_m=raw_mh,
                 min_height_raw="" if mh_v is None else str(mh_v),

@@ -1,4 +1,4 @@
-# Geometry Contracts (`v0.1.5`)
+# Geometry Contracts (`v0.1.6`)
 
 Geo2CFD is strictly **solver-independent**. Rather than making vague claims of universal "CFD readiness" or "watertight domain" compatibility, every output directory declares an explicit, machine-readable geometry contract in `manifest.json`.
 

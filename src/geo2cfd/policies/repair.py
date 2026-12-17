@@ -26,6 +26,7 @@ DEFAULT_MIN_SOFFIT_THICKNESS_M: float = 0.5
 DEFAULT_MIN_GROUNDED_THICKNESS_M: float = 1.5
 DEFAULT_MIN_SOFFIT_TERRAIN_CLEARANCE_M: float = 0.5
 DEFAULT_ATOMIC_SOFFIT_CLEARANCE_M: float = 0.25
+VERTICAL_TOL_M: float = 1e-9
 
 
 class VerticalRelation(str, Enum):
@@ -62,6 +63,17 @@ class DeclaredIntervalStatus(str, Enum):
     TOO_THIN_ELEVATED = "too_thin_elevated"
     INVALID_INTERVAL = "invalid_interval"
     INVALID_NUMERIC = "invalid_numeric"
+
+
+# Terminal declared vertical statuses that MUST NOT be overwritten by cross-source height/levels enrichment.
+NON_ENRICHABLE_VERTICAL_STATUSES: frozenset[str] = frozenset(
+    {
+        DeclaredIntervalStatus.TOO_LOW_GROUNDED.value,
+        DeclaredIntervalStatus.TOO_THIN_ELEVATED.value,
+        DeclaredIntervalStatus.INVALID_INTERVAL.value,
+        DeclaredIntervalStatus.INVALID_NUMERIC.value,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -291,23 +303,29 @@ def classify_declared_interval(
     and replaced by a tall neighbor donor during height fusion.
     """
     if raw_top_m is not None and (not math.isfinite(float(raw_top_m)) or float(raw_top_m) <= 0.0):
+        raw_bot_safe = (
+            float(raw_bottom_m)
+            if (raw_bottom_m is not None and math.isfinite(float(raw_bottom_m)))
+            else 0.0
+        )
         return DeclaredIntervalDecision(
             status=DeclaredIntervalStatus.INVALID_NUMERIC,
             accepted_top_m=None,
             accepted_min_height_m=0.0,
-            raw_top_m=raw_top_m,
-            raw_min_height_m=0.0,
+            raw_top_m=float(raw_top_m),
+            raw_min_height_m=raw_bot_safe,
             top_origin=top_origin,
             bottom_origin=bottom_origin,
             reason="non_positive_or_non_finite_top_height",
         )
     if raw_bottom_m is not None and (not math.isfinite(float(raw_bottom_m)) or float(raw_bottom_m) < 0.0):
+        raw_bot_safe = float(raw_bottom_m) if math.isfinite(float(raw_bottom_m)) else 0.0
         return DeclaredIntervalDecision(
             status=DeclaredIntervalStatus.INVALID_NUMERIC,
             accepted_top_m=None,
             accepted_min_height_m=0.0,
-            raw_top_m=raw_top_m,
-            raw_min_height_m=0.0,
+            raw_top_m=float(raw_top_m) if raw_top_m is not None else None,
+            raw_min_height_m=raw_bot_safe,
             top_origin=top_origin,
             bottom_origin=bottom_origin,
             reason="negative_or_non_finite_min_height",
@@ -317,7 +335,7 @@ def classify_declared_interval(
     bot_v = float(raw_bottom_m) if (raw_bottom_m is not None and float(raw_bottom_m) > 0.0) else 0.0
 
     # Any declared positive bottom vs explicit top MUST first satisfy top > bottom
-    if top_v is not None and bot_v > 0.0 and top_v <= bot_v + 1e-9:
+    if top_v is not None and bot_v > 0.0 and top_v <= bot_v + VERTICAL_TOL_M:
         return DeclaredIntervalDecision(
             status=DeclaredIntervalStatus.INVALID_INTERVAL,
             accepted_top_m=None,
@@ -330,7 +348,7 @@ def classify_declared_interval(
         )
 
     # Explicit elevated candidate (bottom >= min_elevated_min_height_m)
-    if bot_v >= min_elevated_min_height_m:
+    if bot_v >= float(min_elevated_min_height_m) - VERTICAL_TOL_M:
         if top_v is None:
             return DeclaredIntervalDecision(
                 status=DeclaredIntervalStatus.HEIGHT_MISSING,
@@ -343,7 +361,7 @@ def classify_declared_interval(
                 reason="elevated_missing_top_height",
             )
         thick = top_v - bot_v
-        if thick < min_soffit_thickness_m - 1e-9:
+        if thick < float(min_soffit_thickness_m) - VERTICAL_TOL_M:
             return DeclaredIntervalDecision(
                 status=DeclaredIntervalStatus.TOO_THIN_ELEVATED,
                 accepted_top_m=top_v,
@@ -377,7 +395,7 @@ def classify_declared_interval(
             bottom_origin=bottom_origin,
             reason="missing_top_height",
         )
-    if top_v < float(min_ground_building_height_m) - 1e-9:
+    if top_v < float(min_ground_building_height_m) - VERTICAL_TOL_M:
         return DeclaredIntervalDecision(
             status=DeclaredIntervalStatus.TOO_LOW_GROUNDED,
             accepted_top_m=None,
@@ -412,12 +430,16 @@ def normalize_declared_min_height(
     Note: callers MUST still preserve ``raw_min_height_m`` separately so geometry extrusion can
     audit or quarantine ultra-thin elevated soffits consistently across OSM and Overture inputs.
     """
-    mh = float(raw_min_height_m) if raw_min_height_m > 0.0 else 0.0
-    if mh < min_elevated_min_height_m:
+    mh_raw = float(raw_min_height_m)
+    if not math.isfinite(mh_raw) or mh_raw <= 0.0:
         return 0.0
-    if estimated_height_m is not None and (float(estimated_height_m) - mh) < min_soffit_thickness_m:
+    if mh_raw < float(min_elevated_min_height_m) - VERTICAL_TOL_M:
         return 0.0
-    return mh
+    if estimated_height_m is not None:
+        est_f = float(estimated_height_m)
+        if not math.isfinite(est_f) or (est_f - mh_raw) < float(min_soffit_thickness_m) - VERTICAL_TOL_M:
+            return 0.0
+    return mh_raw
 
 
 def enforce_min_interval_thickness(
@@ -451,7 +473,20 @@ def resolve_member_vertical_interval(
     """Single source of truth resolving a member's [z_bot, z_top] and soffit/grounding decision."""
     h_m = float(height_m)
     min_h = float(min_height_m)
-    raw_min_h = float(raw_min_height_m) if raw_min_height_m > 0.0 else min_h
+    raw_min_in = float(raw_min_height_m)
+    if (
+        (not math.isfinite(h_m))
+        or h_m <= 0.0
+        or (not math.isfinite(min_h))
+        or min_h < 0.0
+        or (not math.isfinite(raw_min_in))
+        or raw_min_in < 0.0
+    ):
+        return VerticalIntervalDecision(
+            ok=False,
+            error=f"invalid_numeric_vertical_interval(h={h_m},min_h={min_h},raw_min_h={raw_min_in})",
+        )
+    raw_min_h = raw_min_in if raw_min_in > 0.0 else min_h
     decl_mh = max(raw_min_h, min_h)
 
     min_elev = float(policy.min_elevated_min_height_m)
@@ -459,7 +494,7 @@ def resolve_member_vertical_interval(
     min_clr = float(policy.min_soffit_terrain_clearance_m)
 
     # Reject inverted or zero-thickness declared intervals (top <= bottom) under ALL profiles
-    if decl_mh > 0.0 and h_m <= decl_mh + 1e-9:
+    if decl_mh > 0.0 and h_m <= decl_mh + VERTICAL_TOL_M:
         return VerticalIntervalDecision(
             ok=False,
             error=f"invalid_vertical_interval_top_le_bottom(h={h_m:.3f},min_h={decl_mh:.3f})",
@@ -502,7 +537,11 @@ def resolve_member_vertical_interval(
             declared_z_bot=z_bot_cand,
         )
 
-    if decl_mh >= min_elev and (h_m - decl_mh) < min_thick and not policy.allow_thin_soffit_grounding:
+    if (
+        decl_mh >= min_elev - VERTICAL_TOL_M
+        and (h_m - decl_mh) < min_thick - VERTICAL_TOL_M
+        and not policy.allow_thin_soffit_grounding
+    ):
         return VerticalIntervalDecision(
             ok=False,
             error=(

@@ -36,6 +36,7 @@ from geo2cfd.policies.repair import DeclaredIntervalStatus, classify_declared_in
 class OSMParseResult:
     buildings: list[NormalizedBuildingRecord] = field(default_factory=list)
     parts: list[NormalizedBuildingRecord] = field(default_factory=list)
+    deferred_outlines: list[NormalizedBuildingRecord] = field(default_factory=list)
     tombstones: list[NormalizedBuildingRecord] = field(default_factory=list)
     uncertain: list[NormalizedBuildingRecord] = field(default_factory=list)
     incomplete_relations: list[dict[str, Any]] = field(default_factory=list)
@@ -316,25 +317,34 @@ def parse_osm_object_graph(
             nodes[eid] = (float(el["lon"]), float(el["lat"]))
 
     # 2. Way chain extractor (preserving node IDs — NEVER auto-closing open ways!)
+    #    Supports Overpass `out geom;` ways carrying both `nodes` and complete inline `geometry`
+    #    when separate node elements are absent, while failing closed on missing/truncated points.
     def _way_chain(way_el: dict[str, Any]) -> list[tuple[Any, tuple[float, float]]]:
         nids = way_el.get("nodes") or []
         if nids:
             pts = []
+            all_found = True
             for nid in nids:
                 coord = nodes.get(int(nid))
                 if coord is None:
-                    return []
+                    all_found = False
+                    break
                 pts.append((int(nid), coord))
-            return pts
+            if all_found:
+                return pts
         geom_pts = way_el.get("geometry") or []
         if geom_pts:
+            if nids and len(geom_pts) != len(nids):
+                # Incomplete inline geometry relative to declared node list: fail closed
+                return []
             pts = []
-            for p in geom_pts:
+            for idx_p, p in enumerate(geom_pts):
                 if not isinstance(p, dict) or p.get("lon") is None or p.get("lat") is None:
                     # Incomplete inline geometry: fail closed rather than fabricating a chord edge
                     return []
                 lon, lat = float(p["lon"]), float(p["lat"])
-                pts.append((_node_key_from_lonlat(lon, lat), (lon, lat)))
+                nkey: Any = int(nids[idx_p]) if nids else _node_key_from_lonlat(lon, lat)
+                pts.append((nkey, (lon, lat)))
             return pts
         return []
 
@@ -685,12 +695,16 @@ def parse_osm_object_graph(
         func_cls = classify_function(tags.get("building"), tags.get("building:part"))
 
         mh_q = parse_height_m(tags.get("min_height"))
-        raw_mh = float(mh_q.value) if (mh_q.value is not None and mh_q.value > 0.0) else 0.0
-        bot_origin = "explicit_min_height" if raw_mh > 0.0 else "ground"
-        if raw_mh == 0.0:
+        raw_mh_val: float | None = (
+            float(mh_q.value) if (mh_q.value is not None and mh_q.value != 0.0) else None
+        )
+        raw_mh = raw_mh_val if raw_mh_val is not None else 0.0
+        bot_origin = "explicit_min_height" if raw_mh_val is not None else "ground"
+        if raw_mh_val is None and mh_q.value is None:
             min_lv_q = parse_numeric_scalar(tags.get("building:min_level"))
             if min_lv_q.value is not None and min_lv_q.value >= 1.0:
                 raw_mh = float(min_lv_q.value) * fhm.floor_height_m(func_cls)
+                raw_mh_val = raw_mh
                 bot_origin = "explicit_min_level"
 
         top_origin = "explicit_height" if raw_top_h is not None else ("explicit_levels" if levels is not None else "missing")
@@ -699,7 +713,7 @@ def parse_osm_object_graph(
         )
         iv_cls = classify_declared_interval(
             raw_top_m=est_top_for_cls,
-            raw_bottom_m=raw_mh if raw_mh > 0.0 else None,
+            raw_bottom_m=raw_mh_val,
             top_origin=top_origin,
             bottom_origin=bot_origin,
             min_ground_building_height_m=height_min_m,
@@ -745,6 +759,7 @@ def parse_osm_object_graph(
                 h_parse_status=h_q.status,
                 height_origin_source=src_label if h_exact is not None else None,
                 levels=levels,
+                levels_origin_source=src_label if levels is not None else None,
                 min_height_m=mh,
                 raw_min_height_m=raw_mh,
                 min_height_raw=mh_q.raw,
@@ -863,6 +878,9 @@ def parse_osm_object_graph(
     for _okey, rel_pid, recs_for_el in deferred_outlines:
         if (rel_pid in reconstructed_part_parents) and (rel_pid not in incomplete_building_parents):
             outlines_superseded_by_rel_parts += 1
+            for r_out in recs_for_el:
+                r_out.tags["relation_parent_id"] = rel_pid
+            res.deferred_outlines.extend(recs_for_el)
         else:
             incomplete_rel_fallbacks += 1
             fallback_outline_parents.add(rel_pid)
@@ -888,6 +906,7 @@ def parse_osm_object_graph(
         "multipolygon_degenerate_inner_rings": int(dropped_inner_counter[0]),
         "buildings_kept": len(res.buildings),
         "parts_kept": len(res.parts),
+        "deferred_outlines": len(res.deferred_outlines),
         "tombstones": len(res.tombstones),
         "uncertain": len(res.uncertain),
         "ambiguous_height_tags": ambiguous_heights,

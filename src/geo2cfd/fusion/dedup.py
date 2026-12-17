@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
+import math
 from typing import Any, Sequence
 
 import numpy as np
@@ -26,11 +27,15 @@ from shapely.strtree import STRtree
 from geo2cfd.ingest.schema import NormalizedBuildingRecord
 from geo2cfd.ingest.units import FloorHeightModel
 from geo2cfd.policies.repair import (
+    DEFAULT_MIN_ELEVATED_MIN_HEIGHT_M,
+    NON_ENRICHABLE_VERTICAL_STATUSES,
+    VERTICAL_TOL_M,
+    DeclaredIntervalStatus,
     VerticalEvidence,
     VerticalRelation,
     classify_vertical_relation,
 )
-from geo2cfd.policies.trust import SourceTrustPolicy
+from geo2cfd.policies.trust import SourceTrustPolicy, record_osm_keys
 
 
 @dataclass
@@ -39,16 +44,54 @@ class DeduplicationResult:
     kept_parts: list[NormalizedBuildingRecord] = field(default_factory=list)
     suppressed_by_tombstone: list[dict[str, Any]] = field(default_factory=list)
     rejected_height_enrichments: list[dict[str, Any]] = field(default_factory=list)
+    suppressed_outlines: list[dict[str, Any]] = field(default_factory=list)
     stats: dict[str, int] = field(default_factory=dict)
 
 
 def _record_vertical_evidence(
     rec: NormalizedBuildingRecord,
     fhm: FloorHeightModel,
+    *,
+    resolved_interval: tuple[float, float] | None = None,
 ) -> VerticalEvidence:
     """Build unified AGL VerticalEvidence using the configured FloorHeightModel (no hardcoded 3.2m)."""
-    z_bot = float(rec.min_height_m) if rec.min_height_m > 0.0 else (
-        float(rec.raw_min_height_m) if rec.raw_min_height_m >= 1.5 else 0.0
+    if resolved_interval is not None:
+        rb, rt = float(resolved_interval[0]), float(resolved_interval[1])
+        is_ok = math.isfinite(rb) and math.isfinite(rt) and rb >= 0.0 and rt > rb
+        return VerticalEvidence(
+            bottom_m=max(0.0, rb) if math.isfinite(rb) else 0.0,
+            top_m=rt if math.isfinite(rt) else None,
+            bottom_origin=rec.bottom_origin if rb > 0.0 else "ground",
+            top_origin="resolved_height",
+            reference_frame="agl",
+            is_elevated=rb >= DEFAULT_MIN_ELEVATED_MIN_HEIGHT_M - VERTICAL_TOL_M,
+            is_explicit=True,
+            is_valid=is_ok,
+        )
+
+    if rec.vertical_evidence_status in (
+        DeclaredIntervalStatus.INVALID_INTERVAL.value,
+        DeclaredIntervalStatus.INVALID_NUMERIC.value,
+    ):
+        return VerticalEvidence(bottom_m=0.0, top_m=None, is_valid=False)
+
+    if (not math.isfinite(float(rec.min_height_m))) or (not math.isfinite(float(rec.raw_min_height_m))):
+        return VerticalEvidence(bottom_m=0.0, top_m=None, is_valid=False)
+    if float(rec.min_height_m) < 0.0 or float(rec.raw_min_height_m) < 0.0:
+        return VerticalEvidence(bottom_m=0.0, top_m=None, is_valid=False)
+    if rec.raw_top_height_m is not None and (
+        (not math.isfinite(float(rec.raw_top_height_m))) or float(rec.raw_top_height_m) <= 0.0
+    ):
+        return VerticalEvidence(bottom_m=0.0, top_m=None, is_valid=False)
+
+    z_bot = (
+        float(rec.min_height_m)
+        if rec.min_height_m > 0.0
+        else (
+            float(rec.raw_min_height_m)
+            if rec.raw_min_height_m >= DEFAULT_MIN_ELEVATED_MIN_HEIGHT_M - VERTICAL_TOL_M
+            else 0.0
+        )
     )
     top_origin = "missing"
     z_top: float | None = None
@@ -63,7 +106,7 @@ def _record_vertical_evidence(
         top_origin = "explicit_levels"
 
     is_valid = True
-    if z_top is not None and z_top <= z_bot:
+    if z_top is not None and ((not math.isfinite(z_top)) or z_top <= z_bot):
         is_valid = False
     return VerticalEvidence(
         bottom_m=z_bot,
@@ -83,24 +126,156 @@ def _records_vertically_compete(
     fhm: FloorHeightModel,
     *,
     tol_m: float = 0.25,
+    a_interval: tuple[float, float] | None = None,
+    b_interval: tuple[float, float] | None = None,
 ) -> bool:
     """Return True only when two records have OVERLAP vertical competition (never deletes DISJOINT/TOUCHING)."""
     rel = classify_vertical_relation(
-        _record_vertical_evidence(a, fhm),
-        _record_vertical_evidence(b, fhm),
+        _record_vertical_evidence(a, fhm, resolved_interval=a_interval),
+        _record_vertical_evidence(b, fhm, resolved_interval=b_interval),
         tol_m=tol_m,
     )
     return rel == VerticalRelation.OVERLAP
 
 
-def _all_osm_keys(rec: NormalizedBuildingRecord) -> set[str]:
-    keys: set[str] = set()
-    if rec.osm_key:
-        keys.add(rec.osm_key)
-    for k in rec.osm_candidate_keys:
-        if k:
-            keys.add(k)
-    return keys
+def _all_osm_keys(rec: NormalizedBuildingRecord) -> frozenset[str]:
+    return record_osm_keys(rec)
+
+
+def _is_part_valid_for_outline_replacement(
+    part: NormalizedBuildingRecord,
+    *,
+    allow_thin_soffit_grounding: bool = False,
+) -> bool:
+    """Return False if a part has known invalid/quarantined declared vertical evidence."""
+    st = str(part.vertical_evidence_status or "")
+    if st in (
+        DeclaredIntervalStatus.INVALID_INTERVAL.value,
+        DeclaredIntervalStatus.INVALID_NUMERIC.value,
+        DeclaredIntervalStatus.TOO_LOW_GROUNDED.value,
+    ):
+        return False
+    if st == DeclaredIntervalStatus.TOO_THIN_ELEVATED.value and not allow_thin_soffit_grounding:
+        return False
+    bot_v = float(part.min_height_m) if part.min_height_m != 0.0 else float(part.raw_min_height_m)
+    if (not math.isfinite(bot_v)) or bot_v < 0.0:
+        return False
+    if part.raw_min_height_m < 0.0 or (not math.isfinite(float(part.raw_min_height_m))):
+        return False
+    top_v = part.h_exact_m if part.h_exact_m is not None else part.raw_top_height_m
+    if top_v is not None:
+        tf = float(top_v)
+        if (not math.isfinite(tf)) or tf <= 0.0:
+            return False
+        if bot_v > 0.0 and tf <= bot_v + VERTICAL_TOL_M:
+            return False
+    return True
+
+
+def suppress_outlines_covered_by_parts(
+    buildings: Sequence[NormalizedBuildingRecord],
+    parts: Sequence[NormalizedBuildingRecord],
+    *,
+    trust_policy: SourceTrustPolicy | None = None,
+    floor_height_model: FloorHeightModel | None = None,
+    part_outline_cover_threshold: float = 0.70,
+    allow_thin_soffit_grounding: bool = False,
+    resolved_intervals_by_src_id: dict[str, tuple[float, float]] | None = None,
+) -> tuple[list[NormalizedBuildingRecord], int, list[dict[str, Any]]]:
+    """Suppress parent building outlines covered by surviving valid building parts.
+
+    Enforces three single-source invariants:
+    1. Only parts with valid declared vertical intervals (and surviving height fusion when
+       invoked post-fusion) may supersede an outline.
+    2. Explicit parent-child identity and spatial ``part_outline_cover`` both require
+       ``trust_rank(part.source) >= trust_rank(building.source)``.
+    3. Without explicit parent-child identity, only vertically-competing parts contribute
+       to the coverage union (preserving ground buildings beneath elevated skybridges/parts).
+    """
+    if not buildings or not parts:
+        return list(buildings), 0, []
+
+    tp = trust_policy or SourceTrustPolicy()
+    fhm = floor_height_model or FloorHeightModel()
+    valid_parts = [
+        p
+        for p in parts
+        if _is_part_valid_for_outline_replacement(p, allow_thin_soffit_grounding=allow_thin_soffit_grounding)
+    ]
+    if not valid_parts:
+        return list(buildings), 0, []
+
+    parts_by_parent: dict[str, list[NormalizedBuildingRecord]] = defaultdict(list)
+    for p in valid_parts:
+        if p.parent_id:
+            parts_by_parent[p.parent_id].append(p)
+
+    part_geoms = np.array([p.geom for p in valid_parts], dtype=object)
+    part_tree = STRtree(part_geoms)
+    iv_map = resolved_intervals_by_src_id or {}
+
+    kept_bldgs: list[NormalizedBuildingRecord] = []
+    suppressed_log: list[dict[str, Any]] = []
+    n_suppressed = 0
+
+    for b in buildings:
+        b_rank = tp.rank_of(b.source)
+        b_keys: set[str] = set(_all_osm_keys(b))
+        for k in (b.src_id, b.source_object_id, b.tags.get("relation_parent_id")):
+            if k:
+                b_keys.add(str(k))
+        matched_children = [
+            p.src_id
+            for pk in sorted(b_keys)
+            for p in parts_by_parent.get(pk, ())
+            if tp.rank_of(p.source) >= b_rank
+        ]
+        if matched_children:
+            n_suppressed += 1
+            suppressed_log.append(
+                {
+                    "outline_src_id": b.src_id,
+                    "outline_source": b.source,
+                    "reason": "explicit_parent_id_parts",
+                    "coverage": 1.0,
+                    "replacing_part_ids": sorted(set(matched_children))[:10],
+                }
+            )
+            continue
+
+        hits = part_tree.query(b.geom, predicate="intersects")
+        if len(hits) > 0:
+            eligible_geoms = []
+            eligible_ids: list[str] = []
+            b_iv = iv_map.get(b.src_id)
+            for h_i in hits:
+                part_rec = valid_parts[int(h_i)]
+                if tp.rank_of(part_rec.source) < b_rank:
+                    continue
+                if not _records_vertically_compete(
+                    b, part_rec, fhm, a_interval=b_iv, b_interval=iv_map.get(part_rec.src_id)
+                ):
+                    continue
+                eligible_geoms.append(part_geoms[int(h_i)])
+                eligible_ids.append(part_rec.src_id)
+            if eligible_geoms:
+                u_p = eligible_geoms[0] if len(eligible_geoms) == 1 else unary_union(eligible_geoms)
+                cov = float(b.geom.intersection(u_p).area) / max(float(b.geom.area), 1.0)
+                if cov >= part_outline_cover_threshold:
+                    n_suppressed += 1
+                    suppressed_log.append(
+                        {
+                            "outline_src_id": b.src_id,
+                            "outline_source": b.source,
+                            "reason": "spatial_part_outline_cover",
+                            "coverage": round(cov, 4),
+                            "replacing_part_ids": sorted(set(eligible_ids))[:10],
+                        }
+                    )
+                    continue
+        kept_bldgs.append(b)
+
+    return kept_bldgs, n_suppressed, suppressed_log
 
 
 def _clone_record(rec: NormalizedBuildingRecord) -> NormalizedBuildingRecord:
@@ -125,6 +300,8 @@ def deduplicate_sources_with_tombstones(
     agg_cover_candidate_threshold: float = 0.85,
     agg_cover_symmetric_threshold: float = 0.80,
     part_outline_cover_threshold: float = 0.70,
+    suppress_outlines_by_parts: bool = True,
+    allow_thin_soffit_grounding: bool = False,
 ) -> DeduplicationResult:
     """Suppress tombstones via identity-first directional policy, deduplicate 3D-competing records, and enrich immutably."""
     tp = trust_policy or SourceTrustPolicy()
@@ -337,11 +514,27 @@ def deduplicate_sources_with_tombstones(
                     item[2].src_id,
                 ),
             )
+            pb_has_terminal_vertical_evidence = (
+                pb.vertical_evidence_status in NON_ENRICHABLE_VERTICAL_STATUSES
+                or (pb.h_exact_m is None and pb.raw_top_height_m is not None)
+                or (not math.isfinite(float(pb.raw_min_height_m)))
+                or float(pb.raw_min_height_m) < 0.0
+            )
             for _id_m, _iou_v, sb in donors_sorted:
                 attr_donated = False
                 if pb.h_exact_m is None and sb.h_exact_m is not None:
                     sb_origin = sb.height_origin_source or sb.source
-                    if sb.plausibility_flagged:
+                    if pb_has_terminal_vertical_evidence:
+                        res.rejected_height_enrichments.append(
+                            {
+                                "primary_src_id": pb.src_id,
+                                "secondary_src_id": sb.src_id,
+                                "secondary_source": sb_origin,
+                                "rejected_height_m": float(sb.h_exact_m),
+                                "reason": f"primary_vertical_evidence_immutable:{pb.vertical_evidence_status}",
+                            }
+                        )
+                    elif sb.plausibility_flagged:
                         res.rejected_height_enrichments.append(
                             {
                                 "primary_src_id": pb.src_id,
@@ -352,8 +545,8 @@ def deduplicate_sources_with_tombstones(
                             }
                         )
                     else:
+                        # Keep primary raw_top_height_m immutable; store donated height in h_exact_m + height_origin_source
                         pb.h_exact_m = sb.h_exact_m
-                        pb.raw_top_height_m = sb.raw_top_height_m if sb.raw_top_height_m is not None else sb.h_exact_m
                         pb.h_raw = sb.h_raw
                         pb.h_unit = sb.h_unit
                         pb.h_parse_status = sb.h_parse_status
@@ -365,10 +558,26 @@ def deduplicate_sources_with_tombstones(
                         _append_donor_lineage(pb, sb, "height_donor", sb_origin)
                         attr_donated = True
                 if pb.levels is None and sb.levels is not None:
-                    pb.levels = sb.levels
-                    if not attr_donated:
-                        _append_donor_lineage(pb, sb, "attribute_donor", sb.source)
-                        attr_donated = True
+                    if pb_has_terminal_vertical_evidence:
+                        lv_origin = sb.levels_origin_source or sb.source
+                        res.rejected_height_enrichments.append(
+                            {
+                                "primary_src_id": pb.src_id,
+                                "secondary_src_id": sb.src_id,
+                                "secondary_source": lv_origin,
+                                "rejected_levels": float(sb.levels),
+                                "reason": f"primary_vertical_evidence_immutable:{pb.vertical_evidence_status}",
+                            }
+                        )
+                    else:
+                        lv_origin = sb.levels_origin_source or sb.source
+                        pb.levels = sb.levels
+                        pb.levels_origin_source = lv_origin
+                        pb.tags["levels_enriched_from"] = sb.src_id
+                        pb.tags["levels_enriched_source"] = lv_origin
+                        if not attr_donated:
+                            _append_donor_lineage(pb, sb, "levels_donor", lv_origin)
+                            attr_donated = True
                 if pb.func_cls == "unknown" and sb.func_cls != "unknown":
                     pb.func_cls = sb.func_cls
                     if not attr_donated:
@@ -433,7 +642,7 @@ def deduplicate_sources_with_tombstones(
             dup = False
             # Identity match: require vertical competition and (single component or spatial overlap)
             s_keys = _all_osm_keys(sp)
-            id_cands = [pi for sk in s_keys for pi in pri_p_by_key.get(sk, ())]
+            id_cands = sorted({pi for sk in sorted(s_keys) for pi in pri_p_by_key.get(sk, ())})
             for pi in id_cands:
                 pp = pri_p[pi]
                 if tp.rank_of(pp.source) < tp.rank_of(sp.source):
@@ -466,40 +675,21 @@ def deduplicate_sources_with_tombstones(
     all_parts = list(pri_p) + kept_sec_p
     all_bldgs_raw = list(pri_b) + [b for i, b in enumerate(sec_b) if not sec_sup[i]]
 
-    # 4. Suppress parent outlines covered by explicit building parts:
-    #    - Explicit parent-child identity supersedes summary outline;
-    #    - Without explicit parent-child identity, ONLY vertically-competing parts with rank >= building rank
-    #      can contribute to the 70% outline replacement union (prevents elevated bridges from deleting
-    #      independent ground buildings beneath them!).
-    n_outlines_covered_by_parts = 0
-    if all_parts and all_bldgs_raw:
-        part_parent_ids = {p.parent_id for p in all_parts if p.parent_id}
-        part_geoms = np.array([p.geom for p in all_parts], dtype=object)
-        part_tree = STRtree(part_geoms)
-        kept_bldgs: list[NormalizedBuildingRecord] = []
-        for b in all_bldgs_raw:
-            if (b.osm_key and b.osm_key in part_parent_ids) or (b.src_id in part_parent_ids) or (
-                b.source_object_id and b.source_object_id in part_parent_ids
-            ):
-                n_outlines_covered_by_parts += 1
-                continue
-            hits = part_tree.query(b.geom, predicate="intersects")
-            if len(hits) > 0:
-                eligible_geoms = []
-                for h_i in hits:
-                    part_rec = all_parts[int(h_i)]
-                    if not _records_vertically_compete(b, part_rec, fhm):
-                        continue
-                    eligible_geoms.append(part_geoms[int(h_i)])
-                if eligible_geoms:
-                    u_p = eligible_geoms[0] if len(eligible_geoms) == 1 else unary_union(eligible_geoms)
-                    cov = float(b.geom.intersection(u_p).area) / max(float(b.geom.area), 1.0)
-                    if cov >= part_outline_cover_threshold:
-                        n_outlines_covered_by_parts += 1
-                        continue
-            kept_bldgs.append(b)
+    # 4. Suppress parent outlines covered by valid building parts (optional here; pipeline.py
+    #    passes suppress_outlines_by_parts=False and executes this pass AFTER fuse_building_heights
+    #    so quarantined parts never delete valid parent outlines).
+    if suppress_outlines_by_parts:
+        kept_bldgs, n_outlines_covered_by_parts, res.suppressed_outlines = suppress_outlines_covered_by_parts(
+            all_bldgs_raw,
+            all_parts,
+            trust_policy=tp,
+            floor_height_model=fhm,
+            part_outline_cover_threshold=part_outline_cover_threshold,
+            allow_thin_soffit_grounding=allow_thin_soffit_grounding,
+        )
     else:
         kept_bldgs = all_bldgs_raw
+        n_outlines_covered_by_parts = 0
 
     res.kept_buildings = kept_bldgs
     res.kept_parts = all_parts

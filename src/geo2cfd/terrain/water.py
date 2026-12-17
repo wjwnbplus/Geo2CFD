@@ -10,6 +10,7 @@ Explicitly handles empty ocean masks in distance transforms (preventing false co
 """
 from __future__ import annotations
 
+import math
 from typing import Sequence
 
 import numpy as np
@@ -30,8 +31,10 @@ def compute_coastal_belt_mask(
     Works at any resolution ``res_m`` and explicitly returns all-False when no ocean
     cells exist (fixing scipy ``distance_transform_edt`` all-True origin artifact).
     """
-    if res_m <= 0.0:
-        raise ValueError(f"Resolution res_m must be positive, got {res_m}")
+    if not math.isfinite(float(res_m)) or res_m <= 0.0:
+        raise ValueError(f"Resolution res_m must be finite and positive, got {res_m}")
+    if not math.isfinite(float(belt_m)):
+        raise ValueError(f"Coastal belt_m must be finite, got {belt_m}")
     if belt_m <= 0.0:
         return np.zeros(water_state.shape, dtype=bool)
 
@@ -39,10 +42,9 @@ def compute_coastal_belt_mask(
     if not np.any(ocean):
         return np.zeros(water_state.shape, dtype=bool)
 
-    n_px = max(1, int(round(belt_m / float(res_m))))
-    dist_px = ndimage.distance_transform_edt(~ocean)
+    dist_m = ndimage.distance_transform_edt(~ocean) * float(res_m)
     is_land = water_state == np.uint8(WaterState.LAND)
-    return is_land & (dist_px <= n_px)
+    return is_land & (dist_m <= float(belt_m) + 1e-9)
 
 
 def build_water_state_from_geometries(
@@ -68,9 +70,11 @@ def build_water_state_from_geometries(
     XX, YY = np.meshgrid(np.asarray(x_arr, dtype=np.float64), np.asarray(y_arr, dtype=np.float64))
     pts = shapely.points(XX.ravel(), YY.ravel())
 
-    if known_coverage_geom is not None:
-        known = shapely.covers(known_coverage_geom, pts).reshape(ny, nx)
-        state[~known] = np.uint8(WaterState.UNKNOWN)
+    known = (
+        shapely.covers(known_coverage_geom, pts).reshape(ny, nx)
+        if known_coverage_geom is not None
+        else None
+    )
 
     if inland_geoms:
         inland_union = shapely.unary_union(list(inland_geoms))
@@ -83,6 +87,11 @@ def build_water_state_from_geometries(
         if not ocean_union.is_empty:
             oc_m = shapely.covers(ocean_union, pts).reshape(ny, nx)
             state[oc_m] = np.uint8(WaterState.WATER_OCEAN)
+
+    # Always enforce known_coverage_geom last so out-of-coverage pixels remain UNKNOWN
+    # even when supplied water polygons extend beyond the vetted coverage region.
+    if known is not None:
+        state[~known] = np.uint8(WaterState.UNKNOWN)
 
     return state
 

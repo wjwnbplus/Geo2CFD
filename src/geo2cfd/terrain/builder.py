@@ -11,6 +11,7 @@ Design invariants:
 from __future__ import annotations
 
 import pathlib
+from typing import Any
 
 import numpy as np
 
@@ -23,6 +24,7 @@ from geo2cfd.contracts.terrain import (
     WaterState,
 )
 from geo2cfd.terrain.surface import TerrainSurface, make_exact_affine_grid, verify_affine_roundtrip
+from geo2cfd.terrain.water import classify_fabdem_zero_ocean_profile
 
 
 class TerrainGuardrailError(ValueError):
@@ -171,7 +173,7 @@ def _read_terrain_band_meters(
 
     elev_m = np.where(valid, (raw_f64 * band_scale + band_offset) * float(unit_scale), np.nan)
     valid &= np.isfinite(elev_m)
-    out = np.where(valid, elev_m, np.nan).astype(np.float32)
+    out = np.where(valid, elev_m, np.nan).astype(np.float64)
 
     valid_cnt = int(valid.sum())
     total_cnt = int(raw_f64.size)
@@ -197,9 +199,10 @@ def build_terrain_from_raster(
     nodata_policy: str = "error",
     elevation_units: str = "m",
     water_state: np.ndarray | None = None,
+    fabdem_water_profile: bool = False,
     ground_reference_method: GroundReferenceMethod = GroundReferenceMethod.SAMPLE_MEDIAN,
     name: str | None = None,
-) -> tuple[TerrainSurface, TerrainContract, dict[str, float]]:
+) -> tuple[TerrainSurface, TerrainContract, dict[str, Any]]:
     """Load and reproject a GeoTIFF onto the exact affine domain grid with P0 DSM & nodata guardrails."""
     import rasterio
     from rasterio.warp import Resampling, reproject
@@ -212,6 +215,11 @@ def build_terrain_from_raster(
 
     if mode == TerrainMode.FLAT:
         raise ValueError("Use build_flat_terrain() for TerrainMode.FLAT.")
+    if experimental_dsm_override and mode != TerrainMode.DSM:
+        raise TerrainGuardrailError(
+            f"Contradictory terrain arguments: experimental_dsm_override=True is only permitted "
+            f"when mode=TerrainMode.DSM (got mode={mode.value!r})."
+        )
 
     detected = inspect_raster_surface_classification(raster_path)
     if mode == TerrainMode.DTM and detected == "dsm":
@@ -248,7 +256,7 @@ def build_terrain_from_raster(
             src, unit_scale=float(unit_scale), raster_name=raster_path.name
         )
 
-        dst = np.full((ny, nx), np.nan, dtype=np.float32)
+        dst = np.full((ny, nx), np.nan, dtype=np.float64)
         reproject(
             source=raw_m,
             destination=dst,
@@ -261,9 +269,11 @@ def build_terrain_from_raster(
             resampling=Resampling.bilinear,
         )
 
-    # Flip from north-up raster rows to south-up local Y grid
-    z_su = np.flipud(dst) - np.float32(local_tf.vertical_offset_m)
-    missing_mask = ~np.isfinite(z_su)
+    # Flip from north-up raster rows to south-up local Y grid in float64 world elevation
+    # before subtracting vertical_offset_m and casting to float32 (avoids float32 offset drift).
+    z_world_su_f64 = np.flipud(dst)
+    z_su = (z_world_su_f64 - float(local_tf.vertical_offset_m)).astype(np.float32)
+    missing_mask = (~np.isfinite(z_world_su_f64)) | (~np.isfinite(z_su))
     n_missing = int(missing_mask.sum())
 
     if n_missing > 0:
@@ -277,7 +287,12 @@ def build_terrain_from_raster(
             f"(only explicit 'error' is permitted in v0.1.0 to avoid silent terrain fabrication)."
         )
 
-    ws = water_state if water_state is not None else np.full((ny, nx), np.uint8(WaterState.LAND), dtype=np.uint8)
+    if water_state is not None:
+        ws = water_state
+    elif fabdem_water_profile:
+        ws = classify_fabdem_zero_ocean_profile(z_world_su_f64)
+    else:
+        ws = np.full((ny, nx), np.uint8(WaterState.LAND), dtype=np.uint8)
     surf = TerrainSurface(
         x_local,
         y_local,
@@ -302,12 +317,13 @@ def build_terrain_from_raster(
             f"(no DSM markers detected, bare-earth status is user-asserted rather than independently verified)."
         )
 
+    eff_is_dsm = bool(mode == TerrainMode.DSM or detected == "dsm")
     contract = TerrainContract(
-        mode=TerrainMode.DSM if (mode == TerrainMode.DSM or detected == "dsm") else TerrainMode.DTM,
+        mode=TerrainMode.DSM if eff_is_dsm else TerrainMode.DTM,
         suitability=suitability,
         resolution_m=float(resolution_m),
         pit_repair_enabled=False,
-        experimental_dsm_override=bool(experimental_dsm_override),
+        experimental_dsm_override=bool(experimental_dsm_override and eff_is_dsm),
         ground_reference_method=ground_reference_method,
         content_sha256=surf.content_sha256,
         notes=notes,

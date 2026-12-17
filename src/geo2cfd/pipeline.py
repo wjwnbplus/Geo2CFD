@@ -15,7 +15,7 @@ import os
 import pathlib
 import shutil
 import time
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import pyproj
@@ -28,7 +28,14 @@ from geo2cfd.constants import CANONICAL_FILES, OUTPUT_DIR_MARKER
 from geo2cfd.contracts.buildings import GeometryChangeRecord
 from geo2cfd.contracts.domain import DomainSpec
 from geo2cfd.contracts.terrain import TerrainMode
-from geo2cfd.fusion import build_group_plans, deduplicate_sources_with_tombstones, fuse_building_heights
+from geo2cfd.fusion import (
+    DeduplicationResult,
+    HeightFusionResult,
+    build_group_plans,
+    deduplicate_sources_with_tombstones,
+    fuse_building_heights,
+    suppress_outlines_covered_by_parts,
+)
 from geo2cfd.fusion.heights import ResolvedBuildingRecord
 from geo2cfd.geometry import build_stepped_shell_group, extract_above_ground_feature_edges, extrude_isolated_prism
 from geo2cfd.ingest import (
@@ -38,13 +45,13 @@ from geo2cfd.ingest import (
     parse_osm_object_graph,
 )
 from geo2cfd.policies import GeometryRepairPolicy, SourceTrustPolicy, build_domain_spec_from_lonlat
+from geo2cfd.policies.repair import DeclaredIntervalStatus
 from geo2cfd.regional import ProtectionAnchor, RegionalThinningConfig, run_experimental_regional_thinning
 from geo2cfd.terrain import (
     TerrainSurface,
     build_flat_terrain,
     build_terrain_from_raster,
     build_water_state_from_geometries,
-    classify_fabdem_zero_ocean_profile,
     repair_construction_pits_opt_in,
 )
 
@@ -605,8 +612,10 @@ def build_project(
         boundary_clip_policy=cfg.aoi.boundary_clip_policy,
     )
 
-    # 2. Terrain construction (with DSM guardrail & strict nodata policy)
+    # 2. Terrain construction (with DSM guardrail, strict nodata policy & float64 FABDEM water profile)
     v_off_m = float(domain_spec.local_transform.vertical_offset_m)
+    water_path, water_sha = _resolve_input_path(cfg, cfg.terrain.water_polygons_geojson, verified_lock, "water_polygons")
+    use_fabdem_profile = bool(cfg.terrain.fabdem_water_profile and cfg.terrain.mode != TerrainMode.FLAT and water_path is None)
     if cfg.terrain.mode == TerrainMode.FLAT:
         terrain_surf, terrain_contract = build_flat_terrain(
             domain_spec.requested_aoi_local,
@@ -639,12 +648,12 @@ def build_project(
             experimental_dsm_override=cfg.terrain.experimental_dsm_override,
             nodata_policy=cfg.terrain.nodata_policy,
             elevation_units=cfg.terrain.elevation_units,
+            fabdem_water_profile=use_fabdem_profile,
             ground_reference_method=cfg.terrain.ground_reference_method,
             name=f"{cfg.name}_{cfg.terrain.mode.value}",
         )
 
-    # 2b. Optional water-state wiring from GeoJSON polygons or opt-in FABDEM coastal profile
-    water_path, water_sha = _resolve_input_path(cfg, cfg.terrain.water_polygons_geojson, verified_lock, "water_polygons")
+    # 2b. Optional water-state wiring from GeoJSON polygons (takes precedence over FABDEM profile)
     if water_path is not None:
         if water_sha:
             verified_input_shas["water_polygons"] = water_sha
@@ -658,17 +667,7 @@ def build_project(
         )
         terrain_contract = replace(terrain_contract, content_sha256=terrain_surf.content_sha256)
         terrain_metrics["water_source"] = "water_polygons_geojson"
-    elif cfg.terrain.fabdem_water_profile and cfg.terrain.mode != TerrainMode.FLAT:
-        # Evaluate FABDEM zero-elevation coastal sea-level heuristic in world elevation
-        ws = classify_fabdem_zero_ocean_profile(terrain_surf.z + v_off_m)
-        terrain_surf = TerrainSurface(
-            terrain_surf.x_f32,
-            terrain_surf.y_f32,
-            terrain_surf.z_f32,
-            water_state=ws,
-            name=terrain_surf.name,
-        )
-        terrain_contract = replace(terrain_contract, content_sha256=terrain_surf.content_sha256)
+    elif use_fabdem_profile:
         terrain_metrics["water_source"] = "fabdem_zero_ocean_profile"
 
     # 3. Ingestion (OSM object graph + Overture building / building_part)
@@ -680,6 +679,7 @@ def build_project(
 
     pri_b: list[NormalizedBuildingRecord] = []
     pri_p: list[NormalizedBuildingRecord] = []
+    deferred_relation_outlines: list[NormalizedBuildingRecord] = []
     sec_b: list[NormalizedBuildingRecord] = []
     sec_p: list[NormalizedBuildingRecord] = []
     tombstones: list[NormalizedBuildingRecord] = []
@@ -705,6 +705,7 @@ def build_project(
         )
         pri_b.extend(osm_res.buildings)
         pri_p.extend(osm_res.parts)
+        deferred_relation_outlines.extend(osm_res.deferred_outlines)
         tombstones.extend(osm_res.tombstones)
         uncertain.extend(osm_res.uncertain)
         incomplete_relations.extend(osm_res.incomplete_relations)
@@ -757,24 +758,128 @@ def build_project(
         )
 
     # 4. Underground tombstone suppression + trust-ordered dedup + adaptive height fusion
-    dedup_res = deduplicate_sources_with_tombstones(
-        pri_b,
-        pri_p,
-        sec_b,
-        sec_p,
-        tombstones,
+    #    Parent-outline replacement is deferred until AFTER height fusion so quarantined/invalid
+    #    parts never silently delete valid parent outlines (P1-08).
+    def _is_part_deliverable(item: ResolvedBuildingRecord) -> bool:
+        if item.quarantined_unresolved:
+            return False
+        st = str(item.record.vertical_evidence_status or "")
+        if st == DeclaredIntervalStatus.TOO_THIN_ELEVATED.value and not rp.allow_thin_soffit_grounding:
+            return False
+        return True
+
+    def _run_dedup_and_heights(
+        buildings_pri: Sequence[NormalizedBuildingRecord],
+        parts_pri: Sequence[NormalizedBuildingRecord],
+    ) -> tuple[DeduplicationResult, HeightFusionResult]:
+        d_res = deduplicate_sources_with_tombstones(
+            buildings_pri,
+            parts_pri,
+            sec_b,
+            sec_p,
+            tombstones,
+            trust_policy=tp,
+            floor_height_model=fhm,
+            suppress_outlines_by_parts=False,
+            allow_thin_soffit_grounding=rp.allow_thin_soffit_grounding,
+        )
+        h_res = fuse_building_heights(
+            d_res.kept_buildings,
+            d_res.kept_parts,
+            floor_height_model=fhm,
+            trust_policy=tp,
+            unresolved_policy=cfg.heights.unresolved_policy,
+            min_height_m=cfg.heights.min_height_m,
+            run_cv=True,
+        )
+        return d_res, h_res
+
+    def _quarantine_non_deliverable_child_part(
+        h_res: HeightFusionResult,
+        item: ResolvedBuildingRecord,
+        detail: str,
+    ) -> None:
+        tc = h_res.stats.get("tier_counts")
+        if isinstance(tc, dict):
+            prev = int(tc.get(item.height_source_tier, 0))
+            if prev > 1:
+                tc[item.height_source_tier] = prev - 1
+            elif prev == 1:
+                tc.pop(item.height_source_tier, None)
+            tc["Thin_elevated_quarantined"] = int(tc.get("Thin_elevated_quarantined", 0)) + 1
+        h_res.quarantined_unresolved.append(
+            replace(
+                item,
+                height_source_tier="Thin_elevated_quarantined",
+                height_source_detail=detail,
+                height_supported=False,
+                quarantined_unresolved=True,
+            )
+        )
+
+    dedup_res, height_res = _run_dedup_and_heights(pri_b, pri_p)
+
+    restored_outlines: list[NormalizedBuildingRecord] = []
+    restored_parent_ids: set[str] = set()
+    if deferred_relation_outlines:
+        surviving_part_parents = {
+            r.record.parent_id
+            for r in height_res.resolved
+            if r.record.is_part and r.record.parent_id and _is_part_deliverable(r)
+        }
+        for d_out in deferred_relation_outlines:
+            rel_pid = str(d_out.tags.get("relation_parent_id") or d_out.osm_key or d_out.src_id)
+            if rel_pid not in surviving_part_parents:
+                restored_outlines.append(
+                    replace(d_out, tags={**d_out.tags, "restored_from_deferred_outline": "no_deliverable_parts"})
+                )
+                restored_parent_ids.add(rel_pid)
+        if restored_outlines:
+            dedup_res, height_res = _run_dedup_and_heights(list(pri_b) + restored_outlines, pri_p)
+
+    resolved_buildings = [r for r in height_res.resolved if not r.record.is_part]
+    resolved_parts = [r for r in height_res.resolved if r.record.is_part]
+    deliverable_parts = [r for r in resolved_parts if _is_part_deliverable(r)]
+    resolved_intervals_by_id = {
+        r.record.src_id: (float(r.min_height_m), float(r.height_m))
+        for r in height_res.resolved
+    }
+    kept_bldg_recs, n_outlines_sup, suppressed_outlines_log = suppress_outlines_covered_by_parts(
+        [r.record for r in resolved_buildings],
+        [r.record for r in deliverable_parts],
         trust_policy=tp,
         floor_height_model=fhm,
+        allow_thin_soffit_grounding=rp.allow_thin_soffit_grounding,
+        resolved_intervals_by_src_id=resolved_intervals_by_id,
     )
-    height_res = fuse_building_heights(
-        dedup_res.kept_buildings,
-        dedup_res.kept_parts,
-        floor_height_model=fhm,
-        trust_policy=tp,
-        unresolved_policy=cfg.heights.unresolved_policy,
-        min_height_m=cfg.heights.min_height_m,
-        run_cv=True,
-    )
+    kept_bldg_obj_ids = {id(r) for r in kept_bldg_recs}
+    kept_resolved_buildings = [r for r in resolved_buildings if id(r.record) in kept_bldg_obj_ids]
+    surviving_outline_keys = {
+        str(k)
+        for r in kept_resolved_buildings
+        for k in (r.record.osm_key, r.record.src_id, r.record.source_object_id, r.record.tags.get("relation_parent_id"))
+        if k
+    }
+    kept_resolved_parts: list[ResolvedBuildingRecord] = []
+    for p_item in resolved_parts:
+        pid = p_item.record.parent_id
+        if (not _is_part_deliverable(p_item)) and pid and (pid in restored_parent_ids or pid in surviving_outline_keys):
+            _quarantine_non_deliverable_child_part(
+                height_res,
+                p_item,
+                "thin_elevated_part_quarantined_parent_outline_kept",
+            )
+        else:
+            kept_resolved_parts.append(p_item)
+
+    height_res.resolved = kept_resolved_parts + kept_resolved_buildings
+    height_res.stats["resolved_count"] = len(height_res.resolved)
+    height_res.stats["quarantined_unresolved_count"] = len(height_res.quarantined_unresolved)
+    dedup_res.suppressed_outlines = suppressed_outlines_log
+    dedup_res.stats["outlines_superseded_by_parts"] = int(n_outlines_sup)
+    dedup_res.stats["deferred_outlines_restored"] = len(restored_outlines)
+    dedup_res.stats["final_buildings"] = len(kept_resolved_buildings)
+    dedup_res.stats["final_parts"] = len(kept_resolved_parts)
 
     # 4b. Opt-in construction pit repair when explicitly enabled in YAML
     pit_repair_audit: dict[str, Any] | None = None
@@ -1084,6 +1189,16 @@ def build_project(
             "dropped_clip_slivers_count": len(dropped_clip_slivers),
             "dropped_clip_slivers_sample": dropped_clip_slivers[:200],
             "dedup_stats": dedup_res.stats,
+            "restored_relation_outlines": [
+                {
+                    "src_id": r.src_id,
+                    "osm_key": r.osm_key,
+                    "relation_parent_id": r.tags.get("relation_parent_id"),
+                    "reason": "no_deliverable_parts",
+                }
+                for r in restored_outlines[:200]
+            ],
+            "suppressed_outlines_sample": dedup_res.suppressed_outlines[:200],
             "rejected_height_enrichments": dedup_res.rejected_height_enrichments[:200],
             "height_stats": height_res.stats,
             "height_cv_audit": height_res.cv_audit,
@@ -1115,9 +1230,19 @@ def build_project(
         if pit_repair_audit is not None:
             audit_file_payloads.append(("pit_repair_audit.json", pit_repair_audit))
 
+        def _audit_json_default(obj: Any) -> Any:
+            if isinstance(obj, np.generic):
+                return obj.item()
+            if hasattr(obj, "isoformat") and callable(obj.isoformat):
+                return obj.isoformat()
+            return str(obj)
+
         for fname, payload in audit_file_payloads:
             ap = stage_dir / fname
-            ap.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            ap.write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False, default=_audit_json_default) + "\n",
+                encoding="utf-8",
+            )
             extra_hashed.append((fname, ap))
 
         # Write ownership marker and final authoritative manifest.json covering ALL artifacts

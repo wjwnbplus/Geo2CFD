@@ -2,12 +2,12 @@
   "showcase": "hongkong_central_admiralty",
   "recipe": "examples/hongkong_central_admiralty/project.yaml",
   "groups_built": 203,
-  "groups_quarantined": 4,
-  "quarantined_total_area_m2": 642.715,
+  "groups_quarantined": 5,
+  "quarantined_total_area_m2": 1295.492,
   "quarantined_max_height_m": 1.25,
-  "total_triangles": 43406,
+  "total_triangles": 43444,
   "quality_metrics": {
-    "bad_quality_union_tris": 2241,
+    "bad_quality_union_tris": 2246,
     "max_ar": 55366.641,
     "min_angle_deg": 0.001,
     "min_edge_len_m": 0.000538
@@ -19,8 +19,8 @@
     "worst_roof_pierce_m": 17.20584,
     "min_roof_clearance_above_terrain_m": -17.20584
   },
-  "build_elapsed_s": 3.321,
-  "verify_elapsed_s": 4.1995,
+  "build_elapsed_s": 3.194,
+  "verify_elapsed_s": 3.8558,
   "overall_acceptance": "PASS",
   "assessments": {
     "geometry_validity": "PASS",
@@ -36,5 +36,5 @@
     "incomplete_relations_total": 0,
     "incomplete_relations_in_domain": 0
   },
-  "total_elapsed_s": 7.53
+  "total_elapsed_s": 7.06
 }

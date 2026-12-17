@@ -252,6 +252,20 @@ def _bboxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float,
     return (a[0] <= b[2]) and (a[2] >= b[0]) and (a[1] <= b[3]) and (a[3] >= b[1])
 
 
+def _stac_bbox_to_2d(ib: Any) -> tuple[float, float, float, float] | None:
+    """Convert a 4-element (2D) or 6-element (3D) STAC/GeoJSON bbox to (xmin, ymin, xmax, ymax)."""
+    if not isinstance(ib, (list, tuple)):
+        return None
+    if len(ib) == 6:
+        return (float(ib[0]), float(ib[1]), float(ib[3]), float(ib[4]))
+    if len(ib) == 4:
+        return (float(ib[0]), float(ib[1]), float(ib[2]), float(ib[3]))
+    if len(ib) > 6 and len(ib) % 2 == 0:
+        half = len(ib) // 2
+        return (float(ib[0]), float(ib[1]), float(ib[half]), float(ib[half + 1]))
+    return None
+
+
 def discover_overture_stac_assets(
     feature_type: str,
     aoi_lonlat: tuple[float, float, float, float],
@@ -348,10 +362,9 @@ def discover_overture_stac_assets(
 
     def _inspect_item(item_url: str, getter: Callable[..., Any]) -> str | None:
         item = getter(item_url, headers=headers, timeout=timeout_s).json()
-        ib = item.get("bbox")
-        if ib and len(ib) >= 4:
-            if not _bboxes_overlap((float(ib[0]), float(ib[1]), float(ib[2]), float(ib[3])), aoi_lonlat):
-                return None
+        bbox_2d = _stac_bbox_to_2d(item.get("bbox"))
+        if bbox_2d is not None and not _bboxes_overlap(bbox_2d, aoi_lonlat):
+            return None
         picked_item = _pick_single_parquet_asset(item.get("assets") or {})
         if picked_item is None:
             raise RuntimeError(f"Overlapping Overture STAC item {item_url} has no valid Parquet asset.")

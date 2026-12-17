@@ -240,7 +240,7 @@ def test_a01_p1_01_elevated_overture_part_above_osm_ground_building_not_suppress
     osm_ground = _make_rec("osm:way/1", "osm", box(0, 0, 20, 20), h_exact_m=12.0, osm_key="way/1")
     ov_bridge = _make_rec(
         "ov_p:1",
-        "overture_part_osm",
+        "overture_osm",
         box(2, 2, 18, 18),
         h_exact_m=20.0,
         min_height_m=15.0,
@@ -248,13 +248,23 @@ def test_a01_p1_01_elevated_overture_part_above_osm_ground_building_not_suppress
         is_part=True,
     )
     res = deduplicate_sources_with_tombstones([osm_ground], [], [], [ov_bridge], [])
+    assert [r.src_id for r in res.kept_buildings] == ["osm:way/1"], res.stats
     assert [r.src_id for r in res.kept_parts] == ["ov_p:1"], res.stats
 
-    # Verify it also survives stepped_shell atomic face arbitration
+    # Verify dedup's actual surviving records survive stepped_shell atomic face arbitration
     terrain, _ = build_flat_terrain(Extent2D(-50, -50, 50, 50), resolution_m=25.0, constant_elevation_m=0.0)
     members = [
-        {"src_id": "osm:way/1", "source": "osm", "geom": osm_ground.geom, "height_m": 12.0, "min_height_m": 0.0, "raw_min_height_m": 0.0, "is_part": False, "height_supported": True},
-        {"src_id": "ov_p:1", "source": "overture_part_osm", "geom": ov_bridge.geom, "height_m": 20.0, "min_height_m": 15.0, "raw_min_height_m": 15.0, "is_part": True, "height_supported": True},
+        {
+            "src_id": r.src_id,
+            "source": r.source,
+            "geom": r.geom,
+            "height_m": float(r.h_exact_m),
+            "min_height_m": float(r.min_height_m),
+            "raw_min_height_m": float(r.raw_min_height_m),
+            "is_part": bool(r.is_part),
+            "height_supported": True,
+        }
+        for r in res.kept_buildings + res.kept_parts
     ]
     shell = build_stepped_shell_group("G_BRIDGE", members, terrain, repair_policy=GeometryRepairPolicy.urban_explicit())
     assert shell.ok and shell.artifact is not None, shell.error

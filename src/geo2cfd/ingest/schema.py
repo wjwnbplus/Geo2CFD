@@ -32,6 +32,7 @@ class NormalizedBuildingRecord:
     h_parse_status: str = "empty"
     height_origin_source: str | None = None
     levels: float | None = None
+    levels_origin_source: str | None = None
     min_height_m: float = 0.0
     raw_min_height_m: float = 0.0
     min_height_raw: str = ""

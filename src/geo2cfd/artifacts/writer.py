@@ -13,8 +13,11 @@ Writes the machine-verifiable canonical artifact directory:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date, datetime, time as dt_time
+from decimal import Decimal
 import hashlib
 import json
+import math
 import pathlib
 import struct
 from typing import Any, Sequence
@@ -38,6 +41,32 @@ from geo2cfd.contracts.buildings import GeometryChangeRecord
 from geo2cfd.contracts.domain import DomainSpec
 from geo2cfd.contracts.mesh import EmbeddedSolidsContract
 from geo2cfd.contracts.terrain import TerrainContract
+
+
+def _sanitize_json_value(val: Any) -> Any:
+    """Recursively normalize datetime/Decimal/NumPy/Arrow scalars for strict JSON serialization."""
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, np.generic):
+        return _sanitize_json_value(val.item())
+    if isinstance(val, (datetime, date, dt_time)):
+        return val.isoformat()
+    if isinstance(val, Decimal):
+        fv = float(val)
+        return fv if math.isfinite(fv) else str(val)
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return bytes(val).decode("utf-8", errors="replace")
+    if isinstance(val, dict):
+        return {str(k): _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_json_value(x) for x in val]
+    if hasattr(val, "isoformat") and callable(val.isoformat):
+        return str(val.isoformat())
+    if hasattr(val, "as_py") and callable(val.as_py):
+        return _sanitize_json_value(val.as_py())
+    return str(val)
 
 
 @dataclass
@@ -289,7 +318,7 @@ def write_canonical_artifact_bundle(
                         "donor_q10_m": float(q10_raw) if q10_raw is not None else None,
                         "donor_q90_m": float(q90_raw) if q90_raw is not None else None,
                         "source_lineage_json": (
-                            json.dumps(lin_raw, ensure_ascii=False)
+                            json.dumps(_sanitize_json_value(lin_raw), ensure_ascii=False, allow_nan=False)
                             if isinstance(lin_raw, (list, dict))
                             else str(mr.get("source_lineage_json") or "")
                         ),

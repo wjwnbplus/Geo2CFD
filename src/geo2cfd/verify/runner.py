@@ -857,16 +857,25 @@ def _cross_check_pipeline_audits(
                     f"disagrees with list count ({qa_inc_dom})."
                 )
 
-    # Cross-check fusion_and_height_audit.json ingest_stats.osm.incomplete_relations
+    # Cross-check fusion_and_height_audit.json ingest_stats.osm incomplete relation counters
     fa = parsed_audits.get("fusion_and_height_audit.json")
     if isinstance(fa, dict):
         osm_st = _safe_dict(_safe_dict(fa, "ingest_stats"), "osm")
-        if "incomplete_relations" in osm_st and "incomplete_relations_total" in src_int:
-            if osm_st["incomplete_relations"] != src_int["incomplete_relations_total"]:
-                audit_findings.append(
-                    f"fusion_and_height_audit ingest_stats.osm.incomplete_relations ({osm_st['incomplete_relations']}) "
-                    f"disagrees with manifest.source_integrity.incomplete_relations_total ({src_int['incomplete_relations_total']})."
-                )
+        if osm_st:
+            osm_inc_tot = osm_st.get("incomplete_relations_total", osm_st.get("incomplete_relations"))
+            if osm_inc_tot is not None and "incomplete_relations_total" in src_int:
+                if osm_inc_tot != src_int["incomplete_relations_total"]:
+                    audit_findings.append(
+                        f"fusion_and_height_audit ingest_stats.osm.incomplete_relations_total ({osm_inc_tot}) "
+                        f"disagrees with manifest.source_integrity.incomplete_relations_total ({src_int['incomplete_relations_total']})."
+                    )
+            osm_inc_dom = osm_st.get("incomplete_relations_in_domain")
+            if osm_inc_dom is not None and "incomplete_relations_in_domain" in src_int:
+                if osm_inc_dom != src_int["incomplete_relations_in_domain"]:
+                    audit_findings.append(
+                        f"fusion_and_height_audit ingest_stats.osm.incomplete_relations_in_domain ({osm_inc_dom}) "
+                        f"disagrees with manifest.source_integrity.incomplete_relations_in_domain ({src_int['incomplete_relations_in_domain']})."
+                    )
 
     return CheckResult(
         check="pipeline_audit_json_validity",
@@ -1188,87 +1197,87 @@ def verify_artifact_directory(
 
         # Manifest semantic counts, terrain hashes, and domain-vs-terrain geometry cross-checks
         if manifest is not None:
-            sem_findings: list[str] = []
-            b_meta = manifest.get("buildings")
-            t_meta = manifest.get("terrain")
-            tested_counts = 0
+            def _check_manifest_semantic_counts() -> CheckResult:
+                sem_findings: list[str] = []
+                b_meta = manifest.get("buildings")
+                t_meta = manifest.get("terrain")
+                tested_counts = 0
 
-            if not isinstance(b_meta, dict) or "groups" not in b_meta:
-                sem_findings.append("Manifest missing required integer 'buildings.groups'.")
-            elif isinstance(b_meta["groups"], bool) or not isinstance(b_meta["groups"], int):
-                sem_findings.append(f"Manifest buildings.groups must be an integer, got {b_meta['groups']!r}.")
-            elif actual_groups is not None:
-                tested_counts += 1
-                if b_meta["groups"] != actual_groups:
-                    sem_findings.append(
-                        f"Manifest buildings.groups ({b_meta['groups']}) disagrees with buildings_catalog.parquet ({actual_groups})."
-                    )
-
-            if not isinstance(b_meta, dict) or "triangles" not in b_meta:
-                sem_findings.append("Manifest missing required integer 'buildings.triangles'.")
-            elif isinstance(b_meta["triangles"], bool) or not isinstance(b_meta["triangles"], int):
-                sem_findings.append(f"Manifest buildings.triangles must be an integer, got {b_meta['triangles']!r}.")
-            elif bld_stl is not None:
-                tested_counts += 1
-                if b_meta["triangles"] != bld_stl.n_triangles:
-                    sem_findings.append(
-                        f"Manifest buildings.triangles ({b_meta['triangles']}) disagrees with buildings.stl ({bld_stl.n_triangles})."
-                    )
-
-            if not isinstance(t_meta, dict) or "triangles" not in t_meta:
-                sem_findings.append("Manifest missing required integer 'terrain.triangles'.")
-            elif isinstance(t_meta["triangles"], bool) or not isinstance(t_meta["triangles"], int):
-                sem_findings.append(f"Manifest terrain.triangles must be an integer, got {t_meta['triangles']!r}.")
-            elif terrain_mesh is not None:
-                tested_counts += 1
-                if t_meta["triangles"] != len(terrain_mesh.verts):
-                    sem_findings.append(
-                        f"Manifest terrain.triangles ({t_meta['triangles']}) disagrees with terrain.stl ({len(terrain_mesh.verts)})."
-                    )
-
-            # Terrain STL SHA256 and independent content_sha256 cross-checks (P1-05)
-            if isinstance(t_meta, dict):
-                act_t_sha = hashes.get(CANONICAL_FILES["terrain_stl"])
-                decl_t_stl_sha = t_meta.get("stl_sha256")
-                if decl_t_stl_sha is not None and act_t_sha is not None:
-                    if str(decl_t_stl_sha).lower() != act_t_sha.lower():
+                if not isinstance(b_meta, dict) or "groups" not in b_meta:
+                    sem_findings.append("Manifest missing required integer 'buildings.groups'.")
+                elif isinstance(b_meta["groups"], bool) or not isinstance(b_meta["groups"], int):
+                    sem_findings.append(f"Manifest buildings.groups must be an integer, got {b_meta['groups']!r}.")
+                elif actual_groups is not None:
+                    tested_counts += 1
+                    if b_meta["groups"] != actual_groups:
                         sem_findings.append(
-                            f"Manifest terrain.stl_sha256 ({decl_t_stl_sha}) disagrees with actual terrain.stl SHA256 ({act_t_sha})."
+                            f"Manifest buildings.groups ({b_meta['groups']}) disagrees with buildings_catalog.parquet ({actual_groups})."
                         )
-                decl_t_content_sha = t_meta.get("content_sha256")
-                if decl_t_content_sha is not None and terrain_mesh is not None:
-                    rec_c_sha, c_errs = _recompute_terrain_content_sha256_independent(terrain_mesh, output_dir, t_meta)
-                    sem_findings.extend(c_errs)
-                    if rec_c_sha is not None and str(decl_t_content_sha).lower() != rec_c_sha.lower():
-                        # Allow legacy synthetic fixtures where content_sha256 == stl_sha256 when water_state_mode is absent
-                        if not ("water_state_mode" not in t_meta and act_t_sha and str(decl_t_content_sha).lower() == act_t_sha.lower()):
+
+                if not isinstance(b_meta, dict) or "triangles" not in b_meta:
+                    sem_findings.append("Manifest missing required integer 'buildings.triangles'.")
+                elif isinstance(b_meta["triangles"], bool) or not isinstance(b_meta["triangles"], int):
+                    sem_findings.append(f"Manifest buildings.triangles must be an integer, got {b_meta['triangles']!r}.")
+                elif bld_stl is not None:
+                    tested_counts += 1
+                    if b_meta["triangles"] != bld_stl.n_triangles:
+                        sem_findings.append(
+                            f"Manifest buildings.triangles ({b_meta['triangles']}) disagrees with buildings.stl ({bld_stl.n_triangles})."
+                        )
+
+                if not isinstance(t_meta, dict) or "triangles" not in t_meta:
+                    sem_findings.append("Manifest missing required integer 'terrain.triangles'.")
+                elif isinstance(t_meta["triangles"], bool) or not isinstance(t_meta["triangles"], int):
+                    sem_findings.append(f"Manifest terrain.triangles must be an integer, got {t_meta['triangles']!r}.")
+                elif terrain_mesh is not None:
+                    tested_counts += 1
+                    if t_meta["triangles"] != len(terrain_mesh.verts):
+                        sem_findings.append(
+                            f"Manifest terrain.triangles ({t_meta['triangles']}) disagrees with terrain.stl ({len(terrain_mesh.verts)})."
+                        )
+
+                # Terrain STL SHA256 and independent content_sha256 cross-checks (P1-05)
+                if isinstance(t_meta, dict):
+                    act_t_sha = hashes.get(CANONICAL_FILES["terrain_stl"])
+                    decl_t_stl_sha = t_meta.get("stl_sha256")
+                    if decl_t_stl_sha is not None and act_t_sha is not None:
+                        if str(decl_t_stl_sha).lower() != act_t_sha.lower():
                             sem_findings.append(
-                                f"Manifest terrain.content_sha256 ({decl_t_content_sha}) disagrees with independently "
-                                f"reconstructed terrain grid hash ({rec_c_sha})."
+                                f"Manifest terrain.stl_sha256 ({decl_t_stl_sha}) disagrees with actual terrain.stl SHA256 ({act_t_sha})."
+                            )
+                    decl_t_content_sha = t_meta.get("content_sha256")
+                    if decl_t_content_sha is not None and terrain_mesh is not None:
+                        rec_c_sha, c_errs = _recompute_terrain_content_sha256_independent(terrain_mesh, output_dir, t_meta)
+                        sem_findings.extend(c_errs)
+                        if rec_c_sha is not None and str(decl_t_content_sha).lower() != rec_c_sha.lower():
+                            # Allow legacy synthetic fixtures where content_sha256 == stl_sha256 when water_state_mode is absent
+                            if not ("water_state_mode" not in t_meta and act_t_sha and str(decl_t_content_sha).lower() == act_t_sha.lower()):
+                                sem_findings.append(
+                                    f"Manifest terrain.content_sha256 ({decl_t_content_sha}) disagrees with independently "
+                                    f"reconstructed terrain grid hash ({rec_c_sha})."
+                                )
+
+                # Domain delivered_domain_local vs actual terrain.stl XY bounding box cross-check
+                dom_m = manifest.get("domain")
+                if isinstance(dom_m, dict) and terrain_mesh is not None:
+                    dl_vals, _ = _check_extent_dict(dom_m.get("delivered_domain_local"), "domain.delivered_domain_local")
+                    if dl_vals is not None:
+                        tx_min = float(terrain_mesh.verts[:, :, 0].min())
+                        tx_max = float(terrain_mesh.verts[:, :, 0].max())
+                        ty_min = float(terrain_mesh.verts[:, :, 1].min())
+                        ty_max = float(terrain_mesh.verts[:, :, 1].max())
+                        if (
+                            abs(dl_vals["xmin"] - tx_min) > 1e-2
+                            or abs(dl_vals["xmax"] - tx_max) > 1e-2
+                            or abs(dl_vals["ymin"] - ty_min) > 1e-2
+                            or abs(dl_vals["ymax"] - ty_max) > 1e-2
+                        ):
+                            sem_findings.append(
+                                f"Manifest domain.delivered_domain_local ({dl_vals}) disagrees with terrain.stl XY bounds "
+                                f"([{tx_min:.3f}, {ty_min:.3f}, {tx_max:.3f}, {ty_max:.3f}])."
                             )
 
-            # Domain delivered_domain_local vs actual terrain.stl XY bounding box cross-check
-            dom_m = manifest.get("domain")
-            if isinstance(dom_m, dict) and terrain_mesh is not None:
-                dl_vals, _ = _check_extent_dict(dom_m.get("delivered_domain_local"), "domain.delivered_domain_local")
-                if dl_vals is not None:
-                    tx_min = float(terrain_mesh.verts[:, :, 0].min())
-                    tx_max = float(terrain_mesh.verts[:, :, 0].max())
-                    ty_min = float(terrain_mesh.verts[:, :, 1].min())
-                    ty_max = float(terrain_mesh.verts[:, :, 1].max())
-                    if (
-                        abs(dl_vals["xmin"] - tx_min) > 1e-2
-                        or abs(dl_vals["xmax"] - tx_max) > 1e-2
-                        or abs(dl_vals["ymin"] - ty_min) > 1e-2
-                        or abs(dl_vals["ymax"] - ty_max) > 1e-2
-                    ):
-                        sem_findings.append(
-                            f"Manifest domain.delivered_domain_local ({dl_vals}) disagrees with terrain.stl XY bounds "
-                            f"([{tx_min:.3f}, {ty_min:.3f}, {tx_max:.3f}, {ty_max:.3f}])."
-                        )
-
-            checks.append(
-                CheckResult(
+                return CheckResult(
                     check="manifest_semantic_counts",
                     category=AssessmentCategory.MODELING_FIDELITY,
                     status=VerificationStatus.PASS if (not sem_findings and tested_counts == 3) else VerificationStatus.FAIL,
@@ -1281,7 +1290,13 @@ def verify_artifact_directory(
                     },
                     findings=tuple(sem_findings),
                 )
+
+            ms_res, ms_err = _run_checked_stage(
+                "manifest_semantic_counts",
+                AssessmentCategory.MODELING_FIDELITY,
+                _check_manifest_semantic_counts,
             )
+            checks.append(ms_err if ms_err is not None else ms_res)
 
             # Pipeline audit JSON validation & cross-checks
             if is_pipeline_bundle:
@@ -1362,47 +1377,64 @@ def verify_artifact_directory(
     reg_meta = _safe_dict(manifest, "regional_experimental")
     if (reg_meta.get("enabled") is True) or reg_dir.exists():
         reg_manifest_path = reg_dir / "regional_manifest.json"
-        reg_man_data: dict[str, Any] = {}
-        reg_hash_findings: list[str] = []
         reg_zero_retained = (
             isinstance(reg_meta, dict)
             and reg_meta.get("retained_groups") == 0
             and reg_meta.get("retained_triangles") == 0
         )
-        if not reg_manifest_path.exists():
-            reg_hash_findings.append("regional_experimental/regional_manifest.json is missing.")
-        else:
-            try:
-                reg_man_data = json.loads(reg_manifest_path.read_text(encoding="utf-8"))
-                reg_hashes = reg_man_data.get("artifacts_sha256") or {}
-                if not isinstance(reg_hashes, dict) or not reg_hashes:
-                    reg_hash_findings.append("regional_manifest.json is missing non-empty artifacts_sha256.")
-                else:
-                    for rf_name, exp_sha in sorted(reg_hashes.items()):
-                        rp_file, rpath_err = _is_safe_relative_artifact_path(reg_dir, str(rf_name))
-                        if rpath_err or rp_file is None:
-                            reg_hash_findings.append(rpath_err or f"Unsafe regional path: {rf_name}")
-                            continue
-                        empty_ok = reg_zero_retained and str(rf_name) == "buildings_retained.roles.uint8"
-                        if not rp_file.exists() or (not empty_ok and rp_file.stat().st_size == 0):
-                            reg_hash_findings.append(f"Regional artifact missing or empty: {rf_name}")
-                            continue
-                        act_sha = sha256_file(rp_file)
-                        if act_sha.lower() != str(exp_sha).lower():
-                            reg_hash_findings.append(f"Regional artifact SHA256 mismatch: {rf_name}")
-            except Exception as exc:
-                reg_hash_findings.append(f"Failed parsing regional_manifest.json: {exc}")
 
-        checks.append(
-            CheckResult(
+        def _check_regional_manifest() -> tuple[CheckResult, dict[str, Any]]:
+            parsed_dict: dict[str, Any] = {}
+            findings: list[str] = []
+            if not reg_manifest_path.exists():
+                findings.append("regional_experimental/regional_manifest.json is missing.")
+            elif not reg_manifest_path.is_file() or reg_manifest_path.is_symlink():
+                findings.append("regional_experimental/regional_manifest.json is not a regular file.")
+            else:
+                parsed_raw = json.loads(reg_manifest_path.read_text(encoding="utf-8"))
+                if not isinstance(parsed_raw, dict):
+                    findings.append(
+                        f"regional_manifest.json root must be a JSON object, got {type(parsed_raw).__name__}."
+                    )
+                else:
+                    parsed_dict = parsed_raw
+                    reg_hashes = parsed_dict.get("artifacts_sha256")
+                    if not isinstance(reg_hashes, dict) or not reg_hashes:
+                        findings.append("regional_manifest.json is missing non-empty artifacts_sha256.")
+                    else:
+                        for rf_name, exp_sha in sorted(reg_hashes.items()):
+                            rp_file, rpath_err = _is_safe_relative_artifact_path(reg_dir, str(rf_name))
+                            if rpath_err or rp_file is None:
+                                findings.append(rpath_err or f"Unsafe regional path: {rf_name}")
+                                continue
+                            empty_ok = reg_zero_retained and str(rf_name) == "buildings_retained.roles.uint8"
+                            if not rp_file.exists() or (not empty_ok and rp_file.stat().st_size == 0):
+                                findings.append(f"Regional artifact missing or empty: {rf_name}")
+                                continue
+                            act_sha = sha256_file(rp_file)
+                            if act_sha.lower() != str(exp_sha).lower():
+                                findings.append(f"Regional artifact SHA256 mismatch: {rf_name}")
+            chk = CheckResult(
                 check="regional_manifest_integrity",
                 category=AssessmentCategory.INPUT_COMPLETENESS,
-                status=VerificationStatus.PASS if not reg_hash_findings else VerificationStatus.FAIL,
+                status=VerificationStatus.PASS if not findings else VerificationStatus.FAIL,
                 required_for_full=True,
                 coverage=CoverageInfo(tested=1, total=1, sampling=False),
-                findings=tuple(reg_hash_findings),
+                findings=tuple(findings),
             )
+            return chk, parsed_dict
+
+        rm_res, rm_err = _run_checked_stage(
+            "regional_manifest_integrity",
+            AssessmentCategory.INPUT_COMPLETENESS,
+            _check_regional_manifest,
         )
+        if rm_err is not None or rm_res is None:
+            checks.append(rm_err)
+            reg_man_data: dict[str, Any] = {}
+        else:
+            rm_chk, reg_man_data = rm_res
+            checks.append(rm_chk)
 
         ret_stl_path = reg_dir / "buildings_retained.stl"
         ret_roles_path = reg_dir / "buildings_retained.roles.uint8"
@@ -1450,21 +1482,55 @@ def verify_artifact_directory(
             if ret_stl_obj is not None:
                 ret_stl_obj.close()
 
-        dom_bnds = reg_man_data.get("domain_bounds_xy")
-        if dom_bnds is None and isinstance((manifest or {}).get("domain"), dict):
-            dl = (manifest["domain"].get("delivered_domain_local") or {})
-            if all(k in dl for k in ("xmin", "ymin", "xmax", "ymax")):
-                dom_bnds = [dl["xmin"], dl["ymin"], dl["xmax"], dl["ymax"]]
-        bnds_tuple = (
-            (float(dom_bnds[0]), float(dom_bnds[1]), float(dom_bnds[2]), float(dom_bnds[3]))
-            if isinstance(dom_bnds, (list, tuple)) and len(dom_bnds) == 4
-            else None
-        )
-        perim_clr = float(reg_man_data.get("perimeter_clearance_m", reg_meta.get("perimeter_clearance_m", 0.0)) or 0.0)
-        ri_res, ri_err = _run_checked_stage(
-            "regional_disjoint_inventory",
-            AssessmentCategory.MODELING_FIDELITY,
-            lambda: verify_regional_disjoint_inventory(
+        def _run_regional_inventory() -> CheckResult:
+            parse_errs: list[str] = []
+            safe_reg_man = reg_man_data if isinstance(reg_man_data, dict) else {}
+            dom_bnds = safe_reg_man.get("domain_bounds_xy")
+            bnds_tuple: tuple[float, float, float, float] | None = None
+            if dom_bnds is not None:
+                if not isinstance(dom_bnds, (list, tuple)) or len(dom_bnds) != 4:
+                    parse_errs.append(
+                        f"regional_manifest.domain_bounds_xy must be a 4-element finite list, got {dom_bnds!r}."
+                    )
+                else:
+                    coords_f: list[float] = []
+                    for ci, cv in enumerate(dom_bnds):
+                        fv, ferr = _parse_finite_manifest_number(cv, f"regional_manifest.domain_bounds_xy[{ci}]")
+                        if ferr or fv is None:
+                            parse_errs.append(ferr or f"Invalid regional_manifest.domain_bounds_xy[{ci}].")
+                        else:
+                            coords_f.append(fv)
+                    if len(coords_f) == 4:
+                        bnds_tuple = (coords_f[0], coords_f[1], coords_f[2], coords_f[3])
+            else:
+                dom_section = _safe_dict(manifest, "domain")
+                dl = _safe_dict(dom_section, "delivered_domain_local")
+                if dl and all(k in dl for k in ("xmin", "ymin", "xmax", "ymax")):
+                    dl_vals, _ = _check_extent_dict(dl, "domain.delivered_domain_local")
+                    if dl_vals is not None:
+                        bnds_tuple = (dl_vals["xmin"], dl_vals["ymin"], dl_vals["xmax"], dl_vals["ymax"])
+
+            raw_clr = safe_reg_man.get("perimeter_clearance_m", reg_meta.get("perimeter_clearance_m", 0.0))
+            if raw_clr is None:
+                perim_clr = 0.0
+            else:
+                clr_v, clr_err = _parse_finite_manifest_number(raw_clr, "regional_manifest.perimeter_clearance_m", min_val=0.0)
+                if clr_err or clr_v is None:
+                    parse_errs.append(clr_err or "Invalid regional_manifest.perimeter_clearance_m.")
+                    perim_clr = 0.0
+                else:
+                    perim_clr = clr_v
+
+            if parse_errs:
+                return CheckResult(
+                    check="regional_disjoint_inventory",
+                    category=AssessmentCategory.MODELING_FIDELITY,
+                    status=VerificationStatus.FAIL,
+                    required_for_full=True,
+                    coverage=CoverageInfo(tested=0, total=1, sampling=False),
+                    findings=tuple(parse_errs),
+                )
+            return verify_regional_disjoint_inventory(
                 buildings_path,
                 output_dir / CANONICAL_FILES["buildings_catalog"],
                 ret_stl_path,
@@ -1473,10 +1539,15 @@ def verify_artifact_directory(
                 full_roles_path=output_dir / CANONICAL_FILES["buildings_roles"],
                 retained_roles_path=ret_roles_path,
                 residual_tiles_path=tiles_path,
-                regional_manifest=reg_man_data if reg_man_data else None,
+                regional_manifest=safe_reg_man if safe_reg_man else None,
                 perimeter_clearance_m=perim_clr,
                 domain_bounds_xy=bnds_tuple,
-            ),
+            )
+
+        ri_res, ri_err = _run_checked_stage(
+            "regional_disjoint_inventory",
+            AssessmentCategory.MODELING_FIDELITY,
+            _run_regional_inventory,
         )
         checks.append(ri_err if ri_err is not None else ri_res)
 
