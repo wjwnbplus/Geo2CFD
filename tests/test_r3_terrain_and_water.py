@@ -148,7 +148,7 @@ def test_dsm_guardrail_blocks_explicit_buildings_even_if_named_dtm(tmp_path: pat
     assert contract_dsm.experimental_dsm_override is True
     assert surf_dsm.z.min() == pytest.approx(12.0, abs=1e-4)
 
-    # Valid bare-earth DTM passes cleanly with exact affine round-trip <= 1 mm
+    # Metadata-tagged bare-earth DTM passes cleanly with exact affine round-trip <= 1 mm
     real_dtm = _write_test_geotiff(
         tmp_path / "bare_earth.tif",
         z,
@@ -158,8 +158,15 @@ def test_dsm_guardrail_blocks_explicit_buildings_even_if_named_dtm(tmp_path: pat
         real_dtm, dom, mode=TerrainMode.DTM, resolution_m=30.0
     )
     assert contract_dtm.mode == TerrainMode.DTM
-    assert contract_dtm.suitability == TerrainSuitability.VALIDATED_BARE_EARTH
+    assert contract_dtm.suitability == TerrainSuitability.METADATA_SUPPORTED_DTM
     assert metrics["affine_roundtrip_max_err_m"] <= 1e-6
+
+    # Unclassified plain GeoTIFF must be labeled user_declared_dtm (never overclaimed validated_bare_earth)
+    untagged_dtm = _write_test_geotiff(tmp_path / "plain_dem.tif", z)
+    _, contract_untagged, _ = build_terrain_from_raster(
+        untagged_dtm, dom, mode=TerrainMode.DTM, resolution_m=30.0
+    )
+    assert contract_untagged.suitability == TerrainSuitability.USER_DECLARED_DTM
 
     stl_p = tmp_path / "terrain.stl"
     surf_dtm.write_stl(stl_p)

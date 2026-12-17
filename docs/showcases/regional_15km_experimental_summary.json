@@ -3,9 +3,18 @@
   "recipe": "examples/regional_15km_experimental/project.yaml",
   "groups_built": 26385,
   "groups_quarantined": 35,
-  "total_triangles": 495768,
-  "build_elapsed_s": 47.261,
-  "verify_elapsed_s": 58.7563,
+  "quarantined_total_area_m2": 22831.074,
+  "quarantined_max_height_m": 46.373,
+  "total_triangles": 495694,
+  "quality_metrics": {
+    "bad_quality_union_tris": 3328,
+    "max_ar": 9190.3278,
+    "min_angle_deg": 0.0062,
+    "min_edge_len_m": 0.004167
+  },
+  "build_elapsed_s": 54.088,
+  "verify_elapsed_s": 66.7083,
+  "overall_acceptance": "PASS",
   "assessments": {
     "geometry_validity": "PASS",
     "terrain_suitability": "PASS",
@@ -15,8 +24,8 @@
   },
   "terrain_mode": "flat",
   "terrain_suitability": "flat_idealized",
-  "geometry_changes_count": 1881,
-  "total_elapsed_s": 106.08,
+  "geometry_changes_count": 1895,
+  "total_elapsed_s": 120.86,
   "regional_experimental": {
     "status": "experimental",
     "characterization": "Residual-only morphological roughness with explicit/removed building inventory separation.",
@@ -41,33 +50,42 @@
         337.5
       ],
       "reference": "clockwise from grid north, meteorological wind-from direction",
-      "meridian_convergence_deg": 0.0
+      "meridian_convergence_deg": -1.040625000614205
     },
     "full_groups": 26385,
-    "retained_groups": 7620,
-    "removed_groups": 18765,
-    "full_triangles": 495768,
-    "retained_triangles": 164232,
+    "retained_groups": 7625,
+    "removed_groups": 18760,
+    "full_triangles": 495694,
+    "retained_triangles": 164250,
     "perimeter_clearance_m": 200.0,
     "perimeter_excluded_groups": 720,
-    "removed_area_expected_m2": 3851050.7,
-    "removed_area_conserved_m2": 3851050.7,
-    "removed_volume_expected_m3": 36087075.986,
-    "removed_volume_conserved_m3": 36087075.986,
+    "removed_area_expected_m2": 3876480.775,
+    "removed_area_conserved_m2": 3876480.775,
+    "removed_volume_expected_m3": 36226306.212,
+    "removed_volume_conserved_m3": 36226306.212,
     "tiles_total": 4032,
     "water_tiles": 0,
     "zero_removed_building_z0_violations": 0,
     "independent_disjoint_inventory_status": "PASS",
     "independent_disjoint_inventory_metrics": {
       "full_groups": 26385,
-      "retained_groups": 7620,
-      "removed_groups": 18765,
+      "retained_groups": 7625,
+      "removed_groups": 18760,
       "overlap_groups": 0,
       "missing_groups": 0,
       "extra_groups": 0,
+      "retained_oob_spans": 0,
+      "retained_overlapping_triangles": 0,
+      "retained_uncovered_triangles": 0,
       "retained_byte_mismatches": 0,
       "perimeter_clearance_violations": 0,
       "zero_removed_roughness_violations": 0
     }
+  },
+  "roof_clearance_metrics": {
+    "roof_triangles_total": 85474,
+    "terrain_piercing_roof_triangles": 0,
+    "roof_pierced_area_m2": 0.0,
+    "worst_roof_pierce_m": 0.0
   }
 }

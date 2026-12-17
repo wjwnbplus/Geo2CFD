@@ -59,12 +59,18 @@ def normalize_overture_osm_record_id(sources_raw: Any) -> str | None:
     return None
 
 
-def _reproject_geom_to_local(geom, transformer: pyproj.Transformer, origin_e: float, origin_n: float):
+def _reproject_geom_to_local(
+    geom,
+    transformer: pyproj.Transformer,
+    origin_e: float,
+    origin_n: float,
+    unit_to_m: float = 1.0,
+):
     coords = get_coordinates(geom)
     if len(coords) == 0:
         return geom
     ux, uy = transformer.transform(coords[:, 0], coords[:, 1])
-    return set_coordinates(geom, np.column_stack([ux - origin_e, uy - origin_n]))
+    return set_coordinates(geom, np.column_stack([ux * unit_to_m - origin_e, uy * unit_to_m - origin_n]))
 
 
 def _extract_primary_name(names_val: Any) -> str:
@@ -135,6 +141,7 @@ def load_overture_parquet(
     to_proj = pyproj.Transformer.from_crs("EPSG:4326", local_tf.horizontal_crs, always_xy=True)
     origin_e = float(local_tf.origin_easting_m)
     origin_n = float(local_tf.origin_northing_m)
+    unit_to_m = float(local_tf.horizontal_unit_to_m)
     halo = domain_spec.acquisition_halo_local
     halo_poly = Polygon(
         [(halo.xmin, halo.ymin), (halo.xmax, halo.ymin), (halo.xmax, halo.ymax), (halo.xmin, halo.ymax)]
@@ -169,7 +176,7 @@ def load_overture_parquet(
         if raw_g is None or raw_g.is_empty:
             continue
 
-        g_loc = _reproject_geom_to_local(raw_g, to_proj, origin_e, origin_n)
+        g_loc = _reproject_geom_to_local(raw_g, to_proj, origin_e, origin_n, unit_to_m=unit_to_m)
         if not shp_is_valid(g_loc):
             g_loc = make_valid(g_loc)
         if not g_loc.intersects(halo_poly):
@@ -196,12 +203,14 @@ def load_overture_parquet(
         h_v = heights[i]
         h_exact = None
         p_flag = False
+        p_reason = ""
         if h_v is not None and isinstance(h_v, (int, float, np.number)) and np.isfinite(h_v):
             hf = float(h_v)
             if hf >= height_min_m:
                 h_exact = hf
                 if hf > height_plausibility_max_m:
                     p_flag = True
+                    p_reason = f"exceeds_plausibility_max_m({height_plausibility_max_m})"
 
         fl_v = floors[i]
         lv = (
@@ -213,13 +222,14 @@ def load_overture_parquet(
         h_est = h_exact if h_exact is not None else (lv * fhm.floor_height_m(fcls) if lv is not None else None)
 
         mh_v = min_heights[i]
-        mh = (
+        raw_mh = (
             float(mh_v)
-            if (mh_v is not None and isinstance(mh_v, (int, float, np.number)) and np.isfinite(mh_v) and float(mh_v) >= 1.5)
+            if (mh_v is not None and isinstance(mh_v, (int, float, np.number)) and np.isfinite(mh_v) and float(mh_v) > 0.0)
             else 0.0
         )
-        if mh == 0.0 and min_floors[i] is not None and isinstance(min_floors[i], (int, float, np.number)) and np.isfinite(min_floors[i]) and float(min_floors[i]) >= 1.0:
-            mh = float(min_floors[i]) * fhm.floor_height_m(fcls)
+        if raw_mh == 0.0 and min_floors[i] is not None and isinstance(min_floors[i], (int, float, np.number)) and np.isfinite(min_floors[i]) and float(min_floors[i]) >= 1.0:
+            raw_mh = float(min_floors[i]) * fhm.floor_height_m(fcls)
+        mh = raw_mh if raw_mh >= 1.5 else 0.0
         if mh > 0.0 and h_est is not None and (h_est - mh) < 1.5:
             mh = 0.0
 
@@ -245,13 +255,17 @@ def load_overture_parquet(
                 h_raw="" if h_v is None else str(h_v),
                 h_unit="m" if h_exact is not None else None,
                 h_parse_status="valid" if h_exact is not None else "empty",
+                height_origin_source=source_name if h_exact is not None else None,
                 levels=lv,
                 min_height_m=mh,
+                raw_min_height_m=raw_mh,
+                min_height_raw="" if mh_v is None else str(mh_v),
                 underground_state=ug_state,
                 underground_reason=ug_reason,
                 source_lineage=lineage,
                 is_osm_derived=is_osm_src,
                 plausibility_flagged=p_flag,
+                plausibility_reason=p_reason,
             )
             if ug_state == UndergroundState.UNDERGROUND_TOMBSTONE:
                 res.tombstones.append(rec)

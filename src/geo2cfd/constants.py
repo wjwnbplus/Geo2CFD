@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import numpy as np
 
-PACKAGE_VERSION = "0.1.0"
-MANIFEST_SCHEMA_VERSION = "0.1.0"
-REPORT_SCHEMA_VERSION = "0.1.0"
+PACKAGE_VERSION = "0.1.1"
+MANIFEST_SCHEMA_VERSION = "0.1.1"
+REPORT_SCHEMA_VERSION = "0.1.1"
 
 # Canonical geometry contract in v0.1.0
 GEOMETRY_CONTRACT_EMBEDDED_SOLIDS = "embedded_solids"

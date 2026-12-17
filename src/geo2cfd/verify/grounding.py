@@ -38,9 +38,11 @@ def verify_building_grounding(
     min_acceptable_embed_m: float = DEFAULT_MIN_ACCEPTABLE_EMBED_M,
     check_name: str = "buildings_grounding_exact_overlay",
     uncovered_area_tol_m2: float = 1e-4,
+    roof_pierce_tol_m: float = 0.05,
+    allow_dsm_roof_overlap: bool = False,
     sample_limit: int | None = None,
 ) -> CheckResult:
-    """Verify exact grounding and soffit clearance of every downward-facing building triangle."""
+    """Verify exact grounding, soffit clearance, and roof clearance against delivered terrain triangles."""
     n_tris = stl.n_triangles
     if n_tris == 0:
         return CheckResult(
@@ -126,9 +128,45 @@ def verify_building_grounding(
             if pierce_amt > worst_pierce_m:
                 worst_pierce_m = pierce_amt
 
+    # Also verify upward roof triangles for terrain peak penetration (Astra P1-1!)
+    up_indices = np.nonzero(unit_z > 0.95)[0]
+    total_roof = int(len(up_indices))
+    if sample_limit is not None and total_roof > sample_limit:
+        rng_r = np.random.default_rng(43)
+        roof_test_indices = np.sort(rng_r.choice(up_indices, size=sample_limit, replace=False))
+        sampling = True
+    else:
+        roof_test_indices = up_indices
+
+    n_roof_piercing = 0
+    n_roof_oob = 0
+    roof_pierced_area_m2 = 0.0
+    worst_roof_pierce_m = 0.0
+    min_roof_clear_m = float("inf")
+
+    for idx_i in roof_test_indices:
+        idx = int(idx_i)
+        tri = verts[idx]
+        t_min_r, t_max_r, uncovered_r = terrain_mesh.triangle_z_extrema(tri[:, :2])
+        if uncovered_r > uncovered_area_tol_m2 or not np.isfinite(t_min_r) or not np.isfinite(t_max_r):
+            n_roof_oob += 1
+            continue
+        z_min_r = float(tri[:, 2].min())
+        clr_r = z_min_r - t_max_r
+        if clr_r < min_roof_clear_m:
+            min_roof_clear_m = clr_r
+        pierce_r = t_max_r - z_min_r
+        if pierce_r > roof_pierce_tol_m:
+            n_roof_piercing += 1
+            roof_pierced_area_m2 += 0.5 * float(area2[idx])
+            if pierce_r > worst_roof_pierce_m:
+                worst_roof_pierce_m = pierce_r
+
     findings: list[str] = []
     if n_oob > 0:
         findings.append(f"{n_oob} downward building triangles extend outside the delivered terrain extent.")
+    if n_roof_oob > 0:
+        findings.append(f"{n_roof_oob} upward roof triangles extend outside the delivered terrain extent.")
     if n_floating > 0:
         findings.append(
             f"{n_floating} grounded bottom triangles have measured embedding < {min_acceptable_embed_m} m "
@@ -144,13 +182,24 @@ def verify_building_grounding(
             f"{n_role_mismatch} downward triangles have role sidecar inconsistent with "
             f"grounded vs elevated soffit position relative to terrain."
         )
+    if n_roof_piercing > 0:
+        findings.append(
+            f"{n_roof_piercing} roof triangles ({roof_pierced_area_m2:.2f} m^2) are pierced by terrain "
+            f"(worst terrain-above-roof pierce: {worst_roof_pierce_m:.3f} m"
+            f"{'; tolerated only under explicit DSM override' if allow_dsm_roof_overlap else ''})."
+        )
 
-    passed = (n_oob == 0) and (n_floating == 0) and (n_piercing == 0) and (n_role_mismatch == 0)
+    roof_ok = (n_roof_oob == 0) and (allow_dsm_roof_overlap or n_roof_piercing == 0)
+    passed = (n_oob == 0) and (n_floating == 0) and (n_piercing == 0) and (n_role_mismatch == 0) and roof_ok
     return CheckResult(
         check=check_name,
         category=AssessmentCategory.GEOMETRY_VALIDITY,
         status=VerificationStatus.PASS if passed else VerificationStatus.FAIL,
-        coverage=CoverageInfo(tested=int(len(test_indices)), total=total_down, sampling=sampling),
+        coverage=CoverageInfo(
+            tested=int(len(test_indices) + len(roof_test_indices)),
+            total=total_down + total_roof,
+            sampling=sampling,
+        ),
         metrics={
             "downward_triangles_total": total_down,
             "grounded_bottom_triangles": n_grounded,
@@ -159,6 +208,12 @@ def verify_building_grounding(
             "terrain_piercing_bottom_triangles": n_piercing,
             "out_of_terrain_bottom_triangles": n_oob,
             "role_position_mismatches": n_role_mismatch,
+            "roof_triangles_total": total_roof,
+            "terrain_piercing_roof_triangles": n_roof_piercing,
+            "out_of_terrain_roof_triangles": n_roof_oob,
+            "roof_pierced_area_m2": round(roof_pierced_area_m2, 3),
+            "worst_roof_pierce_m": round(worst_roof_pierce_m, 5) if n_roof_piercing > 0 else 0.0,
+            "min_roof_clearance_above_terrain_m": None if min_roof_clear_m == float("inf") else round(min_roof_clear_m, 5),
             "requested_embedding_depth_m": float(requested_embed_m),
             "min_acceptable_embedding_depth_m": float(min_acceptable_embed_m),
             "measured_min_embed_m": None if min_embed_m == float("inf") else round(min_embed_m, 5),
@@ -168,6 +223,8 @@ def verify_building_grounding(
         tolerances={
             "min_acceptable_embed_m": min_acceptable_embed_m,
             "uncovered_area_tol_m2": uncovered_area_tol_m2,
+            "roof_pierce_tol_m": roof_pierce_tol_m,
+            "allow_dsm_roof_overlap": allow_dsm_roof_overlap,
         },
         findings=tuple(findings),
     )

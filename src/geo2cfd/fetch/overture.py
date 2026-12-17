@@ -95,6 +95,7 @@ class _HTTPRangeFile(io.RawIOBase):
         return self._pos
 
     def _fetch_range(self, start: int, end_inclusive: int) -> bytes:
+        exp_len = end_inclusive - start + 1
         last_exc: Exception | None = None
         for attempt in range(4):
             try:
@@ -104,7 +105,31 @@ class _HTTPRangeFile(io.RawIOBase):
                     timeout=self._timeout_s,
                 )
                 r.raise_for_status()
+                if r.status_code != 206:
+                    raise IOError(
+                        f"HTTP Range protocol violation for {self.url}: requested bytes={start}-{end_inclusive}, "
+                        f"expected HTTP 206 Partial Content but got HTTP {r.status_code}."
+                    )
+                cr = str(r.headers.get("Content-Range") or "").strip()
+                m_cr = re.match(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", cr, flags=re.IGNORECASE)
+                if not m_cr:
+                    raise IOError(
+                        f"HTTP 206 response for {self.url} missing valid Content-Range header (got {cr!r})."
+                    )
+                r_start, r_end = int(m_cr.group(1)), int(m_cr.group(2))
+                r_tot_str = m_cr.group(3)
+                expected_end = min(end_inclusive, int(r_tot_str) - 1) if r_tot_str != "*" else end_inclusive
+                if r_start != start or r_end != expected_end:
+                    raise IOError(
+                        f"HTTP Content-Range mismatch for {self.url}: requested {start}-{end_inclusive}, "
+                        f"received {r_start}-{r_end}/{r_tot_str}."
+                    )
                 data = r.content
+                if len(data) != (r_end - r_start + 1) or len(data) > exp_len:
+                    raise IOError(
+                        f"HTTP Range body length mismatch for {self.url}: expected {r_end - r_start + 1} bytes, "
+                        f"received {len(data)} bytes."
+                    )
                 self.bytes_transferred += len(data)
                 self.range_requests += 1
                 return data

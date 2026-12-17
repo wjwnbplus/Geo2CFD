@@ -22,7 +22,125 @@ from geo2cfd.contracts.audit import (
     CoverageInfo,
     VerificationStatus,
 )
+from geo2cfd.verify.stl import BinarySTLData
 from geo2cfd.verify.terrain import DeliveredTerrainMesh
+
+
+def _point_to_triangle_dist_sq(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
+    """Exact squared Euclidean distance from 3D point ``p`` to triangle ``(a, b, c)`` (Ericson §5.1.5)."""
+    ab = b - a
+    ac = c - a
+    ap = p - a
+    d1 = float(np.dot(ab, ap))
+    d2 = float(np.dot(ac, ap))
+    if d1 <= 0.0 and d2 <= 0.0:
+        return float(np.dot(ap, ap))
+    bp = p - b
+    d3 = float(np.dot(ab, bp))
+    d4 = float(np.dot(ac, bp))
+    if d3 >= 0.0 and d4 <= d3:
+        return float(np.dot(bp, bp))
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+        v = d1 / (d1 - d3)
+        q = a + v * ab
+        diff = p - q
+        return float(np.dot(diff, diff))
+    cp = p - c
+    d5 = float(np.dot(ab, cp))
+    d6 = float(np.dot(ac, cp))
+    if d6 >= 0.0 and d5 <= d6:
+        return float(np.dot(cp, cp))
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+        w = d2 / (d2 - d6)
+        q = a + w * ac
+        diff = p - q
+        return float(np.dot(diff, diff))
+    va = d3 * d6 - d5 * d4
+    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
+        w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        q = b + w * (c - b)
+        diff = p - q
+        return float(np.dot(diff, diff))
+    denom = 1.0 / (va + vb + vc)
+    v = vb * denom
+    w = vc * denom
+    q = a + ab * v + ac * w
+    diff = p - q
+    return float(np.dot(diff, diff))
+
+
+def _count_detached_feature_vertices(
+    v_arr: np.ndarray,
+    buildings_stl: BinarySTLData,
+    tol_m: float = 0.02,
+) -> int:
+    """Count OBJ feature vertices that do NOT lie within ``tol_m`` of delivered ``buildings.stl``."""
+    if len(v_arr) == 0 or buildings_stl.n_triangles == 0:
+        return len(v_arr)
+
+    b_verts = np.asarray(buildings_stl.records["vertices"], dtype=np.float64)  # (N_t, 3, 3)
+    flat_v = b_verts.reshape(-1, 3)
+
+    # Fast path: exact quantized XY pole lookup (covers >99% of roof/vertical-edge clipped vertices)
+    xy_zbounds: dict[tuple[int, int], list[float]] = {}
+    qxs = np.round(flat_v[:, 0] * 64.0).astype(np.int64)
+    qys = np.round(flat_v[:, 1] * 64.0).astype(np.int64)
+    zs = flat_v[:, 2]
+    for qx, qy, z in zip(qxs.tolist(), qys.tolist(), zs.tolist()):
+        k = (qx, qy)
+        prev = xy_zbounds.get(k)
+        if prev is None:
+            xy_zbounds[k] = [z, z]
+        else:
+            if z < prev[0]:
+                prev[0] = z
+            if z > prev[1]:
+                prev[1] = z
+
+    unmatched_idx: list[int] = []
+    for idx in range(len(v_arr)):
+        vx, vy, vz = float(v_arr[idx, 0]), float(v_arr[idx, 1]), float(v_arr[idx, 2])
+        if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)):
+            continue
+        k = (int(round(vx * 64.0)), int(round(vy * 64.0)))
+        zb = xy_zbounds.get(k)
+        if zb is not None and (zb[0] - tol_m) <= vz <= (zb[1] + tol_m):
+            continue
+        unmatched_idx.append(idx)
+
+    if not unmatched_idx:
+        return 0
+
+    # Exact fallback via STRtree over building triangle 2D AABBs + exact 3D point-to-triangle distance
+    from shapely import box as shp_box
+    from shapely.strtree import STRtree
+
+    t_xmin = b_verts[:, :, 0].min(axis=1)
+    t_xmax = b_verts[:, :, 0].max(axis=1)
+    t_ymin = b_verts[:, :, 1].min(axis=1)
+    t_ymax = b_verts[:, :, 1].max(axis=1)
+    t_zmin = b_verts[:, :, 2].min(axis=1)
+    t_zmax = b_verts[:, :, 2].max(axis=1)
+    tree = STRtree(shp_box(t_xmin - tol_m, t_ymin - tol_m, t_xmax + tol_m, t_ymax + tol_m))
+    tol_sq = tol_m * tol_m
+
+    detached = 0
+    for idx in unmatched_idx:
+        p = v_arr[idx]
+        cands = tree.query(shp_box(p[0], p[1], p[0], p[1]), predicate="intersects")
+        hit = False
+        for tid_i in cands:
+            tid = int(tid_i)
+            if p[2] < t_zmin[tid] - tol_m or p[2] > t_zmax[tid] + tol_m:
+                continue
+            if _point_to_triangle_dist_sq(p, b_verts[tid, 0], b_verts[tid, 1], b_verts[tid, 2]) <= tol_sq:
+                hit = True
+                break
+        if not hit:
+            detached += 1
+    return detached
 
 
 def _clip_segment_to_triangle_2d(
@@ -245,9 +363,12 @@ def verify_above_ground_features(
     obj_path: pathlib.Path,
     terrain_mesh: DeliveredTerrainMesh,
     *,
+    buildings_stl: BinarySTLData | None = None,
+    expected_segments: int | None = None,
     clearance_tol_m: float = DEFAULT_FEATURE_CLEARANCE_TOL_M,
     min_segment_len_m: float = 0.0,
     perimeter_bounds_xy: tuple[float, float, float, float] | None = None,
+    building_attach_tol_m: float = 0.02,
     check_name: str = "above_ground_features_exact",
 ) -> CheckResult:
     """Independently verify OBJ feature edges lie strictly above the delivered terrain."""
@@ -318,6 +439,12 @@ def verify_above_ground_features(
                 n_underground_segs += 1
                 underground_len += seg_ug_len
 
+    n_detached_verts = 0
+    if buildings_stl is not None and n_verts > 0:
+        n_detached_verts = _count_detached_feature_vertices(v_arr, buildings_stl, tol_m=building_attach_tol_m)
+
+    seg_count_mismatch = (expected_segments is not None) and (n_segs != int(expected_segments))
+
     findings: list[str] = []
     if n_parse_errors > 0:
         findings.append(f"OBJ parser encountered {n_parse_errors} malformed records.")
@@ -325,6 +452,14 @@ def verify_above_ground_features(
         findings.append(f"Feature OBJ contains {n_nan} NaN/Inf vertices.")
     if n_invalid_indices > 0:
         findings.append(f"Feature OBJ contains {n_invalid_indices} out-of-range vertex indices.")
+    if seg_count_mismatch:
+        findings.append(
+            f"Feature OBJ segment count ({n_segs}) disagrees with manifest declared count ({expected_segments})."
+        )
+    if n_detached_verts > 0:
+        findings.append(
+            f"{n_detached_verts} feature OBJ vertices are detached from delivered buildings.stl (> {building_attach_tol_m} m)."
+        )
     if n_oob_segs > 0:
         findings.append(f"{n_oob_segs} feature segments extend outside the delivered terrain ({uncovered_len:.4f} m).")
     if n_underground_segs > 0 or underground_len > 1e-6 or (np.isfinite(min_clearance) and min_clearance < -abs(clearance_tol_m)):
@@ -341,6 +476,8 @@ def verify_above_ground_features(
         n_parse_errors == 0
         and n_nan == 0
         and n_invalid_indices == 0
+        and not seg_count_mismatch
+        and n_detached_verts == 0
         and n_oob_segs == 0
         and n_underground_segs == 0
         and underground_len <= 1e-6
@@ -357,6 +494,8 @@ def verify_above_ground_features(
         metrics={
             "vertices": n_verts,
             "segments": n_segs,
+            "expected_segments": expected_segments,
+            "detached_from_buildings_vertices": n_detached_verts,
             "total_length_m": round(total_len, 4),
             "underground_length_m": round(underground_len, 6),
             "underground_segments": n_underground_segs,
@@ -370,6 +509,7 @@ def verify_above_ground_features(
         tolerances={
             "clearance_tol_m": clearance_tol_m,
             "min_segment_len_m": min_segment_len_m,
+            "building_attach_tol_m": building_attach_tol_m,
         },
         findings=tuple(findings),
     )

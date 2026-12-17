@@ -37,8 +37,12 @@ jobs:
       - name: Run full synthetic adversarial test suite
         run: pytest -v
 
-      - name: Verify CLI entrypoint
-        run: geo2cfd --version
+      - name: Verify CLI entrypoint & offline MIT quickstart end-to-end
+        run: |
+          geo2cfd --version
+          geo2cfd build examples/synthetic_quickstart/project.yaml --offline
+          geo2cfd verify examples/synthetic_quickstart/output --full --check-trimesh
+          geo2cfd verify examples/synthetic_quickstart/output --profile strict-quality
 
   live-provider-probe:
     name: Live Provider Availability (Non-blocking)

@@ -55,9 +55,10 @@ def make_exact_affine_grid(
     if local_transform is not None:
         from rasterio.transform import from_origin
 
-        world_x_left = local_transform.origin_easting_m + float(x_local[0]) - 0.5 * dx
-        world_y_top = local_transform.origin_northing_m + float(y_local[-1]) + 0.5 * dy
-        tf = from_origin(world_x_left, world_y_top, dx, dy)
+        s = float(local_transform.horizontal_unit_to_m)
+        world_x_left = (local_transform.origin_easting_m + float(x_local[0]) - 0.5 * dx) / s
+        world_y_top = (local_transform.origin_northing_m + float(y_local[-1]) + 0.5 * dy) / s
+        tf = from_origin(world_x_left, world_y_top, dx / s, dy / s)
     return nx, ny, dx, dy, x_local, y_local, tf
 
 
@@ -305,6 +306,60 @@ class TerrainSurface:
             ts.extend(diag_ts)
         return ts
 
+    def _exact_area_weighted_mean_z(self, poly: Polygon) -> float:
+        """Exact analytical integral ``(1/Area) * int_poly z(x, y) dA`` over piecewise-linear terrain triangles."""
+        minx, miny, maxx, maxy = poly.bounds
+        ci0 = max(0, min(self.nx - 2, int(np.searchsorted(self.x, minx, side="right")) - 1))
+        ci1 = max(ci0, min(self.nx - 2, int(np.searchsorted(self.x, maxx, side="left"))))
+        cj0 = max(0, min(self.ny - 2, int(np.searchsorted(self.y, miny, side="right")) - 1))
+        cj1 = max(cj0, min(self.ny - 2, int(np.searchsorted(self.y, maxy, side="left"))))
+
+        sum_za = 0.0
+        sum_a = 0.0
+        for cj in range(cj0, cj1 + 1):
+            y0, y1 = float(self.y[cj]), float(self.y[cj + 1])
+            dy = y1 - y0
+            if y1 < miny - 1e-12 or y0 > maxy + 1e-12:
+                continue
+            for ci in range(ci0, ci1 + 1):
+                x0, x1 = float(self.x[ci]), float(self.x[ci + 1])
+                dx = x1 - x0
+                if x1 < minx - 1e-12 or x0 > maxx + 1e-12:
+                    continue
+                z00 = float(self.z[cj, ci])
+                z10 = float(self.z[cj, ci + 1])
+                z11 = float(self.z[cj + 1, ci + 1])
+                z01 = float(self.z[cj + 1, ci])
+
+                # Lower-right triangle (p00, p10, p11): z = z00 + u*(z10-z00) + v*(z11-z10)
+                t1 = Polygon([(x0, y0), (x1, y0), (x1, y1)])
+                inter1 = poly.intersection(t1)
+                if not inter1.is_empty:
+                    ia1 = float(inter1.area)
+                    if ia1 > 1e-12:
+                        c1 = inter1.centroid
+                        u1 = (float(c1.x) - x0) / dx
+                        v1 = (float(c1.y) - y0) / dy
+                        sum_za += ia1 * (z00 + u1 * (z10 - z00) + v1 * (z11 - z10))
+                        sum_a += ia1
+
+                # Upper-left triangle (p00, p11, p01): z = z00 + u*(z11-z01) + v*(z01-z00)
+                t2 = Polygon([(x0, y0), (x1, y1), (x0, y1)])
+                inter2 = poly.intersection(t2)
+                if not inter2.is_empty:
+                    ia2 = float(inter2.area)
+                    if ia2 > 1e-12:
+                        c2 = inter2.centroid
+                        u2 = (float(c2.x) - x0) / dx
+                        v2 = (float(c2.y) - y0) / dy
+                        sum_za += ia2 * (z00 + u2 * (z11 - z01) + v2 * (z01 - z00))
+                        sum_a += ia2
+
+        if sum_a <= 1e-12:
+            rp = poly.representative_point()
+            return float(self.eval_points(np.array([rp.x]), np.array([rp.y]), eps_bounds=1e-3)[0])
+        return float(sum_za / sum_a)
+
     def polygon_z_extrema(
         self,
         poly: Polygon,
@@ -384,7 +439,7 @@ class TerrainSurface:
             else:
                 t_ref = float(self.eval_points(np.array([rp.x]), np.array([rp.y]), eps_bounds=1e-3)[0])
         elif ground_reference_method == GroundReferenceMethod.AREA_WEIGHTED_MEAN:
-            t_ref = float(np.mean(z_all))
+            t_ref = self._exact_area_weighted_mean_z(poly)
         elif ground_reference_method == GroundReferenceMethod.CONSTANT:
             t_ref = float(constant_reference_m) if constant_reference_m is not None else float(self.z[0, 0])
         else:

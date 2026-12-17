@@ -30,6 +30,7 @@ class DeduplicationResult:
     kept_buildings: list[NormalizedBuildingRecord] = field(default_factory=list)
     kept_parts: list[NormalizedBuildingRecord] = field(default_factory=list)
     suppressed_by_tombstone: list[dict[str, Any]] = field(default_factory=list)
+    rejected_height_enrichments: list[dict[str, Any]] = field(default_factory=list)
     stats: dict[str, int] = field(default_factory=dict)
 
 
@@ -124,14 +125,30 @@ def deduplicate_sources_with_tombstones(
     pri_by_key = {b.osm_key: i for i, b in enumerate(pri_b) if b.osm_key}
 
     def _safe_enrich_primary(pb: NormalizedBuildingRecord, sb: NormalizedBuildingRecord) -> None:
-        # Transfer missing attributes from matched secondary record ONLY when primary lacks them
-        # and secondary is NOT strictly lower-trust overriding an existing primary measurement.
+        # Transfer missing attributes from matched secondary record ONLY when primary lacks them,
+        # NEVER promoting an anomaly-flagged low-trust height and ALWAYS preserving height_origin_source (P1-5).
         if pb.h_exact_m is None and sb.h_exact_m is not None:
-            pb.h_exact_m = sb.h_exact_m
-            pb.h_raw = sb.h_raw
-            pb.h_unit = sb.h_unit
-            pb.h_parse_status = sb.h_parse_status
-            pb.tags["height_enriched_from"] = sb.src_id
+            sb_origin = sb.height_origin_source or sb.source
+            if sb.plausibility_flagged:
+                res.rejected_height_enrichments.append(
+                    {
+                        "primary_src_id": pb.src_id,
+                        "secondary_src_id": sb.src_id,
+                        "secondary_source": sb_origin,
+                        "rejected_height_m": float(sb.h_exact_m),
+                        "reason": sb.plausibility_reason or "secondary_height_plausibility_flagged",
+                    }
+                )
+            else:
+                pb.h_exact_m = sb.h_exact_m
+                pb.h_raw = sb.h_raw
+                pb.h_unit = sb.h_unit
+                pb.h_parse_status = sb.h_parse_status
+                pb.height_origin_source = sb_origin
+                pb.plausibility_flagged = sb.plausibility_flagged
+                pb.plausibility_reason = sb.plausibility_reason
+                pb.tags["height_enriched_from"] = sb.src_id
+                pb.tags["height_enriched_source"] = sb_origin
         if pb.levels is None and sb.levels is not None:
             pb.levels = sb.levels
         if pb.func_cls == "unknown" and sb.func_cls != "unknown":
@@ -256,6 +273,7 @@ def deduplicate_sources_with_tombstones(
     res.kept_parts = all_parts
     res.stats = {
         "tombstone_suppressed_count": len(res.suppressed_by_tombstone),
+        "rejected_height_enrichment_anomalies": len(res.rejected_height_enrichments),
         "secondary_id_dedup": n_id_dedup,
         "secondary_iou_dedup": n_iou_dedup,
         "secondary_1n_n1_agg_dedup": n_agg_dedup,

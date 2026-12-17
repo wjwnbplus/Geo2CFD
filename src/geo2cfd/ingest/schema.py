@@ -29,14 +29,17 @@ class NormalizedBuildingRecord:
     h_raw: str = ""
     h_unit: str | None = None
     h_parse_status: str = "empty"
+    height_origin_source: str | None = None
     levels: float | None = None
     min_height_m: float = 0.0
+    raw_min_height_m: float = 0.0
     min_height_raw: str = ""
     underground_state: UndergroundState = UndergroundState.ABOVE_GROUND
     underground_reason: str = "default_keep"
     source_lineage: list[dict[str, Any]] = field(default_factory=list)
     is_osm_derived: bool = False
     plausibility_flagged: bool = False
+    plausibility_reason: str = ""
     tags: dict[str, Any] = field(default_factory=dict)
 
 

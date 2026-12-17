@@ -1,5 +1,5 @@
 {
-  "schema_version": "0.1.0",
+  "schema_version": "0.1.1",
   "environment": {
     "platform": "Windows-11-10.0.26300-SP0",
     "python": "3.12.7",
@@ -13,19 +13,20 @@
     {
       "name": "futian_cbd_public",
       "profile": "urban_explicit",
-      "groups_built": 46,
+      "groups_built": 47,
       "groups_quarantined": 1,
-      "total_triangles": 6464,
+      "total_triangles": 6524,
       "build": {
-        "elapsed_s": 0.495,
-        "groups_per_s": 93.0,
-        "triangles_per_s": 13064.8,
-        "peak_rss_MiB": 129.8
+        "elapsed_s": 0.559,
+        "groups_per_s": 84.0,
+        "triangles_per_s": 11664.2,
+        "peak_rss_MiB": 130.8
       },
       "verify_full": {
-        "elapsed_s": 1.047,
-        "triangles_per_s": 6176.3,
-        "peak_rss_MiB": 156.0,
+        "elapsed_s": 1.274,
+        "triangles_per_s": 5121.7,
+        "peak_rss_MiB": 156.1,
+        "overall_acceptance": "PASS",
         "geometry_validity": "PASS",
         "terrain_suitability": "PASS"
       }
@@ -37,15 +38,16 @@
       "groups_quarantined": 2,
       "total_triangles": 34448,
       "build": {
-        "elapsed_s": 4.466,
-        "groups_per_s": 17.7,
-        "triangles_per_s": 7713.7,
-        "peak_rss_MiB": 161.5
+        "elapsed_s": 4.959,
+        "groups_per_s": 15.9,
+        "triangles_per_s": 6945.9,
+        "peak_rss_MiB": 163.3
       },
       "verify_full": {
-        "elapsed_s": 2.821,
-        "triangles_per_s": 12211.5,
-        "peak_rss_MiB": 278.1,
+        "elapsed_s": 3.09,
+        "triangles_per_s": 11148.7,
+        "peak_rss_MiB": 279.0,
+        "overall_acceptance": "PASS",
         "geometry_validity": "PASS",
         "terrain_suitability": "PASS"
       }
@@ -57,15 +59,16 @@
       "groups_quarantined": 0,
       "total_triangles": 38544,
       "build": {
-        "elapsed_s": 2.665,
-        "groups_per_s": 76.2,
-        "triangles_per_s": 14464.1,
-        "peak_rss_MiB": 349.8
+        "elapsed_s": 2.811,
+        "groups_per_s": 72.2,
+        "triangles_per_s": 13712.7,
+        "peak_rss_MiB": 350.2
       },
       "verify_full": {
-        "elapsed_s": 3.364,
-        "triangles_per_s": 11459.4,
-        "peak_rss_MiB": 369.2,
+        "elapsed_s": 3.944,
+        "triangles_per_s": 9772.5,
+        "peak_rss_MiB": 370.6,
+        "overall_acceptance": "PASS",
         "geometry_validity": "PASS",
         "terrain_suitability": "INCONCLUSIVE"
       }
@@ -75,17 +78,18 @@
       "profile": "regional",
       "groups_built": 26385,
       "groups_quarantined": 35,
-      "total_triangles": 495768,
+      "total_triangles": 495694,
       "build": {
-        "elapsed_s": 47.09,
-        "groups_per_s": 560.3,
-        "triangles_per_s": 10528.0,
-        "peak_rss_MiB": 727.0
+        "elapsed_s": 52.878,
+        "groups_per_s": 499.0,
+        "triangles_per_s": 9374.2,
+        "peak_rss_MiB": 735.5
       },
       "verify_full": {
-        "elapsed_s": 58.667,
-        "triangles_per_s": 8450.6,
-        "peak_rss_MiB": 1455.8,
+        "elapsed_s": 65.336,
+        "triangles_per_s": 7586.8,
+        "peak_rss_MiB": 1456.1,
+        "overall_acceptance": "PASS",
         "geometry_validity": "PASS",
         "terrain_suitability": "PASS"
       }

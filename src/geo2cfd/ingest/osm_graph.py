@@ -123,6 +123,7 @@ def _rings_to_projected_polygons(
     origin_e: float,
     origin_n: float,
     min_area_m2: float,
+    unit_to_m: float = 1.0,
 ) -> list[Polygon]:
     """Project stitched lon/lat rings to local metric coords and assign holes to containing shells."""
     def _proj_ring(ring_ll: list[tuple[float, float]]) -> Polygon | None:
@@ -130,7 +131,7 @@ def _rings_to_projected_polygons(
         if len(arr) < 4:
             return None
         e, n = transformer.transform(arr[:, 0], arr[:, 1])
-        xy = np.column_stack([e - origin_e, n - origin_n])
+        xy = np.column_stack([e * unit_to_m - origin_e, n * unit_to_m - origin_n])
         if not np.allclose(xy[0], xy[-1], rtol=0.0, atol=1e-9):
             return None
         try:
@@ -239,6 +240,7 @@ def parse_osm_object_graph(
     to_proj = pyproj.Transformer.from_crs("EPSG:4326", local_tf.horizontal_crs, always_xy=True)
     origin_e = float(local_tf.origin_easting_m)
     origin_n = float(local_tf.origin_northing_m)
+    unit_to_m = float(local_tf.horizontal_unit_to_m)
 
     by_key = _merge_element_snapshots(elements)
 
@@ -304,7 +306,13 @@ def parse_osm_object_graph(
                 geom_cache[key] = []
                 return []
             polys = _rings_to_projected_polygons(
-                [[pt for _, pt in ch]], [], to_proj, origin_e, origin_n, min_area_m2=min_part_area_m2
+                [[pt for _, pt in ch]],
+                [],
+                to_proj,
+                origin_e,
+                origin_n,
+                min_area_m2=min_part_area_m2,
+                unit_to_m=unit_to_m,
             )
             geom_cache[key] = polys
             return [p for p in polys if p.area >= min_area]
@@ -326,7 +334,13 @@ def parse_osm_object_graph(
             outer_rings = _stitch_open_chains_into_rings(outer_chains)
             inner_rings = _stitch_open_chains_into_rings(inner_chains)
             polys = _rings_to_projected_polygons(
-                outer_rings, inner_rings, to_proj, origin_e, origin_n, min_area_m2=min_part_area_m2
+                outer_rings,
+                inner_rings,
+                to_proj,
+                origin_e,
+                origin_n,
+                min_area_m2=min_part_area_m2,
+                unit_to_m=unit_to_m,
             )
             geom_cache[key] = polys
             return [p for p in polys if p.area >= min_area]
@@ -336,7 +350,7 @@ def parse_osm_object_graph(
     # 4. Inspect `type=building` relations to build explicit parent-part & outline graph!
     part_parent_by_member: dict[tuple[str, int], str] = {}
     part_role_by_member: dict[tuple[str, int], str] = {}
-    outline_has_explicit_parts: set[tuple[str, int]] = set()
+    outline_parent_id_by_member: dict[tuple[str, int], str] = {}
     relation_tags_by_member: dict[tuple[str, int], dict[str, Any]] = {}
     n_building_rels = 0
     n_multipolygon_rels = 0
@@ -379,7 +393,7 @@ def parse_osm_object_graph(
         )
         if rel_parts:
             for ok in rel_outlines:
-                outline_has_explicit_parts.add(ok)
+                outline_parent_id_by_member[ok] = parent_id
             for pk in rel_parts:
                 part_parent_by_member[pk] = parent_id
 
@@ -393,6 +407,8 @@ def parse_osm_object_graph(
     ambiguous_heights = 0
     plausibility_flagged = 0
     outlines_superseded_by_rel_parts = 0
+    incomplete_rel_fallbacks = 0
+    deferred_outlines: list[tuple[tuple[str, int], str, list[NormalizedBuildingRecord]]] = []
 
     for (etype, eid), el in sorted(by_key.items()):
         if etype == "node":
@@ -438,12 +454,6 @@ def parse_osm_object_graph(
         else:
             is_part = False
 
-        # Policy for outlines that have explicit `type=building` relation parts
-        if (not is_part) and ((etype, eid) in outline_has_explicit_parts):
-            if uncovered_outline_policy == "exclude_when_parts_present":
-                outlines_superseded_by_rel_parts += 1
-                continue
-
         min_a = min_part_area_m2 if is_part else min_bldg_area_m2
         polys = _reconstruct_polygons(etype, eid, min_area=min_a)
         if not polys:
@@ -457,12 +467,14 @@ def parse_osm_object_graph(
             ambiguous_heights += 1
         h_exact = h_q.value
         p_flag = False
+        p_reason = ""
         if h_exact is not None:
             if h_exact < height_min_m:
                 h_exact = None
             elif h_exact > height_plausibility_max_m:
                 # Preserve credible measured heights with explicit review flag (Astra §3.3!)
                 p_flag = True
+                p_reason = f"exceeds_plausibility_max_m({height_plausibility_max_m})"
                 plausibility_flagged += 1
 
         lv_q = parse_numeric_scalar(tags.get("building:levels"))
@@ -470,11 +482,12 @@ def parse_osm_object_graph(
         func_cls = classify_function(tags.get("building"), tags.get("building:part"))
 
         mh_q = parse_height_m(tags.get("min_height"))
-        mh = mh_q.value if (mh_q.value is not None and mh_q.value >= 1.5) else 0.0
-        if mh == 0.0:
+        raw_mh = float(mh_q.value) if (mh_q.value is not None and mh_q.value > 0.0) else 0.0
+        if raw_mh == 0.0:
             min_lv_q = parse_numeric_scalar(tags.get("building:min_level"))
             if min_lv_q.value is not None and min_lv_q.value >= 1.0:
-                mh = float(min_lv_q.value) * fhm.floor_height_m(func_cls)
+                raw_mh = float(min_lv_q.value) * fhm.floor_height_m(func_cls)
+        mh = raw_mh if raw_mh >= 1.5 else 0.0
 
         # Guard: min_height must be strictly below top height (when top height is known)
         h_ref_est = h_exact if h_exact is not None else (
@@ -489,6 +502,7 @@ def parse_osm_object_graph(
         ver = int(el["version"]) if el.get("version") is not None else None
         name = str(tags.get("name") or tags.get("name:en") or "").strip()
 
+        recs_for_el: list[NormalizedBuildingRecord] = []
         for p_idx, poly in enumerate(polys):
             if not poly.intersects(halo_poly):
                 continue
@@ -507,16 +521,35 @@ def parse_osm_object_graph(
                 h_raw=h_q.raw,
                 h_unit=h_q.unit,
                 h_parse_status=h_q.status,
+                height_origin_source=src_label if h_exact is not None else None,
                 levels=levels,
                 min_height_m=mh,
+                raw_min_height_m=raw_mh,
                 min_height_raw=mh_q.raw,
                 underground_state=ug_state,
                 underground_reason=ug_reason,
                 source_lineage=[{"dataset": "OpenStreetMap", "record_id": osm_key, "version": ver}],
                 is_osm_derived=True,
                 plausibility_flagged=p_flag,
+                plausibility_reason=p_reason,
                 tags=tags,
             )
+            recs_for_el.append(rec)
+
+        if not recs_for_el:
+            continue
+
+        # Defer outlines that belong to a `type=building` relation until ALL valid parts are reconstructed!
+        if (
+            (not is_part)
+            and ug_state == UndergroundState.ABOVE_GROUND
+            and ((etype, eid) in outline_parent_id_by_member)
+            and uncovered_outline_policy == "exclude_when_parts_present"
+        ):
+            deferred_outlines.append(((etype, eid), outline_parent_id_by_member[(etype, eid)], recs_for_el))
+            continue
+
+        for rec in recs_for_el:
             if ug_state == UndergroundState.UNDERGROUND_TOMBSTONE:
                 res.tombstones.append(rec)
             elif ug_state == UndergroundState.UNCERTAIN:
@@ -526,12 +559,22 @@ def parse_osm_object_graph(
             else:
                 res.buildings.append(rec)
 
+    # Resolve deferred outlines ONLY after verifying at least one valid part was actually reconstructed! (P1-6)
+    reconstructed_part_parents = {p.parent_id for p in res.parts if p.parent_id}
+    for _okey, rel_pid, recs_for_el in deferred_outlines:
+        if rel_pid in reconstructed_part_parents:
+            outlines_superseded_by_rel_parts += 1
+        else:
+            incomplete_rel_fallbacks += 1
+            res.buildings.extend(recs_for_el)
+
     res.stats = {
         "input_elements_deduped": len(by_key),
         "nodes": len(nodes),
         "multipolygon_relations": n_multipolygon_rels,
         "building_relations": n_building_rels,
         "outlines_superseded_by_rel_parts": outlines_superseded_by_rel_parts,
+        "incomplete_building_relations_fallback_to_outline": incomplete_rel_fallbacks,
         "buildings_kept": len(res.buildings),
         "parts_kept": len(res.parts),
         "tombstones": len(res.tombstones),

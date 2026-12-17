@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Sequence
 
 import numpy as np
 from shapely import make_valid
 from shapely.geometry import Polygon, box
+from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
+from geo2cfd.contracts.buildings import GeometryChangeRecord
 from geo2cfd.contracts.domain import DomainSpec
 from geo2cfd.fusion.heights import ResolvedBuildingRecord
 from geo2cfd.geometry.primitives import extract_polygons
@@ -22,6 +24,7 @@ class GroupPlan:
     group_id: str
     members: tuple[ResolvedBuildingRecord, ...]
     use_isolated_prism_fastpath: bool
+    clip_changes: tuple[GeometryChangeRecord, ...] = ()
 
 
 def build_group_plans(
@@ -33,10 +36,8 @@ def build_group_plans(
 ) -> list[GroupPlan]:
     """Cluster touching / near-touching / same-parent records into deterministic GroupPlans.
 
-    Explicitly enforces ``domain_spec.boundary_clip_policy``:
-      - ``"preserve_intersecting_groups"``: keep full groups intersecting ``requested_aoi_local``
-        provided all group vertices stay within ``delivered_domain_local``;
-      - ``"clip_to_delivered_inset"``: clip footprints to ``delivered_domain_local`` inset by ``clip_inset_m``.
+    Preserves all valid MultiPolygon parts after boundary clipping without mutating original
+    input records in place, and records every clip delta as a GeometryChangeRecord (P1-7).
     """
     deliv = domain_spec.delivered_domain_local
     req = domain_spec.requested_aoi_local
@@ -49,19 +50,60 @@ def build_group_plans(
     )
 
     filtered: list[ResolvedBuildingRecord] = []
+    clip_changes_by_idx: dict[int, GeometryChangeRecord] = {}
+
+    def _emit_clipped(item: ResolvedBuildingRecord, orig_g: Polygon) -> None:
+        gc = orig_g.intersection(clip_box)
+        if not gc.is_valid:
+            gc = make_valid(gc)
+        ps = extract_polygons(gc, min_area=4.0)
+        if not ps:
+            return
+        res_union = ps[0] if len(ps) == 1 else unary_union(ps)
+        a_before = float(orig_g.area)
+        a_after = float(res_union.area)
+        h_eff = max(float(item.height_m) - float(item.min_height_m), 0.0)
+        change = GeometryChangeRecord(
+            group_id="",
+            operation="domain_boundary_clip",
+            reason=f"boundary_clip_policy={domain_spec.boundary_clip_policy}",
+            threshold=f"clip_inset_m={clip_inset_m}",
+            affected_source_ids=(item.record.src_id,),
+            area_before_m2=a_before,
+            area_after_m2=a_after,
+            volume_before_m3=a_before * h_eff,
+            volume_after_m3=a_after * h_eff,
+            holes_before=len(orig_g.interiors),
+            holes_after=sum(len(p.interiors) for p in ps),
+            elevation_delta_m=0.0,
+            changes_physical_connectivity=False,
+            original_wkb=orig_g.wkb,
+            resulting_wkb=res_union.wkb,
+        )
+        for p_idx, poly in enumerate(ps):
+            new_src_id = item.record.src_id if len(ps) == 1 else f"{item.record.src_id}@clip{p_idx}"
+            rec_copy = replace(item.record, src_id=new_src_id, geom=poly)
+            item_copy = replace(item, record=rec_copy)
+            idx_pos = len(filtered)
+            filtered.append(item_copy)
+            if p_idx == 0:
+                clip_changes_by_idx[idx_pos] = change
+
     for item in resolved:
         g = item.record.geom
         if not g.intersects(req_box):
             continue
         if domain_spec.boundary_clip_policy == "clip_to_delivered_inset":
-            gc = g.intersection(clip_box)
-            if not gc.is_valid:
-                gc = make_valid(gc)
-            ps = extract_polygons(gc, min_area=4.0)
-            if not ps:
-                continue
-            item.record.geom = max(ps, key=lambda p: p.area)
-            filtered.append(item)
+            bx0, by0, bx1, by1 = g.bounds
+            if (
+                bx0 >= deliv.xmin + clip_inset_m
+                and by0 >= deliv.ymin + clip_inset_m
+                and bx1 <= deliv.xmax - clip_inset_m
+                and by1 <= deliv.ymax - clip_inset_m
+            ):
+                filtered.append(item)
+            else:
+                _emit_clipped(item, g)
         else:
             # preserve_intersecting_groups: require containment inside delivered terrain extent
             bx0, by0, bx1, by1 = g.bounds
@@ -69,13 +111,7 @@ def build_group_plans(
                 filtered.append(item)
             else:
                 # Clip only if overhanging outside delivered terrain boundary
-                gc = g.intersection(clip_box)
-                if not gc.is_valid:
-                    gc = make_valid(gc)
-                ps = extract_polygons(gc, min_area=4.0)
-                if ps:
-                    item.record.geom = max(ps, key=lambda p: p.area)
-                    filtered.append(item)
+                _emit_clipped(item, g)
 
     n = len(filtered)
     if n == 0:
@@ -116,24 +152,36 @@ def build_group_plans(
             if i < j:
                 _union(i, j)
 
-    comps: dict[int, list[ResolvedBuildingRecord]] = defaultdict(list)
-    for i, item in enumerate(filtered):
-        comps[_find(i)].append(item)
+    comps: dict[int, list[int]] = defaultdict(list)
+    for i in range(n):
+        comps[_find(i)].append(i)
 
     # Sort deterministically by (min_x, min_y, first_src_id)
-    ordered_comps = sorted(
+    ordered_comp_idxs = sorted(
         comps.values(),
-        key=lambda ms: (
-            round(min(m.record.geom.bounds[0] for m in ms), 2),
-            round(min(m.record.geom.bounds[1] for m in ms), 2),
-            min(m.record.src_id for m in ms),
+        key=lambda idxs: (
+            round(min(filtered[i].record.geom.bounds[0] for i in idxs), 2),
+            round(min(filtered[i].record.geom.bounds[1] for i in idxs), 2),
+            min(filtered[i].record.src_id for i in idxs),
         ),
     )
 
     plans: list[GroupPlan] = []
-    for idx, ms in enumerate(ordered_comps, start=1):
-        ms_sorted = tuple(sorted(ms, key=lambda m: m.record.src_id))
+    for idx, idxs in enumerate(ordered_comp_idxs, start=1):
+        ms_sorted = tuple(sorted((filtered[i] for i in idxs), key=lambda m: m.record.src_id))
         gid = f"G{idx:06d}"
+        c_changes = tuple(
+            replace(clip_changes_by_idx[i], group_id=gid)
+            for i in idxs
+            if i in clip_changes_by_idx
+        )
         use_fast = len(ms_sorted) == 1 and (not ms_sorted[0].record.is_part)
-        plans.append(GroupPlan(group_id=gid, members=ms_sorted, use_isolated_prism_fastpath=use_fast))
+        plans.append(
+            GroupPlan(
+                group_id=gid,
+                members=ms_sorted,
+                use_isolated_prism_fastpath=use_fast,
+                clip_changes=c_changes,
+            )
+        )
     return plans

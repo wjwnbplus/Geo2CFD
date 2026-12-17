@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import pathlib
 
 import numpy as np
@@ -52,10 +53,23 @@ def _independent_planar_reference_volume(planar_json: str) -> float | None:
     if not planar_json:
         return None
     data = json.loads(planar_json)
+    if not isinstance(data, list) or len(data) == 0:
+        raise ValueError("planar_evidence_json must be a non-empty JSON list.")
     total = 0.0
     for item in data:
+        if not isinstance(item, dict) or "area_m2" not in item or "intervals" not in item:
+            raise ValueError("planar_evidence_json entry missing 'area_m2' or 'intervals'.")
         area = float(item["area_m2"])
-        raw_ivs = sorted((float(b), float(t)) for b, t in item["intervals"] if float(t) > float(b))
+        if not math.isfinite(area) or area < 0.0:
+            raise ValueError(f"Invalid planar area_m2={area!r}")
+        raw_ivs = []
+        for pair in item["intervals"]:
+            b, t = float(pair[0]), float(pair[1])
+            if not (math.isfinite(b) and math.isfinite(t)):
+                raise ValueError(f"Non-finite planar interval ({b}, {t})")
+            if t > b:
+                raw_ivs.append((b, t))
+        raw_ivs.sort()
         if not raw_ivs:
             continue
         merged: list[list[float]] = [[raw_ivs[0][0], raw_ivs[0][1]]]
@@ -67,6 +81,8 @@ def _independent_planar_reference_volume(planar_json: str) -> float | None:
                 merged.append([b, t])
         h_sum = sum(t - b for b, t in merged)
         total += area * h_sum
+    if not math.isfinite(total) or total <= 0.0:
+        raise ValueError(f"Non-positive or non-finite planar reference volume: {total}")
     return float(total)
 
 
@@ -164,6 +180,7 @@ def verify_catalog_and_group_volumes(
     catalog_path: pathlib.Path,
     *,
     roles: np.ndarray | None = None,
+    require_planar_evidence: bool = True,
     check_name: str = "buildings_catalog_byte_spans_and_volumes",
     abs_vol_tol_m3: float = 0.05,
     rel_vol_tol: float = 1e-4,
@@ -208,7 +225,10 @@ def verify_catalog_and_group_volumes(
     n_role_span_mismatch = 0
     n_sha_mismatch = 0
     n_vol_mismatch = 0
+    n_nonfinite_vol = 0
     n_planar_mismatch = 0
+    n_planar_parse_err = 0
+    n_planar_missing = 0
     max_rel_err = 0.0
     sum_group_vol = 0.0
 
@@ -240,28 +260,48 @@ def verify_catalog_and_group_volumes(
 
         byte_vol = _integrate_stl_signed_volume_f64(rec_slice)
         sum_group_vol += byte_vol
-        exp_vol = float(expected_vols[i])
-        vol_diff = abs(byte_vol - exp_vol)
-        tol = max(abs_vol_tol_m3, rel_vol_tol * max(abs(exp_vol), 1.0))
-        rel_err = vol_diff / max(abs(exp_vol), 1.0)
-        if rel_err > max_rel_err:
-            max_rel_err = rel_err
-        if byte_vol <= 0.0 or vol_diff > tol:
-            n_vol_mismatch += 1
 
-        if planar_col[i]:
-            planar_ref = _independent_planar_reference_volume(str(planar_col[i]))
+        raw_exp = expected_vols[i]
+        try:
+            exp_vol = float(raw_exp) if raw_exp is not None else float("nan")
+        except (TypeError, ValueError):
+            exp_vol = float("nan")
+
+        if (not math.isfinite(byte_vol)) or (not math.isfinite(exp_vol)) or exp_vol <= 0.0:
+            n_nonfinite_vol += 1
+            n_vol_mismatch += 1
+        else:
+            vol_diff = abs(byte_vol - exp_vol)
+            tol = max(abs_vol_tol_m3, rel_vol_tol * max(abs(exp_vol), 1.0))
+            rel_err = vol_diff / max(abs(exp_vol), 1.0)
+            if rel_err > max_rel_err:
+                max_rel_err = rel_err
+            if byte_vol <= 0.0 or vol_diff > tol:
+                n_vol_mismatch += 1
+
+        ev_raw = planar_col[i]
+        if ev_raw:
+            try:
+                planar_ref = _independent_planar_reference_volume(str(ev_raw))
+            except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+                n_planar_parse_err += 1
+                n_planar_mismatch += 1
+                planar_ref = None
             if planar_ref is not None:
                 p_tol = max(abs_vol_tol_m3, rel_vol_tol * max(abs(planar_ref), 1.0))
-                if abs(byte_vol - planar_ref) > p_tol:
+                if (not math.isfinite(byte_vol)) or abs(byte_vol - planar_ref) > p_tol:
                     n_planar_mismatch += 1
+        elif require_planar_evidence:
+            n_planar_missing += 1
 
     n_overlap_tris = int(np.sum(covered > 1))
     n_uncovered_tris = int(np.sum(covered == 0))
 
     global_stl_vol = _integrate_stl_signed_volume_f64(stl.records)
     global_vol_diff = abs(global_stl_vol - sum_group_vol)
-    global_vol_ok = global_vol_diff <= max(1.0, 1e-5 * max(abs(global_stl_vol), 1.0))
+    global_vol_ok = math.isfinite(global_stl_vol) and math.isfinite(sum_group_vol) and (
+        global_vol_diff <= max(1.0, 1e-5 * max(abs(global_stl_vol), 1.0))
+    )
 
     findings: list[str] = []
     if n_dup_group_ids > 0:
@@ -279,10 +319,16 @@ def verify_catalog_and_group_volumes(
             f"{n_sha_mismatch} catalog groups failed raw STL byte-span SHA256 verification "
             f"(possible reordered catalog or mutated STL)."
         )
+    if n_nonfinite_vol > 0:
+        findings.append(f"{n_nonfinite_vol} catalog rows have NaN, Inf, null, or non-positive expected_volume_m3.")
     if n_vol_mismatch > 0:
         findings.append(
             f"{n_vol_mismatch} groups failed independent STL-byte signed volume vs expected_volume_m3 check."
         )
+    if n_planar_parse_err > 0:
+        findings.append(f"{n_planar_parse_err} catalog rows have malformed or non-finite planar_evidence_json.")
+    if n_planar_missing > 0:
+        findings.append(f"{n_planar_missing} catalog rows are missing required planar_evidence_json.")
     if n_planar_mismatch > 0:
         findings.append(
             f"{n_planar_mismatch} groups failed independent planar-evidence reference volume check."
@@ -301,7 +347,10 @@ def verify_catalog_and_group_volumes(
         and n_uncovered_tris == 0
         and n_role_span_mismatch == 0
         and n_sha_mismatch == 0
+        and n_nonfinite_vol == 0
         and n_vol_mismatch == 0
+        and n_planar_parse_err == 0
+        and n_planar_missing == 0
         and n_planar_mismatch == 0
         and global_vol_ok
     )
@@ -319,7 +368,10 @@ def verify_catalog_and_group_volumes(
             "uncovered_triangles": n_uncovered_tris,
             "role_span_mismatches": n_role_span_mismatch,
             "sha256_mismatches": n_sha_mismatch,
+            "nonfinite_expected_volumes": n_nonfinite_vol,
             "per_group_volume_mismatches": n_vol_mismatch,
+            "planar_evidence_parse_errors": n_planar_parse_err,
+            "planar_evidence_missing": n_planar_missing,
             "planar_reference_volume_mismatches": n_planar_mismatch,
             "max_per_group_rel_vol_err": round(max_rel_err, 8),
             "global_stl_volume_m3": round(global_stl_vol, 4),
@@ -359,26 +411,44 @@ def verify_regional_disjoint_inventory(
         missing_ids = full_ids - (ret_ids | rem_ids)
         extra_ids = (ret_ids | rem_ids) - full_ids
 
-        # Map full group_id -> exact SHA256 of raw STL bytes in full_stl
+        # Map full group_id -> exact SHA256 of raw STL bytes in full_stl + verify full & retained STL coverage (§7.2!)
         full_hash_by_id: dict[str, str] = {}
+        full_covered = np.zeros(full_stl.n_triangles, dtype=np.int32)
+        n_full_oob = 0
         for gid, st, cnt in zip(
             t_full["group_id"].to_pylist(),
             t_full["triangle_start"].to_pylist(),
             t_full["triangle_count"].to_pylist(),
         ):
-            rec = full_stl.records[int(st) : int(st) + int(cnt)]
+            s_i, c_i = int(st), int(cnt)
+            if s_i < 0 or c_i <= 0 or s_i + c_i > full_stl.n_triangles:
+                n_full_oob += 1
+                continue
+            full_covered[s_i : s_i + c_i] += 1
+            rec = full_stl.records[s_i : s_i + c_i]
             full_hash_by_id[str(gid)] = hashlib.sha256(np.ascontiguousarray(rec).tobytes()).hexdigest()
 
         n_byte_mismatch = 0
+        n_ret_oob = 0
+        ret_covered = np.zeros(ret_stl.n_triangles, dtype=np.int32)
         for gid, st, cnt in zip(
             t_ret["group_id"].to_pylist(),
             t_ret["triangle_start"].to_pylist(),
             t_ret["triangle_count"].to_pylist(),
         ):
-            rec = ret_stl.records[int(st) : int(st) + int(cnt)]
+            s_i, c_i = int(st), int(cnt)
+            if s_i < 0 or c_i <= 0 or s_i + c_i > ret_stl.n_triangles:
+                n_ret_oob += 1
+                continue
+            ret_covered[s_i : s_i + c_i] += 1
+            rec = ret_stl.records[s_i : s_i + c_i]
             ret_sha = hashlib.sha256(np.ascontiguousarray(rec).tobytes()).hexdigest()
             if full_hash_by_id.get(str(gid)) != ret_sha:
                 n_byte_mismatch += 1
+
+        n_ret_overlap_tris = int(np.sum(ret_covered > 1))
+        n_ret_uncovered_tris = int(np.sum(ret_covered == 0))
+        n_full_uncovered_tris = int(np.sum(full_covered == 0))
 
         n_perim_viol = 0
         if perimeter_clearance_m > 0.0 and domain_bounds_xy is not None and ret_stl.n_triangles > 0:
@@ -414,6 +484,15 @@ def verify_regional_disjoint_inventory(
         findings.append(f"Inventory leak: {len(missing_ids)} group_ids from full catalog are missing.")
     if extra_ids:
         findings.append(f"Unexpected {len(extra_ids)} group_ids not present in full catalog.")
+    if n_full_oob > 0 or n_full_uncovered_tris > 0:
+        findings.append(
+            f"Full STL catalog coverage defect: oob_spans={n_full_oob}, uncovered_triangles={n_full_uncovered_tris}."
+        )
+    if n_ret_oob > 0 or n_ret_overlap_tris > 0 or n_ret_uncovered_tris > 0:
+        findings.append(
+            f"Retained STL catalog coverage defect (unreferenced or duplicate triangles): "
+            f"oob_spans={n_ret_oob}, overlapping_triangles={n_ret_overlap_tris}, uncovered_triangles={n_ret_uncovered_tris}."
+        )
     if n_byte_mismatch > 0:
         findings.append(f"{n_byte_mismatch} retained groups are NOT byte-identical to full buildings STL.")
     if n_perim_viol > 0:
@@ -425,6 +504,11 @@ def verify_regional_disjoint_inventory(
         len(overlap_ids) == 0
         and len(missing_ids) == 0
         and len(extra_ids) == 0
+        and n_full_oob == 0
+        and n_full_uncovered_tris == 0
+        and n_ret_oob == 0
+        and n_ret_overlap_tris == 0
+        and n_ret_uncovered_tris == 0
         and n_byte_mismatch == 0
         and n_perim_viol == 0
         and n_zero_removed_viol == 0
@@ -442,6 +526,9 @@ def verify_regional_disjoint_inventory(
             "overlap_groups": len(overlap_ids),
             "missing_groups": len(missing_ids),
             "extra_groups": len(extra_ids),
+            "retained_oob_spans": n_ret_oob,
+            "retained_overlapping_triangles": n_ret_overlap_tris,
+            "retained_uncovered_triangles": n_ret_uncovered_tris,
             "retained_byte_mismatches": n_byte_mismatch,
             "perimeter_clearance_violations": n_perim_viol,
             "zero_removed_roughness_violations": n_zero_removed_viol,

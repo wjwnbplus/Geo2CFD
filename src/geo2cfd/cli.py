@@ -47,12 +47,15 @@ def verify_cmd(
     else:
         level = VerificationLevel.FULL
 
-    report = verify_artifact_directory(
-        output_dir,
-        level=level,
-        profile=profile,
-        check_trimesh=check_trimesh,
-    )
+    try:
+        report = verify_artifact_directory(
+            output_dir,
+            level=level,
+            profile=profile,
+            check_trimesh=check_trimesh,
+        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--profile") from exc
     payload = report.to_dict()
     text = json.dumps(payload, indent=2, ensure_ascii=False)
     if out_json is not None:
@@ -62,8 +65,7 @@ def verify_cmd(
     else:
         click.echo(text)
 
-    geom_status = report.assessments.get(AssessmentCategory.GEOMETRY_VALIDITY)
-    if geom_status != VerificationStatus.PASS:
+    if report.overall_acceptance != VerificationStatus.PASS:
         sys.exit(1)
 
 

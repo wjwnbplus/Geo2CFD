@@ -30,7 +30,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from shapely import from_wkb
-from shapely.geometry import Polygon, box
+from shapely.geometry import MultiPolygon, Point, Polygon, box
 
 from geo2cfd.constants import STL_DTYPE, STL_HEADER_BYTES, STL_PREFIX_BYTES
 from geo2cfd.contracts.domain import Extent2D
@@ -94,23 +94,67 @@ def _smoothstep(t: np.ndarray) -> np.ndarray:
     return tc * tc * (3.0 - 2.0 * tc)
 
 
-def compute_directional_projected_widths(poly: Polygon, sector_degs: np.ndarray = SECTOR_DEGS) -> np.ndarray:
-    """Exact projected frontal width of ``poly`` perpendicular to each meteorological wind-from azimuth.
+def _extract_poly_components(geom: Polygon | MultiPolygon) -> list[Polygon]:
+    if geom.geom_type == "Polygon":
+        return [geom] if not geom.is_empty and geom.area > 0.0 else []
+    if geom.geom_type in ("MultiPolygon", "GeometryCollection"):
+        out: list[Polygon] = []
+        for sub in geom.geoms:
+            out.extend(_extract_poly_components(sub))
+        return out
+    return []
+
+
+def compute_directional_projected_widths(
+    geom: Polygon | MultiPolygon,
+    sector_degs: np.ndarray = SECTOR_DEGS,
+) -> np.ndarray:
+    """Exact projected frontal width of ``Polygon`` or ``MultiPolygon`` perpendicular to each wind azimuth.
 
     For wind-from azimuth ``theta`` (0=North along +Y, 90=East along +X):
       - Flow axis is ``(sin(theta), cos(theta))``;
       - Perpendicular frontal projection axis is ``(cos(theta), -sin(theta))``.
-    Projecting all exterior vertices onto the perpendicular axis yields the exact silhouette width
-    for arbitrarily rotated buildings (fixing the axis-aligned bounding-box proxy in §7.2!).
+    For a ``MultiPolygon``, computes the 1D interval-union silhouette width across all polygon components
+    so no component is dropped and separated buildings are not over-counted as solid bridges (P0-6).
     """
-    coords = np.asarray(poly.exterior.coords, dtype=np.float64)[:, :2]
+    comps = _extract_poly_components(geom)
+    if not comps:
+        return np.zeros(len(sector_degs), dtype=np.float64)
+
     rad = np.radians(sector_degs)
     px = np.cos(rad)
     py = -np.sin(rad)
-    # (N_pts, 1) * (1, 16) -> (N_pts, 16)
-    proj = coords[:, 0:1] * px[None, :] + coords[:, 1:2] * py[None, :]
-    widths = proj.max(axis=0) - proj.min(axis=0)
-    return np.maximum(widths, 0.0)
+
+    if len(comps) == 1:
+        coords = np.asarray(comps[0].exterior.coords, dtype=np.float64)[:, :2]
+        proj = coords[:, 0:1] * px[None, :] + coords[:, 1:2] * py[None, :]
+        return np.maximum(proj.max(axis=0) - proj.min(axis=0), 0.0)
+
+    # MultiPolygon: compute exact per-sector 1D interval union length across all components
+    n_sec = len(sector_degs)
+    comp_mins = np.empty((len(comps), n_sec), dtype=np.float64)
+    comp_maxs = np.empty((len(comps), n_sec), dtype=np.float64)
+    for c_i, poly in enumerate(comps):
+        coords = np.asarray(poly.exterior.coords, dtype=np.float64)[:, :2]
+        proj = coords[:, 0:1] * px[None, :] + coords[:, 1:2] * py[None, :]
+        comp_mins[c_i] = proj.min(axis=0)
+        comp_maxs[c_i] = proj.max(axis=0)
+
+    widths = np.zeros(n_sec, dtype=np.float64)
+    for s_i in range(n_sec):
+        ivs = sorted((float(comp_mins[c_i, s_i]), float(comp_maxs[c_i, s_i])) for c_i in range(len(comps)))
+        cur_a, cur_b = ivs[0]
+        tot = 0.0
+        for a, b in ivs[1:]:
+            if a <= cur_b:
+                if b > cur_b:
+                    cur_b = b
+            else:
+                tot += max(0.0, cur_b - cur_a)
+                cur_a, cur_b = a, b
+        tot += max(0.0, cur_b - cur_a)
+        widths[s_i] = tot
+    return widths
 
 
 def macdonald_residual_roughness(
@@ -177,8 +221,9 @@ def run_experimental_regional_thinning(
     if n == 0:
         raise ValueError("Cannot run regional thinning on an empty building catalog.")
 
-    # Parse polygons and compute exact footprint bounds & above-ground occupancy metrics
-    polys: list[Polygon] = []
+    # Parse full Polygon/MultiPolygon footprints (NEVER drop secondary components! P0-6)
+    polys: list[Polygon | MultiPolygon] = []
+    poly_comps: list[list[Polygon]] = []
     bnds = np.zeros((n, 4), dtype=np.float64)
     cx = np.zeros(n, dtype=np.float64)
     cy = np.zeros(n, dtype=np.float64)
@@ -193,10 +238,13 @@ def run_experimental_regional_thinning(
         wkb = r.get("footprint_wkb") or r.get("wkb")
         if not wkb:
             raise ValueError(f"Catalog row {r.get('group_id')} missing footprint_wkb.")
-        g = from_wkb(wkb)
-        if g.geom_type != "Polygon":
-            g = max(g.geoms, key=lambda p: p.area)
+        g_raw = from_wkb(wkb)
+        comps = _extract_poly_components(g_raw)
+        if not comps:
+            raise ValueError(f"Catalog row {r.get('group_id')} has empty polygon footprint_wkb.")
+        g: Polygon | MultiPolygon = comps[0] if len(comps) == 1 else MultiPolygon(comps)
         polys.append(g)
+        poly_comps.append(comps)
         bnds[i] = g.bounds
         c = g.centroid
         cx[i], cy[i] = float(c.x), float(c.y)
@@ -206,7 +254,7 @@ def run_experimental_regional_thinning(
         z_top = float(r.get("z_top_m", z_gref + 10.0))
         z_bot = float(r.get("z_bot_m", z_gref - 4.0))
         hm[i] = max(z_top - z_gref, 1.0)
-        # Actual above-ground height from solid volume minus buried depth
+        # Approximate effective above-ground height from solid volume minus buried depth
         vol = float(r.get("signed_volume_m3", r.get("expected_volume_m3", am[i] * hm[i])))
         buried = max(0.0, z_gref - z_bot)
         h_eff[i] = float(np.clip((vol / max(am[i], 1.0)) - buried, 1.0, hm[i]))
@@ -214,7 +262,7 @@ def run_experimental_regional_thinning(
             tall_supported[i] = bool(r["tall_height_supported"])
         dir_widths[i] = compute_directional_projected_widths(g, SECTOR_DEGS)
 
-    # 1. Mandatory perimeter clearance measured from exact footprint bounds!
+    # 1. Mandatory perimeter clearance measured from exact union footprint bounds!
     pc = float(cfg.perimeter_clearance_m)
     in_perim = (
         (bnds[:, 0] < domain_extent.xmin + pc)
@@ -223,22 +271,26 @@ def run_experimental_regional_thinning(
         | (bnds[:, 3] > domain_extent.ymax - pc)
     )
 
-    # 2. Protection anchors evaluated against exact footprint distance (not just centroid!)
+    # 2. Protection anchors evaluated against exact footprint geometry distance
     min_excess_d = np.full(n, 1e9, dtype=np.float64)
     for anc in cfg.anchors:
-        d_edge = np.hypot(cx - anc.x_local_m, cy - anc.y_local_m) - anc.radius_m
-        # Also check footprint bbox corner proximity for large complexes
-        dx_box = np.maximum(0.0, np.maximum(bnds[:, 0] - anc.x_local_m, anc.x_local_m - bnds[:, 2]))
-        dy_box = np.maximum(0.0, np.maximum(bnds[:, 1] - anc.y_local_m, anc.y_local_m - bnds[:, 3]))
-        d_fp = np.hypot(dx_box, dy_box) - anc.radius_m
-        min_excess_d = np.minimum(min_excess_d, np.minimum(d_edge, d_fp))
+        anc_pt = Point(anc.x_local_m, anc.y_local_m)
+        d_exact = np.array([float(g.distance(anc_pt)) - anc.radius_m for g in polys], dtype=np.float64)
+        min_excess_d = np.minimum(min_excess_d, d_exact)
 
-    # 3. Coastal belt mask (EXPLICITLY empty-ocean-safe via geo2cfd.terrain.water!)
+    # 3. Coastal belt mask (EXPLICITLY empty-ocean-safe via geo2cfd.terrain.water, checking ALL MultiPolygon parts!)
     res_t = float(terrain.x[1] - terrain.x[0])
     coastal_mask = compute_coastal_belt_mask(terrain.water_state, res_m=res_t, belt_m=cfg.coastal_belt_m)
-    ix_t = np.clip(np.round((cx - terrain.xmin) / res_t).astype(int), 0, terrain.nx - 1)
-    iy_t = np.clip(np.round((cy - terrain.ymin) / res_t).astype(int), 0, terrain.ny - 1)
-    is_coastal_barrier = coastal_mask[iy_t, ix_t] & (hm >= cfg.coastal_min_height_m)
+    in_coastal = np.zeros(n, dtype=bool)
+    for i, comps in enumerate(poly_comps):
+        for cp in comps:
+            rp = cp.representative_point()
+            ix_p = int(np.clip(round((float(rp.x) - terrain.xmin) / res_t), 0, terrain.nx - 1))
+            iy_p = int(np.clip(round((float(rp.y) - terrain.ymin) / res_t), 0, terrain.ny - 1))
+            if coastal_mask[iy_p, ix_p]:
+                in_coastal[i] = True
+                break
+    is_coastal_barrier = in_coastal & (hm >= cfg.coastal_min_height_m)
 
     in_zone0 = min_excess_d <= 0.0
     is_tall = tall_supported & (

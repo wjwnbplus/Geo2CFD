@@ -129,6 +129,7 @@ def extrude_isolated_prism(
 
     h_m = float(member["height_m"])
     min_h = float(member.get("min_height_m") or 0.0)
+    raw_min_h = float(member.get("raw_min_height_m") or min_h)
     z_top = canon_f32(t_stats.t_ref + h_m)
     is_elev = False
     if min_h > 0.5 and (h_m - min_h) >= 1.5:
@@ -159,6 +160,28 @@ def extrude_isolated_prism(
             )
     else:
         z_bot = canon_f32(t_stats.t_min - rp.embed_target_m)
+        if raw_min_h > 0.0 or min_h > 0.0:
+            decl_mh = max(raw_min_h, min_h)
+            z_bot_decl = canon_f32(t_stats.t_ref + decl_mh)
+            changes.append(
+                GeometryChangeRecord(
+                    group_id=group_id,
+                    operation="min_height_clamped_to_ground",
+                    reason="declared_min_height_below_soffit_clearance_threshold",
+                    threshold="min_height_m >= 1.5m and (height_m - min_height_m) >= 1.5m",
+                    affected_source_ids=(src_id,),
+                    area_before_m2=float(clean_poly.area),
+                    area_after_m2=float(clean_poly.area),
+                    volume_before_m3=float(clean_poly.area * max(z_top - z_bot_decl, 0.0)),
+                    volume_after_m3=float(clean_poly.area * (z_top - z_bot)),
+                    holes_before=len(holes),
+                    holes_after=len(holes),
+                    elevation_delta_m=float(z_bot - z_bot_decl),
+                    changes_physical_connectivity=True,
+                    original_wkb=clean_poly.wkb,
+                    resulting_wkb=clean_poly.wkb,
+                )
+            )
 
     if z_top < z_bot + 1.5:
         z_top = canon_f32(z_bot + max(2.0, h_m))
@@ -311,10 +334,12 @@ def extrude_isolated_prism(
         planar_evidence=[{"area_m2": exact_area, "intervals": [[float(z_bot), float(z_top)]]}],
         member_records=[
             {
+                **{k: v for k, v in member.items() if k != "geom"},
                 "src_id": src_id,
                 "source": str(member.get("source", "")),
                 "height_m": h_m,
-                "min_height_m": min_h,
+                "min_height_m": min_h if is_elev else 0.0,
+                "raw_min_height_m": raw_min_h,
                 "is_part": bool(member.get("is_part", False)),
             }
         ],
@@ -459,6 +484,7 @@ def _build_stepped_shell_attempt(
         st_m = terrain.polygon_z_extrema(p, ground_reference_method=ground_reference_method)
         z_ref = group_t_ref if (has_parts and (group_t_max - group_t_min) <= 6.0) else st_m.t_ref
         min_h = float(m.get("min_height_m") or 0.0)
+        raw_min_h = float(m.get("raw_min_height_m") or min_h)
         h_m = float(m["height_m"])
         z_top = canon_f32(z_ref + h_m)
         if min_h > 0.5 and (h_m - min_h) >= 1.5:
@@ -490,6 +516,28 @@ def _build_stepped_shell_attempt(
         else:
             is_elev = False
             z_bot = group_z_bot if use_unified_bot else canon_f32(st_m.t_min - repair_policy.embed_target_m)
+            if raw_min_h > 0.0 or min_h > 0.0:
+                decl_mh = max(raw_min_h, min_h)
+                z_bot_decl = canon_f32(z_ref + decl_mh)
+                changes.append(
+                    GeometryChangeRecord(
+                        group_id=group_id,
+                        operation="min_height_clamped_to_ground",
+                        reason="declared_min_height_below_soffit_clearance_threshold",
+                        threshold="min_height_m >= 1.5m and (height_m - min_height_m) >= 1.5m",
+                        affected_source_ids=(str(m.get("src_id", "")),),
+                        area_before_m2=float(p.area),
+                        area_after_m2=float(p.area),
+                        volume_before_m3=float(p.area * max(z_top - z_bot_decl, 0.0)),
+                        volume_after_m3=float(p.area * (z_top - z_bot)),
+                        holes_before=len(p.interiors),
+                        holes_after=len(p.interiors),
+                        elevation_delta_m=float(z_bot - z_bot_decl),
+                        changes_physical_connectivity=True,
+                        original_wkb=p.wkb,
+                        resulting_wkb=p.wkb,
+                    )
+                )
         if z_top < z_bot + 1.5:
             z_top = canon_f32(z_bot + max(2.0, h_m))
         member_intervals.append((z_bot, z_top, is_elev, st_m.t_min, st_m.t_max))
@@ -1025,10 +1073,12 @@ def _build_stepped_shell_attempt(
 
     member_records = [
         {
+            **{k: v for k, v in m.items() if k != "geom"},
             "src_id": str(m.get("src_id", "")),
             "source": str(m.get("source", "")),
             "height_m": float(m.get("height_m", 0.0)),
             "min_height_m": float(m.get("min_height_m", 0.0) or 0.0),
+            "raw_min_height_m": float(m.get("raw_min_height_m", m.get("min_height_m", 0.0)) or 0.0),
             "is_part": bool(m.get("is_part", False)),
         }
         for m in members

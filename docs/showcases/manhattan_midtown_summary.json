@@ -3,9 +3,18 @@
   "recipe": "examples/manhattan_midtown/project.yaml",
   "groups_built": 79,
   "groups_quarantined": 2,
+  "quarantined_total_area_m2": 18348.034,
+  "quarantined_max_height_m": 156.0,
   "total_triangles": 34448,
-  "build_elapsed_s": 5.029,
-  "verify_elapsed_s": 2.2473,
+  "quality_metrics": {
+    "bad_quality_union_tris": 979,
+    "max_ar": 12275.4224,
+    "min_angle_deg": 0.0048,
+    "min_edge_len_m": 0.015625
+  },
+  "build_elapsed_s": 5.164,
+  "verify_elapsed_s": 2.7575,
+  "overall_acceptance": "PASS",
   "assessments": {
     "geometry_validity": "PASS",
     "terrain_suitability": "PASS",
@@ -15,6 +24,12 @@
   },
   "terrain_mode": "flat",
   "terrain_suitability": "flat_idealized",
-  "geometry_changes_count": 91,
-  "total_elapsed_s": 7.28
+  "geometry_changes_count": 181,
+  "total_elapsed_s": 7.93,
+  "roof_clearance_metrics": {
+    "roof_triangles_total": 5835,
+    "terrain_piercing_roof_triangles": 0,
+    "roof_pierced_area_m2": 0.0,
+    "worst_roof_pierce_m": 0.0
+  }
 }

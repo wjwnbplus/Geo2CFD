@@ -1,11 +1,20 @@
 {
   "showcase": "futian_cbd_public",
   "recipe": "examples/futian_cbd_public/project.yaml",
-  "groups_built": 46,
+  "groups_built": 47,
   "groups_quarantined": 1,
-  "total_triangles": 6464,
-  "build_elapsed_s": 0.53,
-  "verify_elapsed_s": 1.0219,
+  "quarantined_total_area_m2": 6773.578,
+  "quarantined_max_height_m": 37.955,
+  "total_triangles": 6524,
+  "quality_metrics": {
+    "bad_quality_union_tris": 71,
+    "max_ar": 1256.8217,
+    "min_angle_deg": 0.0463,
+    "min_edge_len_m": 0.088388
+  },
+  "build_elapsed_s": 0.545,
+  "verify_elapsed_s": 1.1405,
+  "overall_acceptance": "PASS",
   "assessments": {
     "geometry_validity": "PASS",
     "terrain_suitability": "PASS",
@@ -15,6 +24,12 @@
   },
   "terrain_mode": "flat",
   "terrain_suitability": "flat_idealized",
-  "geometry_changes_count": 2,
-  "total_elapsed_s": 1.56
+  "geometry_changes_count": 20,
+  "total_elapsed_s": 1.69,
+  "roof_clearance_metrics": {
+    "roof_triangles_total": 1182,
+    "terrain_piercing_roof_triangles": 0,
+    "roof_pierced_area_m2": 0.0,
+    "worst_roof_pierce_m": 0.0
+  }
 }

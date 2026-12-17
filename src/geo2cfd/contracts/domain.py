@@ -80,7 +80,7 @@ class VerticalReference:
 
 @dataclass(frozen=True)
 class LocalTransform:
-    """Invertible world-projected to local-Cartesian translation contract."""
+    """Invertible world-projected to local-Cartesian metric translation contract."""
 
     horizontal_crs: str
     origin_policy: OriginPolicy
@@ -89,24 +89,32 @@ class LocalTransform:
     vertical_offset_m: float = 0.0
     meridian_convergence_deg: float = 0.0
     convergence_variation_deg: float = 0.0
+    horizontal_unit_name: str = "metre"
+    horizontal_unit_to_m: float = 1.0
 
     def world_to_local(self, easting: float, northing: float, z: float = 0.0) -> tuple[float, float, float]:
+        """Convert native projected CRS coordinates ``(easting, northing)`` to local meters."""
+        s = float(self.horizontal_unit_to_m)
         return (
-            easting - self.origin_easting_m,
-            northing - self.origin_northing_m,
+            easting * s - self.origin_easting_m,
+            northing * s - self.origin_northing_m,
             z - self.vertical_offset_m,
         )
 
     def local_to_world(self, x: float, y: float, z: float = 0.0) -> tuple[float, float, float]:
+        """Convert local meters back to native projected CRS coordinates."""
+        s = float(self.horizontal_unit_to_m)
         return (
-            x + self.origin_easting_m,
-            y + self.origin_northing_m,
+            (x + self.origin_easting_m) / s,
+            (y + self.origin_northing_m) / s,
             z + self.vertical_offset_m,
         )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "horizontal_crs": self.horizontal_crs,
+            "horizontal_unit_name": self.horizontal_unit_name,
+            "horizontal_unit_to_m": float(self.horizontal_unit_to_m),
             "origin_policy": self.origin_policy.value,
             "origin_easting_m": float(self.origin_easting_m),
             "origin_northing_m": float(self.origin_northing_m),

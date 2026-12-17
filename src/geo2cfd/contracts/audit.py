@@ -78,13 +78,14 @@ class CheckResult:
 
 @dataclass(frozen=True)
 class VerificationReport:
-    """Complete independent verification report with five separate assessments."""
+    """Complete independent verification report with global acceptance and five orthogonal assessments."""
 
     target_dir: str
     level: VerificationLevel
     profile: str | None
     checks: tuple[CheckResult, ...]
     assessments: dict[AssessmentCategory, VerificationStatus]
+    overall_acceptance: VerificationStatus = VerificationStatus.PASS
     evidence_hashes: dict[str, str] = field(default_factory=dict)
     elapsed_s: float = 0.0
     schema_version: str = REPORT_SCHEMA_VERSION
@@ -92,6 +93,10 @@ class VerificationReport:
     @property
     def geometry_valid(self) -> bool:
         return self.assessments.get(AssessmentCategory.GEOMETRY_VALIDITY) == VerificationStatus.PASS
+
+    @property
+    def accepted(self) -> bool:
+        return self.overall_acceptance == VerificationStatus.PASS
 
     def get_check(self, name: str) -> CheckResult | None:
         for c in self.checks:
@@ -105,6 +110,7 @@ class VerificationReport:
             "target_dir": self.target_dir,
             "level": self.level.value,
             "profile": self.profile,
+            "overall_acceptance": self.overall_acceptance.value,
             "assessments": {k.value: v.value for k, v in self.assessments.items()},
             "evidence_hashes": dict(self.evidence_hashes),
             "elapsed_s": round(float(self.elapsed_s), 4),

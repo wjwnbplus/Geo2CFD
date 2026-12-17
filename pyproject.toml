@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "geo2cfd"
-version = "0.1.0"
+version = "0.1.1"
 description = "Open geodata to verified watertight building shells and terrain-aware CFD geometry."
 readme = "README.md"
 license = {text = "MIT"}
@@ -28,7 +28,7 @@ classifiers = [
 dependencies = [
     "numpy>=1.26",
     "scipy>=1.11",
-    "shapely>=2.0",
+    "shapely>=2.1.0",
     "pyproj>=3.6",
     "mapbox-earcut>=1.0",
     "pyarrow>=15.0",

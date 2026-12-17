@@ -12,6 +12,40 @@ from geo2cfd.contracts.domain import OriginPolicy, VerticalDatumKind, VerticalRe
 from geo2cfd.contracts.terrain import GroundReferenceMethod, TerrainMode
 
 
+def _parse_strict_bool(raw: Any, field_name: str, default: bool = False) -> bool:
+    """Strictly parse a YAML boolean; NEVER silently coerce strings like 'false' to True (P1-4)."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    raise ValueError(
+        f"Configuration field '{field_name}' must be a native YAML boolean (true/false), "
+        f"got {type(raw).__name__}: {raw!r}."
+    )
+
+
+@dataclass
+class RegionalAnchorConfig:
+    name: str
+    x_local_m: float
+    y_local_m: float
+    radius_m: float
+
+
+@dataclass
+class RegionalExperimentalConfig:
+    enabled: bool = False
+    hard_triangle_budget: int | None = None
+    soft_triangle_target: int = 1_000_000
+    perimeter_clearance_m: float = 200.0
+    coastal_belt_m: float = 300.0
+    tile_size_m: float = 250.0
+    z0_land_background_m: float = 0.03
+    z0_water_background_m: float = 0.0005
+    z0_policy_cap_m: float | None = None
+    anchors: tuple[RegionalAnchorConfig, ...] = ()
+
+
 @dataclass
 class AOIConfig:
     lon_min: float = 0.0
@@ -77,6 +111,7 @@ class ProjectConfig:
     inputs: InputsConfig = field(default_factory=InputsConfig)
     fetch: FetchConfig = field(default_factory=FetchConfig)
     heights: HeightConfig = field(default_factory=HeightConfig)
+    regional_experimental: RegionalExperimentalConfig = field(default_factory=RegionalExperimentalConfig)
     base_dir: pathlib.Path = field(default_factory=lambda: pathlib.Path("."))
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -126,8 +161,16 @@ class ProjectConfig:
             elevation_units=str(t_raw.get("elevation_units", "m")),
             vertical_reference=vref,
             nodata_policy=str(t_raw.get("nodata_policy", "error")),
-            pit_repair_enabled=bool((t_raw.get("pit_repair") or {}).get("enabled", False)),
-            experimental_dsm_override=bool(t_raw.get("experimental_dsm_override", False)),
+            pit_repair_enabled=_parse_strict_bool(
+                (t_raw.get("pit_repair") or {}).get("enabled", False),
+                "terrain.pit_repair.enabled",
+                default=False,
+            ),
+            experimental_dsm_override=_parse_strict_bool(
+                t_raw.get("experimental_dsm_override", False),
+                "terrain.experimental_dsm_override",
+                default=False,
+            ),
             ground_reference_method=GroundReferenceMethod(
                 t_raw.get("ground_reference_method", "sample_median")
             ),
@@ -143,12 +186,16 @@ class ProjectConfig:
 
         f_raw = data.get("fetch") or {}
         f_cfg = FetchConfig(
-            overpass_enabled=bool(f_raw.get("overpass_enabled", True)),
-            overpass_endpoint=str(f_raw.get("overpass_endpoint", "https://overpass-api.de/api/interpreter")),
-            overture_enabled=bool(f_raw.get("overture_enabled", False)),
+            overpass_enabled=_parse_strict_bool(f_raw.get("overpass_enabled", True), "fetch.overpass_enabled", True),
+            overpass_endpoint=str(f_raw.get("overpass_endpoint", "https://overpass.openstreetmap.fr/api/interpreter")),
+            overture_enabled=_parse_strict_bool(f_raw.get("overture_enabled", False), "fetch.overture_enabled", False),
             overture_release=f_raw.get("overture_release"),
-            overture_fetch_parts=bool(f_raw.get("overture_fetch_parts", True)),
-            copernicus_dsm_enabled=bool(f_raw.get("copernicus_dsm_enabled", False)),
+            overture_fetch_parts=_parse_strict_bool(
+                f_raw.get("overture_fetch_parts", True), "fetch.overture_fetch_parts", True
+            ),
+            copernicus_dsm_enabled=_parse_strict_bool(
+                f_raw.get("copernicus_dsm_enabled", False), "fetch.copernicus_dsm_enabled", False
+            ),
             cache_dir=str(f_raw.get("cache_dir", "cache")),
         )
 
@@ -160,6 +207,39 @@ class ProjectConfig:
             floor_height_profile=str(h_raw.get("floor_height_profile", "global_default_v01")),
         )
 
+        reg_raw = data.get("regional_experimental") or {}
+        reg_anchors: list[RegionalAnchorConfig] = []
+        for anc in reg_raw.get("anchors") or []:
+            if isinstance(anc, dict):
+                reg_anchors.append(
+                    RegionalAnchorConfig(
+                        name=str(anc.get("name", "anchor")),
+                        x_local_m=float(anc.get("x_local_m", 0.0)),
+                        y_local_m=float(anc.get("y_local_m", 0.0)),
+                        radius_m=float(anc.get("radius_m", 2000.0)),
+                    )
+                )
+        reg_cfg = RegionalExperimentalConfig(
+            enabled=_parse_strict_bool(
+                reg_raw.get("enabled", False), "regional_experimental.enabled", default=False
+            ),
+            hard_triangle_budget=(
+                int(reg_raw["hard_triangle_budget"])
+                if reg_raw.get("hard_triangle_budget") is not None
+                else None
+            ),
+            soft_triangle_target=int(reg_raw.get("soft_triangle_target", 1_000_000)),
+            perimeter_clearance_m=float(reg_raw.get("perimeter_clearance_m", 200.0)),
+            coastal_belt_m=float(reg_raw.get("coastal_belt_m", 300.0)),
+            tile_size_m=float(reg_raw.get("tile_size_m", 250.0)),
+            z0_land_background_m=float(reg_raw.get("z0_land_background_m", 0.03)),
+            z0_water_background_m=float(reg_raw.get("z0_water_background_m", 0.0005)),
+            z0_policy_cap_m=(
+                float(reg_raw["z0_policy_cap_m"]) if reg_raw.get("z0_policy_cap_m") is not None else None
+            ),
+            anchors=tuple(reg_anchors),
+        )
+
         return cls(
             name=str(data.get("name", path.stem)),
             profile=GeometryPolicyProfile(data.get("profile", "urban_explicit")),
@@ -169,6 +249,7 @@ class ProjectConfig:
             inputs=in_cfg,
             fetch=f_cfg,
             heights=h_cfg,
+            regional_experimental=reg_cfg,
             base_dir=path.parent,
             raw=data,
         )

@@ -356,12 +356,80 @@ class DeliveredTerrainMesh:
         return t_min, t_max, uncovered
 
     def count_xy_overlaps(self) -> int:
-        """Verify terrain triangulation is single-valued in XY (no folded/overlapping triangles)."""
-        centroids = self.verts.mean(axis=1)  # (N_t, 3)
+        """Exact positive-area XY overlap check via STRtree + vectorized 2D SAT + exact clipping (P0-5)."""
+        from shapely import box as shp_box
+        from shapely.strtree import STRtree
+
+        if self.n_tris <= 1:
+            return 0
+
+        boxes = shp_box(self.xy_min[:, 0], self.xy_min[:, 1], self.xy_max[:, 0], self.xy_max[:, 1])
+        tree = STRtree(boxes)
+        pairs = tree.query(boxes, predicate="intersects")
+        if pairs.shape[1] == 0:
+            return 0
+
+        p_i = pairs[0]
+        p_j = pairs[1]
+        keep = p_i < p_j
+        if not np.any(keep):
+            return 0
+        p_i = p_i[keep]
+        p_j = p_j[keep]
+
+        # Strict 2D AABB interior overlap filter (eliminates edge/vertex-only neighbor touches)
+        eps_box = 1e-11
+        strict_box = (
+            (self.xy_min[p_i, 0] < self.xy_max[p_j, 0] - eps_box)
+            & (self.xy_min[p_j, 0] < self.xy_max[p_i, 0] - eps_box)
+            & (self.xy_min[p_i, 1] < self.xy_max[p_j, 1] - eps_box)
+            & (self.xy_min[p_j, 1] < self.xy_max[p_i, 1] - eps_box)
+        )
+        p_i = p_i[strict_box]
+        p_j = p_j[strict_box]
+        if len(p_i) == 0:
+            return 0
+
+        # Vectorized 2D SAT across all 6 CCW triangle edges (exact by Hyperplane Separation Theorem)
+        a_xy = self.verts[p_i, :, :2]  # (M, 3, 2)
+        b_xy = self.verts[p_j, :, :2]  # (M, 3, 2)
+        eps_sat = 1e-9
+        separated = np.zeros(len(p_i), dtype=bool)
+
+        for src_xy, dst_xy in ((a_xy, b_xy), (b_xy, a_xy)):
+            for k in range(3):
+                p0 = src_xy[:, k, :]             # (M, 2)
+                p1 = src_xy[:, (k + 1) % 3, :]   # (M, 2)
+                ex = p1[:, 0] - p0[:, 0]
+                ey = p1[:, 1] - p0[:, 1]
+                # Cross product (edge) x (q_m - p0) for all 3 vertices m of dst triangle
+                c0 = ex * (dst_xy[:, 0, 1] - p0[:, 1]) - ey * (dst_xy[:, 0, 0] - p0[:, 0])
+                c1 = ex * (dst_xy[:, 1, 1] - p0[:, 1]) - ey * (dst_xy[:, 1, 0] - p0[:, 0])
+                c2 = ex * (dst_xy[:, 2, 1] - p0[:, 1]) - ey * (dst_xy[:, 2, 0] - p0[:, 0])
+                max_c = np.maximum(np.maximum(c0, c1), c2)
+                separated |= max_c <= eps_sat
+
+        cand_idx = np.nonzero(~separated)[0]
+        if len(cand_idx) == 0:
+            return 0
+
+        # Confirm exact positive intersection area via Sutherland-Hodgman clip
         n_overlaps = 0
-        for tid in range(self.n_tris):
-            _, n_int = self.eval_point(float(centroids[tid, 0]), float(centroids[tid, 1]))
-            if n_int > 1:
+        for idx in cand_idx:
+            ia = int(p_i[idx])
+            ib = int(p_j[idx])
+            ta = [
+                (float(self.verts[ia, 0, 0]), float(self.verts[ia, 0, 1])),
+                (float(self.verts[ia, 1, 0]), float(self.verts[ia, 1, 1])),
+                (float(self.verts[ia, 2, 0]), float(self.verts[ia, 2, 1])),
+            ]
+            tb = [
+                (float(self.verts[ib, 0, 0]), float(self.verts[ib, 0, 1])),
+                (float(self.verts[ib, 1, 0]), float(self.verts[ib, 1, 1])),
+                (float(self.verts[ib, 2, 0]), float(self.verts[ib, 2, 1])),
+            ]
+            inter = _clip_convex_polygons_2d(ta, tb)
+            if len(inter) >= 3 and _polygon_area_2d(inter) > 1e-8:
                 n_overlaps += 1
         return n_overlaps
 
@@ -429,7 +497,8 @@ def verify_terrain_stl(
 
     # Independent edge & boundary-loop reconstruction from serialized float32 coordinates
     v_all = np.where(v_all == 0.0, np.float32(0.0), v_all)
-    _, v_inv = np.unique(v_all.view(np.dtype((np.void, 12))).ravel(), return_inverse=True)
+    v_uniq_raw, v_inv = np.unique(v_all.view(np.dtype((np.void, 12))).ravel(), return_inverse=True)
+    v_uniq = v_uniq_raw.view(np.float32).reshape(-1, 3).astype(np.float64)
     f_idx = v_inv.reshape(n_tris, 3).astype(np.uint64)
 
     u = np.concatenate([f_idx[:, 0], f_idx[:, 1], f_idx[:, 2]])
@@ -463,19 +532,47 @@ def verify_terrain_stl(
     non_deg2 = sum(1 for nbrs in bnd_adj.values() if len(nbrs) != 2)
     visited: set[int] = set()
     n_loops = 0
+    n_self_intersecting_loops = 0
+    from shapely.geometry import LinearRing
+
     for st in bnd_adj:
         if st in visited:
             continue
         n_loops += 1
-        stack = [st]
-        while stack:
-            cur = stack.pop()
-            if cur in visited:
-                continue
-            visited.add(cur)
-            for nb in bnd_adj[cur]:
-                if nb not in visited:
-                    stack.append(nb)
+        if non_deg2 == 0:
+            # Trace ordered boundary loop for exact 2D simplicity check
+            ring_ids = [st]
+            visited.add(st)
+            prev = -1
+            cur = st
+            while True:
+                nbrs = bnd_adj[cur]
+                nxt = nbrs[0] if nbrs[0] != prev else nbrs[1]
+                if nxt == st:
+                    break
+                if nxt in visited:
+                    break
+                visited.add(nxt)
+                ring_ids.append(nxt)
+                prev, cur = cur, nxt
+            if len(ring_ids) >= 3:
+                ring_xy = [(float(v_uniq[vid, 0]), float(v_uniq[vid, 1])) for vid in ring_ids]
+                ring_xy.append(ring_xy[0])
+                try:
+                    if not LinearRing(ring_xy).is_simple:
+                        n_self_intersecting_loops += 1
+                except Exception:
+                    n_self_intersecting_loops += 1
+        else:
+            stack = [st]
+            while stack:
+                cur = stack.pop()
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                for nb in bnd_adj[cur]:
+                    if nb not in visited:
+                        stack.append(nb)
 
     mesh: DeliveredTerrainMesh | None = None
     n_xy_overlaps = 0
@@ -504,7 +601,11 @@ def verify_terrain_stl(
             f"Terrain STL outer boundary must be a single simple loop (found loops={n_loops}, non_deg2={non_deg2})."
         )
     if n_xy_overlaps > 0:
-        findings.append(f"Terrain STL is not single-valued in XY ({n_xy_overlaps} overlapping interior triangles).")
+        findings.append(
+            f"Terrain STL is not single-valued in XY ({n_xy_overlaps} positive-area overlapping triangle pairs)."
+        )
+    if n_self_intersecting_loops > 0:
+        findings.append(f"Terrain STL outer boundary has {n_self_intersecting_loops} 2D self-intersecting loop(s).")
 
     passed = (
         n_nan == 0
@@ -516,6 +617,7 @@ def verify_terrain_stl(
         and non_deg2 == 0
         and n_loops == 1
         and n_xy_overlaps == 0
+        and n_self_intersecting_loops == 0
     )
 
     return (
@@ -537,6 +639,7 @@ def verify_terrain_stl(
                 "boundary_edges": int(len(bnd_keys)),
                 "boundary_loops": n_loops,
                 "non_deg2_boundary_vertices": non_deg2,
+                "self_intersecting_boundary_loops": n_self_intersecting_loops,
                 "xy_overlap_triangles": n_xy_overlaps,
                 "bbox_min_m": [round(float(x), 4) for x in bmin],
                 "bbox_max_m": [round(float(x), 4) for x in bmax],

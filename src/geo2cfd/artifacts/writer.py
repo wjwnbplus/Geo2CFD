@@ -118,10 +118,23 @@ def _write_members_parquet(
         [
             ("group_id", pa.string()),
             ("src_id", pa.string()),
+            ("parent_id", pa.string()),
             ("source", pa.string()),
+            ("height_origin_source", pa.string()),
+            ("source_version", pa.int64()),
+            ("raw_height_str", pa.string()),
+            ("height_parse_status", pa.string()),
             ("height_m", pa.float64()),
             ("min_height_m", pa.float64()),
+            ("raw_min_height_m", pa.float64()),
             ("is_part", pa.bool_()),
+            ("height_source_tier", pa.string()),
+            ("height_source_detail", pa.string()),
+            ("height_plausibility_flagged", pa.bool_()),
+            ("donor_count_effective", pa.float64()),
+            ("donor_q10_m", pa.float64()),
+            ("donor_q90_m", pa.float64()),
+            ("source_lineage_json", pa.string()),
         ]
     )
     if not members:
@@ -141,8 +154,8 @@ def write_canonical_artifact_bundle(
     feature_verts: np.ndarray | None = None,
     feature_edges: np.ndarray | None = None,
     extra_geometry_changes: Sequence[GeometryChangeRecord] = (),
-    stl_header: str = "GEO2CFD v0.1.0 EMBEDDED_SOLIDS UNITS=m",
-    terrain_header: str = "GEO2CFD v0.1.0 TERRAIN UNITS=m",
+    stl_header: str = f"GEO2CFD v{PACKAGE_VERSION} EMBEDDED_SOLIDS UNITS=m",
+    terrain_header: str = f"GEO2CFD v{PACKAGE_VERSION} TERRAIN UNITS=m",
     requested_embed_m: float = DEFAULT_EMBED_TARGET_M,
     min_acceptable_embed_m: float = DEFAULT_MIN_ACCEPTABLE_EMBED_M,
     attribution: list[dict[str, Any]] | None = None,
@@ -220,14 +233,35 @@ def write_canonical_artifact_bundle(
                 }
             )
             for mr in g.member_records:
+                ver_raw = mr.get("source_version")
+                q10_raw = mr.get("donor_q10_m")
+                q90_raw = mr.get("donor_q90_m")
+                lin_raw = mr.get("source_lineage")
                 member_rows.append(
                     {
                         "group_id": str(g.group_id),
                         "src_id": str(mr.get("src_id", "")),
+                        "parent_id": str(mr.get("parent_id") or ""),
                         "source": str(mr.get("source", "")),
+                        "height_origin_source": str(mr.get("height_origin_source") or mr.get("source", "")),
+                        "source_version": int(ver_raw) if ver_raw is not None else None,
+                        "raw_height_str": str(mr.get("raw_height_str") or ""),
+                        "height_parse_status": str(mr.get("height_parse_status") or ""),
                         "height_m": float(mr.get("height_m", 0.0)),
                         "min_height_m": float(mr.get("min_height_m", 0.0) or 0.0),
+                        "raw_min_height_m": float(mr.get("raw_min_height_m", mr.get("min_height_m", 0.0)) or 0.0),
                         "is_part": bool(mr.get("is_part", False)),
+                        "height_source_tier": str(mr.get("height_source_tier") or ""),
+                        "height_source_detail": str(mr.get("height_source_detail") or ""),
+                        "height_plausibility_flagged": bool(mr.get("height_plausibility_flagged", False)),
+                        "donor_count_effective": float(mr.get("donor_count_effective", 0.0) or 0.0),
+                        "donor_q10_m": float(q10_raw) if q10_raw is not None else None,
+                        "donor_q90_m": float(q90_raw) if q90_raw is not None else None,
+                        "source_lineage_json": (
+                            json.dumps(lin_raw, ensure_ascii=False)
+                            if isinstance(lin_raw, (list, dict))
+                            else str(mr.get("source_lineage_json") or "")
+                        ),
                     }
                 )
             all_changes.extend(g.geometry_changes)

@@ -226,9 +226,15 @@ def build_terrain_from_raster(
             "Experimental DSM override active; terrain is a surface model containing canopy/structures "
             "and is NOT validated bare-earth ground."
         )
+    elif detected == "dtm":
+        suitability = TerrainSuitability.METADATA_SUPPORTED_DTM
+        notes = f"Metadata-tagged DTM reprojected from {raster_path.name} (surface_type=dtm)."
     else:
-        suitability = TerrainSuitability.VALIDATED_BARE_EARTH
-        notes = f"User-supplied DTM reprojected from {raster_path.name}."
+        suitability = TerrainSuitability.USER_DECLARED_DTM
+        notes = (
+            f"User-declared DTM reprojected from {raster_path.name}; raster metadata is unclassified "
+            f"(no DSM markers detected, bare-earth status is user-asserted rather than independently verified)."
+        )
 
     contract = TerrainContract(
         mode=TerrainMode.DSM if (mode == TerrainMode.DSM or detected == "dsm") else TerrainMode.DTM,

@@ -1,8 +1,9 @@
 {
-  "schema_version": "0.1.0",
+  "schema_version": "0.1.1",
   "target_dir": "examples/manhattan_midtown/output",
   "level": "full",
   "profile": null,
+  "overall_acceptance": "PASS",
   "assessments": {
     "geometry_validity": "PASS",
     "terrain_suitability": "PASS",
@@ -11,16 +12,16 @@
     "solver_acceptance": "NOT_APPLICABLE"
   },
   "evidence_hashes": {
-    "buildings.stl": "e6d0a710acc5fd27a89b6b6f1311c5d1c868e447aa9101b6baec7a18c153b404",
+    "buildings.stl": "0ae79d913bf5e5b4f8f033aee30c2b6eb77582e08ad62a55809e5047fa18ede2",
     "buildings.roles.uint8": "765e167facd112495d57fcd166c4bd4391dc8833924e899f2a148ee7667ce150",
     "buildings_catalog.parquet": "dabf7a7bd27ad6f910b2e7661f41701d011a98f1cdf818923c411a1f931638b3",
-    "building_members.parquet": "6492668c73c152ff62cf3cbb9a3d93cc9988f13b7472e948d7345b84d0d0109b",
-    "geometry_changes.parquet": "1d01b93fabd54acf9f22b557df1e724f764af8f1ed229b0a5db157a2f5f071ec",
-    "terrain.stl": "5cb6aaa6f3fd6a634b0082a97c576a3f83722faa6c6f6c6110b295c98d6b404d",
-    "buildings_above.obj": "a07feee895912fef8bb0921d7b9be4c7b83d7a370a2db9727b052576ad575857",
-    "manifest.json": "d889f800a9a2b2726d7dd17b5857acc729406ce84f76d876ec2dabef25f3067f"
+    "building_members.parquet": "36e7311f8e5205c88e1ef4a857716ff84c6b355ad37f29d4ad31b0bac1dc2a2b",
+    "geometry_changes.parquet": "14c48d2c4e49fe9fc5d13970081a6776084931fb80a78a46ae0fef4bff033050",
+    "terrain.stl": "1cd1354eb4e9bfac32e7aae0827ad0714e298b4da7fda58bb280c9b04a9d1a36",
+    "buildings_above.obj": "b2818084f7f1e98ce108fd79a43b8acb09a7e2e5f86eb0c0e5c23ad38d428847",
+    "manifest.json": "92e27c4c151bab694869bedc1bf4a12f33ce145755ed83f6687b67dc996aa60d"
   },
-  "elapsed_s": 2.2473,
+  "elapsed_s": 2.7575,
   "checks": [
     {
       "check": "canonical_artifacts_completeness",
@@ -28,8 +29,8 @@
       "status": "PASS",
       "required_for_full": true,
       "coverage": {
-        "tested": 5,
-        "total": 5,
+        "tested": 8,
+        "total": 8,
         "sampling": false
       },
       "metrics": {
@@ -38,9 +39,30 @@
           "buildings.stl",
           "buildings.roles.uint8",
           "buildings_catalog.parquet",
-          "manifest.json"
+          "building_members.parquet",
+          "geometry_changes.parquet",
+          "manifest.json",
+          "buildings_above.obj"
         ],
         "missing": []
+      },
+      "tolerances": {},
+      "findings": []
+    },
+    {
+      "check": "manifest_artifacts_integrity",
+      "category": "input_completeness",
+      "status": "PASS",
+      "required_for_full": true,
+      "coverage": {
+        "tested": 7,
+        "total": 7,
+        "sampling": false
+      },
+      "metrics": {
+        "declared_artifacts": 7,
+        "missing_declared": [],
+        "mismatched_sha256": []
       },
       "tolerances": {},
       "findings": []
@@ -94,7 +116,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.0 TERRAIN UNITS=m",
+        "header": "GEO2CFD v0.1.1 TERRAIN UNITS=m",
         "file_bytes": 70284,
         "triangles": 1404,
         "nan_or_inf_triangles": 0,
@@ -106,6 +128,7 @@
         "boundary_edges": 106,
         "boundary_loops": 1,
         "non_deg2_boundary_vertices": 0,
+        "self_intersecting_boundary_loops": 0,
         "xy_overlap_triangles": 0,
         "bbox_min_m": [
           -384.3821,
@@ -136,7 +159,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.0 EMBEDDED_SOLIDS UNITS=m",
+        "header": "GEO2CFD v0.1.1 EMBEDDED_SOLIDS UNITS=m",
         "file_bytes": 1722484,
         "triangles": 34448,
         "nan_or_inf_triangles": 0,
@@ -286,7 +309,10 @@
         "uncovered_triangles": 0,
         "role_span_mismatches": 0,
         "sha256_mismatches": 0,
+        "nonfinite_expected_volumes": 0,
         "per_group_volume_mismatches": 0,
+        "planar_evidence_parse_errors": 0,
+        "planar_evidence_missing": 0,
         "planar_reference_volume_mismatches": 0,
         "max_per_group_rel_vol_err": 0.0,
         "global_stl_volume_m3": 18462529.1381,
@@ -305,8 +331,8 @@
       "status": "PASS",
       "required_for_full": true,
       "coverage": {
-        "tested": 5835,
-        "total": 5835,
+        "tested": 11670,
+        "total": 11670,
         "sampling": false
       },
       "metrics": {
@@ -317,6 +343,12 @@
         "terrain_piercing_bottom_triangles": 0,
         "out_of_terrain_bottom_triangles": 0,
         "role_position_mismatches": 0,
+        "roof_triangles_total": 5835,
+        "terrain_piercing_roof_triangles": 0,
+        "out_of_terrain_roof_triangles": 0,
+        "roof_pierced_area_m2": 0.0,
+        "worst_roof_pierce_m": 0.0,
+        "min_roof_clearance_above_terrain_m": 3.0,
         "requested_embedding_depth_m": 4.0,
         "min_acceptable_embedding_depth_m": 2.5,
         "measured_min_embed_m": 4.0,
@@ -325,7 +357,9 @@
       },
       "tolerances": {
         "min_acceptable_embed_m": 2.5,
-        "uncovered_area_tol_m2": 0.0001
+        "uncovered_area_tol_m2": 0.0001,
+        "roof_pierce_tol_m": 0.05,
+        "allow_dsm_roof_overlap": false
       },
       "findings": []
     },
@@ -363,6 +397,8 @@
       "metrics": {
         "vertices": 13274,
         "segments": 15683,
+        "expected_segments": 15683,
+        "detached_from_buildings_vertices": 0,
         "total_length_m": 187773.2153,
         "underground_length_m": 0.0,
         "underground_segments": 0,
@@ -375,7 +411,8 @@
       },
       "tolerances": {
         "clearance_tol_m": 0.002,
-        "min_segment_len_m": 0.0
+        "min_segment_len_m": 0.0,
+        "building_attach_tol_m": 0.02
       },
       "findings": []
     },

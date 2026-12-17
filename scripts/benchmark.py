@@ -104,6 +104,7 @@ def _exec_phase(phase: str, yaml_rel: str) -> None:
             "elapsed_s": round(dt, 3),
             "triangles_per_s": round(n_tris / max(dt, 1e-6), 1),
             "peak_rss_MiB": round(rss_mib, 1),
+            "overall_acceptance": rep.overall_acceptance.value,
             "geometry_validity": rep.assessments[AssessmentCategory.GEOMETRY_VALIDITY].value,
             "terrain_suitability": rep.assessments[AssessmentCategory.TERRAIN_SUITABILITY].value,
         }
@@ -150,7 +151,7 @@ def main() -> None:
         )
 
     payload = {
-        "schema_version": "0.1.0",
+        "schema_version": "0.1.1",
         "environment": {
             "platform": platform.platform(),
             "python": sys.version.split()[0],
@@ -162,7 +163,7 @@ def main() -> None:
         },
         "benchmarks": rows,
     }
-    out_p = REPO_ROOT / "docs" / "showcases" / "benchmarks_v0_1_0.json"
+    out_p = REPO_ROOT / "docs" / "showcases" / "benchmarks_v0_1_1.json"
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print("Wrote benchmarks:", out_p)

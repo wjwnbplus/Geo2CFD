@@ -45,6 +45,41 @@ class SelectedCRS:
     convergence_variation_deg: float
     crosses_antimeridian: bool
     crosses_utm_zone: bool
+    horizontal_unit_name: str = "metre"
+    horizontal_unit_to_m: float = 1.0
+
+
+def _inspect_projected_crs_units(crs_str: str) -> tuple[str, float]:
+    """Validate that ``crs_str`` is a projected CRS with isotropic linear horizontal axes -> (unit_name, to_m)."""
+    try:
+        crs = pyproj.CRS.from_user_input(crs_str)
+    except Exception as exc:
+        raise UnsupportedDomainCRSError(f"Invalid horizontal_crs={crs_str!r}: {exc}") from exc
+
+    if not crs.is_projected:
+        raise UnsupportedDomainCRSError(
+            f"horizontal_crs={crs_str!r} is NOT a projected CRS (type={crs.type_name!r}). "
+            f"Geographic/angular CRSs such as EPSG:4326 cannot be used for metric Cartesian CFD domains; "
+            f"supply a projected CRS or 'auto'."
+        )
+
+    axes = list(crs.axis_info or ())
+    if len(axes) < 2:
+        raise UnsupportedDomainCRSError(f"Projected CRS {crs_str!r} does not define two horizontal linear axes.")
+
+    ax0, ax1 = axes[0], axes[1]
+    f0 = ax0.unit_conversion_factor
+    f1 = ax1.unit_conversion_factor
+    if f0 is None or f1 is None or not (math.isfinite(float(f0)) and math.isfinite(float(f1))) or f0 <= 0.0 or f1 <= 0.0:
+        raise UnsupportedDomainCRSError(
+            f"Projected CRS {crs_str!r} has invalid horizontal axis unit conversion factors ({f0}, {f1})."
+        )
+    if abs(float(f0) - float(f1)) > 1e-9:
+        raise UnsupportedDomainCRSError(
+            f"Projected CRS {crs_str!r} has anisotropic horizontal axis units ({ax0.unit_name}={f0}, {ax1.unit_name}={f1})."
+        )
+    unit_name = str(ax0.unit_name or "metre")
+    return unit_name, float(f0)
 
 
 def _normalize_lon_span(lon_min: float, lon_max: float) -> tuple[float, float, float, bool]:
@@ -118,6 +153,7 @@ def select_metric_crs(
     pts = _sample_aoi_lonlat(lo0, lat_min, lo1_unw, lat_max)
 
     if preferred_crs is not None and preferred_crs.lower() != "auto":
+        unit_name, unit_to_m = _inspect_projected_crs_units(preferred_crs)
         max_d, conv_c, conv_v = _eval_crs_factors(preferred_crs, pts, lon_c, lat_c)
         return SelectedCRS(
             crs_str=preferred_crs,
@@ -129,6 +165,8 @@ def select_metric_crs(
             convergence_variation_deg=conv_v,
             crosses_antimeridian=crosses_am,
             crosses_utm_zone=False,
+            horizontal_unit_name=unit_name,
+            horizontal_unit_to_m=unit_to_m,
         )
 
     # Determine UTM zones at endpoints and center
@@ -240,11 +278,12 @@ def build_domain_spec_from_lonlat(
 
     lo0, lo1_unw, _, _ = _normalize_lon_span(lon_min, lon_max)
     sample_pts = _sample_aoi_lonlat(lo0, lat_min, lo1_unw, lat_max)
+    unit_to_m = float(sel.horizontal_unit_to_m)
     es, ns = [], []
     for lo, la in sample_pts:
         e, n = tf_proj.transform(lo, la)
-        es.append(float(e))
-        ns.append(float(n))
+        es.append(float(e) * unit_to_m)
+        ns.append(float(n) * unit_to_m)
     e_min, e_max = min(es), max(es)
     n_min, n_max = min(ns), max(ns)
 
@@ -295,6 +334,8 @@ def build_domain_spec_from_lonlat(
         vertical_offset_m=vertical_offset_m,
         meridian_convergence_deg=sel.meridian_convergence_deg,
         convergence_variation_deg=sel.convergence_variation_deg,
+        horizontal_unit_name=sel.horizontal_unit_name,
+        horizontal_unit_to_m=sel.horizontal_unit_to_m,
     )
     spec = DomainSpec(
         requested_aoi_local=req_local,

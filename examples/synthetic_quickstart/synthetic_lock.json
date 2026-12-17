@@ -1,0 +1,26 @@
+{
+  "schema_version": "0.1.1",
+  "project_name": "synthetic_quickstart",
+  "generated_utc": "2026-12-17T00:00:00+00:00",
+  "aoi_lonlat": [
+    0.0,
+    0.0,
+    0.004,
+    0.004
+  ],
+  "inputs": {
+    "osm": {
+      "provider": "synthetic_original",
+      "dataset": "Geo2CFD Synthetic Urban Complex (MIT)",
+      "release": "v0.1.1",
+      "path": "synthetic_osm.json",
+      "sha256": "e1393a993b063d2028ed9448ee46e304b2104aec3e7b70eef9f7104079006f97",
+      "license": "MIT",
+      "attribution": "Original synthetic geometry fixture by Geo2CFD Contributors (MIT License)",
+      "completeness": {
+        "status": "complete",
+        "failures": []
+      }
+    }
+  }
+}

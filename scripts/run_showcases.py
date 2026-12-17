@@ -242,8 +242,12 @@ def run_showcase(name: str, yaml_rel: str, title: str, *, is_regional: bool = Fa
     yaml_path = REPO_ROOT / yaml_rel
     cfg = ProjectConfig.from_yaml(yaml_path)
     lock_p = cfg.base_dir / "inputs.lock.json"
-    if skip_fetch and lock_p.exists():
-        print(f"\n=== [{name}] Reusing cached inputs.lock.json ===", flush=True)
+    if skip_fetch:
+        if not lock_p.exists():
+            raise FileNotFoundError(
+                f"--offline was requested for showcase '{name}', but lockfile is missing: {lock_p}"
+            )
+        print(f"\n=== [{name}] Reusing cached inputs.lock.json (strict offline) ===", flush=True)
     else:
         print(f"\n=== [{name}] Fetching inputs ===", flush=True)
         lock_payload = fetch_project_inputs(cfg)
@@ -267,7 +271,7 @@ def run_showcase(name: str, yaml_rel: str, title: str, *, is_regional: bool = Fa
     )
     rep_dict = rep.to_dict()
     try:
-        rep_dict["target_dir"] = Path(rep_dict["target_dir"]).resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+        rep_dict["target_dir"] = pathlib.Path(rep_dict["target_dir"]).resolve().relative_to(REPO_ROOT.resolve()).as_posix()
     except Exception:
         pass
     SHOWCASE_DOCS_DIR.mkdir(parents=True, exist_ok=True)
@@ -276,14 +280,25 @@ def run_showcase(name: str, yaml_rel: str, title: str, *, is_regional: bool = Fa
     )
     print("  Assessments:", rep_dict["assessments"], flush=True)
 
+    q_audit = build_res.audits.get("quarantine") or {}
+    bld_q = next((c["metrics"] for c in rep_dict["checks"] if c["check"] == "buildings_stl_structure_and_quality"), {})
     summary = {
         "showcase": name,
         "recipe": yaml_rel,
         "groups_built": build_res.groups_built,
         "groups_quarantined": build_res.groups_quarantined,
+        "quarantined_total_area_m2": q_audit.get("quarantined_total_area_m2", 0.0),
+        "quarantined_max_height_m": q_audit.get("quarantined_max_height_m", 0.0),
         "total_triangles": build_res.total_triangles,
+        "quality_metrics": {
+            "bad_quality_union_tris": bld_q.get("bad_quality_union_tris"),
+            "max_ar": bld_q.get("max_ar"),
+            "min_angle_deg": bld_q.get("min_angle_deg"),
+            "min_edge_len_m": bld_q.get("min_edge_len_m"),
+        },
         "build_elapsed_s": build_res.elapsed_s,
         "verify_elapsed_s": rep_dict["elapsed_s"],
+        "overall_acceptance": rep_dict["overall_acceptance"],
         "assessments": rep_dict["assessments"],
         "terrain_mode": build_res.manifest["terrain"]["mode"],
         "terrain_suitability": build_res.manifest["terrain"]["suitability"],
@@ -292,8 +307,9 @@ def run_showcase(name: str, yaml_rel: str, title: str, *, is_regional: bool = Fa
     }
 
     if is_regional:
-        # Run experimental regional thinning + disjoint inventory audit
+        # Run experimental regional thinning + disjoint inventory audit with actual meridian convergence!
         dom_d = build_res.manifest["domain"]["delivered_domain_local"]
+        merid_conv = float(build_res.manifest["domain"]["local_transform"].get("meridian_convergence_deg", 0.0))
         ext = Extent2D(dom_d["xmin"], dom_d["ymin"], dom_d["xmax"], dom_d["ymax"])
         t_surf, _ = build_flat_terrain(ext, resolution_m=cfg.terrain.resolution_m)
         reg_dir = build_res.output_dir / "regional_experimental"
@@ -311,6 +327,7 @@ def run_showcase(name: str, yaml_rel: str, title: str, *, is_regional: bool = Fa
             ext,
             reg_dir,
             config=reg_cfg,
+            meridian_convergence_deg=merid_conv,
         )
         inv_chk = verify_regional_disjoint_inventory(
             build_res.output_dir / CANONICAL_FILES["buildings_stl"],

@@ -358,11 +358,74 @@ def write_canonical_artifact_dir(
 
     pq.write_table(pa.Table.from_pylist(rows), out_dir / CANONICAL_FILES["buildings_catalog"])
 
+    member_rows = [
+        {
+            "group_id": str(g["group_id"]),
+            "src_id": str(g["group_id"]),
+            "parent_id": "",
+            "source": "synthetic",
+            "height_origin_source": "synthetic",
+            "source_version": 1,
+            "raw_height_str": "",
+            "height_parse_status": "valid",
+            "height_m": 20.0,
+            "min_height_m": 0.0,
+            "raw_min_height_m": 0.0,
+            "is_part": False,
+            "height_source_tier": "Tier2_explicit_height",
+            "height_source_detail": "explicit:synthetic",
+            "height_plausibility_flagged": False,
+            "donor_count_effective": 0.0,
+            "donor_q10_m": None,
+            "donor_q90_m": None,
+            "source_lineage_json": "[]",
+        }
+        for g in groups
+    ]
+    pq.write_table(pa.Table.from_pylist(member_rows), out_dir / CANONICAL_FILES["building_members"])
+    empty_changes_schema = pa.schema(
+        [
+            ("group_id", pa.string()),
+            ("operation", pa.string()),
+            ("reason", pa.string()),
+            ("threshold", pa.string()),
+            ("affected_source_ids", pa.list_(pa.string())),
+            ("area_before_m2", pa.float64()),
+            ("area_after_m2", pa.float64()),
+            ("volume_before_m3", pa.float64()),
+            ("volume_after_m3", pa.float64()),
+            ("holes_before", pa.int32()),
+            ("holes_after", pa.int32()),
+            ("elevation_delta_m", pa.float64()),
+            ("changes_physical_connectivity", pa.bool_()),
+            ("original_wkb", pa.binary()),
+            ("resulting_wkb", pa.binary()),
+        ]
+    )
+    pq.write_table(
+        pa.Table.from_arrays([pa.array([], type=f.type) for f in empty_changes_schema], schema=empty_changes_schema),
+        out_dir / CANONICAL_FILES["geometry_changes"],
+    )
+
     if features is not None:
         write_obj_segments(features, out_dir / CANONICAL_FILES["features_obj"])
 
+    artifact_hashes: dict[str, str] = {}
+    for k in (
+        "buildings_stl",
+        "buildings_roles",
+        "buildings_catalog",
+        "building_members",
+        "geometry_changes",
+        "terrain_stl",
+        "features_obj",
+    ):
+        fp_art = out_dir / CANONICAL_FILES[k]
+        if fp_art.exists():
+            artifact_hashes[fp_art.name] = hashlib.sha256(fp_art.read_bytes()).hexdigest()
+
     manifest: dict[str, Any] = {
-        "schema_version": "0.1.0",
+        "schema_version": "0.1.1",
         "geometry_contract": GEOMETRY_CONTRACT_EMBEDDED_SOLIDS,
         "length_unit": "m",
         "buildings": {"closed": True, "oriented": True},
@@ -382,6 +445,11 @@ def write_canonical_artifact_dir(
             "requested_depth_m": 4.0,
             "min_acceptable_depth_m": 2.5,
         },
+        "features": {
+            "present": features is not None,
+            "segments": len(features) if features is not None else 0,
+        },
+        "artifacts_sha256": artifact_hashes,
     }
     if manifest_overrides:
         for k, v in manifest_overrides.items():

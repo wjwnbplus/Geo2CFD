@@ -18,6 +18,8 @@ class TerrainSuitability(str, Enum):
     """Explicit scientific suitability label for terrain+building combinations."""
 
     VALIDATED_BARE_EARTH = "validated_bare_earth"
+    METADATA_SUPPORTED_DTM = "metadata_supported_dtm"
+    USER_DECLARED_DTM = "user_declared_dtm"
     FLAT_IDEALIZED = "flat_idealized"
     UNVALIDATED = "unvalidated"
     REJECTED = "rejected"

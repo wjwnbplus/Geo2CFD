@@ -1,0 +1,91 @@
+{
+  "version": 0.6,
+  "generator": "Geo2CFD original MIT synthetic fixture",
+  "elements": [
+    {"type": "node", "id": 1, "lon": 0.0008, "lat": 0.0008},
+    {"type": "node", "id": 2, "lon": 0.0014, "lat": 0.0008},
+    {"type": "node", "id": 3, "lon": 0.0014, "lat": 0.0014},
+    {"type": "node", "id": 4, "lon": 0.0008, "lat": 0.0014},
+    {"type": "node", "id": 5, "lon": 0.0010, "lat": 0.0010},
+    {"type": "node", "id": 6, "lon": 0.0012, "lat": 0.0010},
+    {"type": "node", "id": 7, "lon": 0.0012, "lat": 0.0012},
+    {"type": "node", "id": 8, "lon": 0.0010, "lat": 0.0012},
+    {
+      "type": "way",
+      "id": 100,
+      "version": 1,
+      "nodes": [1, 2, 3, 4, 1],
+      "tags": {"building": "commercial", "height": "60", "name": "Synthetic Stepped Complex"}
+    },
+    {
+      "type": "way",
+      "id": 101,
+      "version": 1,
+      "nodes": [1, 2, 3, 4, 1],
+      "tags": {"building:part": "commercial", "height": "18"}
+    },
+    {
+      "type": "way",
+      "id": 102,
+      "version": 1,
+      "nodes": [5, 6, 7, 8, 5],
+      "tags": {"building:part": "commercial", "height": "60"}
+    },
+    {
+      "type": "relation",
+      "id": 1000,
+      "version": 1,
+      "tags": {"type": "building", "building": "commercial", "name": "Synthetic Stepped Complex"},
+      "members": [
+        {"type": "way", "ref": 100, "role": "outline"},
+        {"type": "way", "ref": 101, "role": "part"},
+        {"type": "way", "ref": 102, "role": "part"}
+      ]
+    },
+
+    {"type": "node", "id": 21, "lon": 0.0020, "lat": 0.0008},
+    {"type": "node", "id": 22, "lon": 0.0028, "lat": 0.0008},
+    {"type": "node", "id": 23, "lon": 0.0028, "lat": 0.0016},
+    {"type": "node", "id": 24, "lon": 0.0020, "lat": 0.0016},
+    {"type": "node", "id": 25, "lon": 0.0022, "lat": 0.0010},
+    {"type": "node", "id": 26, "lon": 0.0026, "lat": 0.0010},
+    {"type": "node", "id": 27, "lon": 0.0026, "lat": 0.0014},
+    {"type": "node", "id": 28, "lon": 0.0022, "lat": 0.0014},
+    {"type": "way", "id": 201, "version": 1, "nodes": [21, 22, 23, 24, 21]},
+    {"type": "way", "id": 202, "version": 1, "nodes": [25, 26, 27, 28, 25]},
+    {
+      "type": "relation",
+      "id": 2000,
+      "version": 1,
+      "tags": {"type": "multipolygon", "building": "residential", "height": "75 ft", "name": "Synthetic Courtyard"},
+      "members": [
+        {"type": "way", "ref": 201, "role": "outer"},
+        {"type": "way", "ref": 202, "role": "inner"}
+      ]
+    },
+
+    {"type": "node", "id": 31, "lon": 0.0014, "lat": 0.0010},
+    {"type": "node", "id": 32, "lon": 0.0020, "lat": 0.0010},
+    {"type": "node", "id": 33, "lon": 0.0020, "lat": 0.0012},
+    {"type": "node", "id": 34, "lon": 0.0014, "lat": 0.0012},
+    {
+      "type": "way",
+      "id": 301,
+      "version": 1,
+      "nodes": [31, 32, 33, 34, 31],
+      "tags": {"building:part": "bridge", "height": "16", "min_height": "10", "name": "Synthetic Skybridge"}
+    },
+
+    {"type": "node", "id": 41, "lon": 0.0012, "lat": 0.0024},
+    {"type": "node", "id": 42, "lon": 0.0018, "lat": 0.0024},
+    {"type": "node", "id": 43, "lon": 0.0018, "lat": 0.0029},
+    {"type": "node", "id": 44, "lon": 0.0012, "lat": 0.0029},
+    {
+      "type": "way",
+      "id": 401,
+      "version": 1,
+      "nodes": [41, 42, 43, 44, 41],
+      "tags": {"building": "train_station", "location": "underground", "name": "Synthetic Underground Metro"}
+    }
+  ]
+}

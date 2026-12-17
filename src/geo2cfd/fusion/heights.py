@@ -25,6 +25,7 @@ from scipy.spatial import cKDTree
 
 from geo2cfd.ingest.schema import NormalizedBuildingRecord
 from geo2cfd.ingest.units import FloorHeightModel
+from geo2cfd.policies.trust import SourceTrustPolicy
 
 
 @dataclass
@@ -37,6 +38,7 @@ class ResolvedBuildingRecord:
     height_source_tier: str
     height_source_detail: str
     height_supported: bool
+    height_origin_source: str = ""
     donor_q10_m: float | None = None
     donor_q90_m: float | None = None
     donor_count_effective: float = 0.0
@@ -373,6 +375,7 @@ def fuse_building_heights(
     parts: Sequence[NormalizedBuildingRecord],
     *,
     floor_height_model: FloorHeightModel | None = None,
+    trust_policy: SourceTrustPolicy | None = None,
     rejected_donor_ids: set[str] | None = None,
     configured_prior_by_class: dict[str, tuple[float, float, float]] | None = None,
     unresolved_policy: str = "configured_prior",
@@ -384,6 +387,7 @@ def fuse_building_heights(
 ) -> HeightFusionResult:
     """Resolve heights across buildings & parts using the 6-level source-aware fallback hierarchy."""
     fhm = floor_height_model or FloorHeightModel()
+    tp = trust_policy or SourceTrustPolicy()
     rejected = rejected_donor_ids or set()
     cfg_prior = configured_prior_by_class or {
         "residential": (6.0, 10.5, 22.0),
@@ -409,19 +413,35 @@ def fuse_building_heights(
     donor_par_l: list[str] = []
 
     for idx, rec in enumerate(all_records):
-        if rec.h_exact_m is not None and rec.h_exact_m >= min_height_m:
+        h_origin = rec.height_origin_source or rec.source
+        origin_is_low_trust = tp.rank_of(h_origin) <= tp.low_trust_max_rank
+        # Reject flagged low-trust height anomalies from explicit Tier 1/2 (fall back to levels/donor/prior! P1-5)
+        allow_explicit = (
+            rec.h_exact_m is not None
+            and rec.h_exact_m >= min_height_m
+            and not (rec.plausibility_flagged and origin_is_low_trust)
+        )
+        if allow_explicit:
+            assert rec.h_exact_m is not None
             tier = "Tier1_explicit_part" if rec.is_part else "Tier2_explicit_height"
             h_val = float(rec.h_exact_m)
             mh = float(rec.min_height_m) if (rec.min_height_m > 0.0 and h_val - rec.min_height_m >= 1.5) else 0.0
+            detail_prefix = "enriched" if h_origin != rec.source else "explicit"
             prelim[idx] = ResolvedBuildingRecord(
                 record=rec,
                 height_m=h_val,
                 min_height_m=mh,
                 height_source_tier=tier,
-                height_source_detail=f"explicit:{rec.source}",
-                height_supported=True,
+                height_source_detail=f"{detail_prefix}:{h_origin}",
+                height_supported=(not rec.plausibility_flagged) and (not origin_is_low_trust),
+                height_origin_source=h_origin,
             )
-            if (not rec.is_part) and (rec.src_id not in rejected) and (not rec.plausibility_flagged):
+            if (
+                (not rec.is_part)
+                and (rec.src_id not in rejected)
+                and (not rec.plausibility_flagged)
+                and (not origin_is_low_trust)
+            ):
                 c = rec.geom.centroid
                 donor_pts_l.append((float(c.x), float(c.y)))
                 donor_hs_l.append(h_val)
@@ -439,6 +459,7 @@ def fuse_building_heights(
                 height_source_tier="Tier3_levels_model",
                 height_source_detail=f"levels({rec.levels:.1f})*{fhm.name}",
                 height_supported=True,
+                height_origin_source=rec.source,
             )
             if (not rec.is_part) and (rec.src_id not in rejected):
                 c = rec.geom.centroid
@@ -544,6 +565,7 @@ def fuse_building_heights(
             height_source_tier=tier_name,
             height_source_detail=f"{branch}:neff={n_eff:.1f}",
             height_supported=False,
+            height_origin_source=branch,
             donor_q10_m=q10,
             donor_q90_m=q90,
             donor_count_effective=n_eff,
