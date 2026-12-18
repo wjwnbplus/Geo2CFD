@@ -13,7 +13,7 @@ Design invariants:
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 import math
 from typing import Any, Sequence
@@ -179,6 +179,7 @@ def suppress_outlines_covered_by_parts(
     trust_policy: SourceTrustPolicy | None = None,
     floor_height_model: FloorHeightModel | None = None,
     part_outline_cover_threshold: float = 0.70,
+    explicit_only: bool = False,
     allow_thin_soffit_grounding: bool = False,
     resolved_intervals_by_src_id: dict[str, tuple[float, float]] | None = None,
 ) -> tuple[list[NormalizedBuildingRecord], int, list[dict[str, Any]]]:
@@ -225,7 +226,7 @@ def suppress_outlines_covered_by_parts(
             if k:
                 b_keys.add(str(k))
         matched_children = [
-            p.src_id
+            p
             for pk in sorted(b_keys)
             for p in parts_by_parent.get(pk, ())
             if tp.rank_of(p.source) >= b_rank
@@ -237,12 +238,15 @@ def suppress_outlines_covered_by_parts(
                     "outline_src_id": b.src_id,
                     "outline_source": b.source,
                     "reason": "explicit_parent_id_parts",
-                    "coverage": 1.0,
-                    "replacing_part_ids": sorted(set(matched_children))[:10],
+                    "coverage": round(b.geom.intersection(unary_union([p.geom for p in matched_children])).area / max(float(b.geom.area), 1e-9), 4),
+                    "replacing_part_ids": sorted({p.src_id for p in matched_children})[:10],
                 }
             )
             continue
 
+        if explicit_only:
+            kept_bldgs.append(b)
+            continue
         hits = part_tree.query(b.geom, predicate="intersects")
         if len(hits) > 0:
             eligible_geoms = []
@@ -402,6 +406,8 @@ def deduplicate_sources_with_tombstones(
     pri_p = _filter_tombstones(primary_parts)
     sec_b = _filter_tombstones(secondary_buildings)
     sec_p = _filter_tombstones(secondary_parts)
+    sec_b_count = Counter(r.source_object_id or r.src_id for r in secondary_buildings)
+    sec_p_count = Counter(r.source_object_id or r.src_id for r in secondary_parts)
 
     # 2. Freeze primary evidence; collect enrichment donors without mutating records in-place during matching!
     n_id_dedup = 0
@@ -444,7 +450,8 @@ def deduplicate_sources_with_tombstones(
                 continue
             ia = float(pb.geom.intersection(sb.geom).area)
             iou_v = ia / max(float(pb.geom.area) + float(sb.geom.area) - ia, 1.0)
-            if len(cand_p_idxs) == 1 or iou_v > 0.0:
+            single = len(cand_p_idxs) == 1 and sec_b_count[sb.source_object_id or sb.src_id] == 1
+            if single or iou_v > 0.0:
                 if iou_v > best_iou:
                     best_iou = iou_v
                     best_pi = pi
@@ -649,7 +656,8 @@ def deduplicate_sources_with_tombstones(
                     continue
                 if not _records_vertically_compete(pp, sp, fhm):
                     continue
-                if len(id_cands) == 1 or float(pp.geom.intersection(sp.geom).area) > 0.0:
+                single = len(id_cands) == 1 and sec_p_count[sp.source_object_id or sp.src_id] == 1
+                if single or float(pp.geom.intersection(sp.geom).area) > 0.0:
                     dup = True
                     break
 

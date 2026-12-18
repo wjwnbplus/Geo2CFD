@@ -24,6 +24,7 @@ from typing import Any, Callable, TypeVar
 
 import numpy as np
 import pyarrow.parquet as pq
+from pyproj import CRS
 
 from geo2cfd.constants import (
     CANONICAL_FILES,
@@ -139,7 +140,10 @@ def _parse_finite_manifest_number(raw: Any, field_name: str, *, min_val: float |
     """Strictly parse a JSON number from manifest (rejects bool, strings like 'NaN', None, NaN, Inf)."""
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None, f"Manifest field '{field_name}' must be a finite JSON number, got {type(raw).__name__}: {raw!r}."
-    val = float(raw)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None, f"Manifest field '{field_name}' is outside the finite float range."
     if not math.isfinite(val):
         return None, f"Manifest field '{field_name}' must be finite, got {raw!r}."
     if min_val is not None and val < min_val:
@@ -223,8 +227,8 @@ def _validate_manifest_terrain_consistency(terrain_meta: dict[str, Any]) -> list
         errs.append(
             f"Manifest terrain.experimental_dsm_override=true requires suitability='unvalidated', got {suit_str!r}."
         )
-    if exp_raw is True and mode_str == TerrainMode.FLAT.value:
-        errs.append("Manifest terrain.experimental_dsm_override=true is incompatible with mode='flat'.")
+    if exp_raw is True and mode_str != TerrainMode.DSM.value:
+        errs.append("Manifest terrain.experimental_dsm_override=true requires mode='dsm'.")
     return errs
 
 
@@ -268,6 +272,8 @@ def _recompute_terrain_content_sha256_independent(
                 f"{TERRAIN_WATER_STATE_FILE} length ({len(raw_ws)}) != terrain grid nodes ({ny * nx})."
             ]
         ws = np.frombuffer(raw_ws, dtype=np.uint8).reshape((ny, nx))
+        if np.any(ws > 3):
+            errs.append("Invalid terrain water_state code outside 0..3.")
     elif ws_mode == "constant_land":
         if ws_path.exists():
             errs.append(f"Unexpected {TERRAIN_WATER_STATE_FILE} present while terrain.water_state_mode='constant_land'.")
@@ -304,12 +310,19 @@ def _recompute_terrain_content_sha256_independent(
     return h.hexdigest(), errs
 
 
+def _read_json(path: pathlib.Path) -> Any:
+    def reject(token: str):
+        raise ValueError(f"Non-finite JSON constant: {token}")
+
+    return json.loads(path.read_text(encoding="utf-8"), parse_constant=reject)
+
+
 def _load_manifest(output_dir: pathlib.Path) -> tuple[dict[str, Any] | None, str | None]:
     mpath = output_dir / CANONICAL_FILES["manifest"]
     if not mpath.exists():
         return None, f"Missing manifest file: {mpath.name}"
     try:
-        data = json.loads(mpath.read_text(encoding="utf-8"))
+        data = _read_json(mpath)
         if not isinstance(data, dict):
             return None, "manifest.json root is not a JSON object."
         return data, None
@@ -627,6 +640,8 @@ def _evaluate_contract_and_completeness(
             )
 
         # Enforce bundle_kind vs pipeline_audits_required consistency (H17)
+        if is_pipeline_bundle and manifest.get("pipeline_audits_required") is not True:
+            findings.append("Pipeline bundles require boolean pipeline_audits_required=true.")
         if bundle_kind_raw is not None:
             bk = str(bundle_kind_raw).strip().lower()
             if bk not in ("pipeline", "canonical"):
@@ -677,7 +692,9 @@ def _evaluate_contract_and_completeness(
             f_sec = sections["features"]
             if not isinstance(f_sec.get("present"), bool):
                 findings.append(f"Manifest features.present must be boolean, got {f_sec.get('present')!r}.")
-            elif f_sec.get("present") is True and "segments" in f_sec:
+            elif f_sec.get("present") is False and (output_dir / CANONICAL_FILES["features_obj"]).exists():
+                findings.append("features.present=false conflicts with an existing feature OBJ.")
+            elif f_sec.get("present") is True:
                 seg_v = f_sec.get("segments")
                 if isinstance(seg_v, bool) or not isinstance(seg_v, int) or seg_v < 0:
                     findings.append(f"Manifest features.segments must be a non-negative integer, got {seg_v!r}.")
@@ -699,9 +716,16 @@ def _evaluate_contract_and_completeness(
                     hcrs = lt_m.get("horizontal_crs")
                     if not isinstance(hcrs, str) or not hcrs.strip():
                         findings.append("Manifest domain.local_transform.horizontal_crs must be a non-empty string.")
+                    else:
+                        try:
+                            crs = CRS.from_user_input(hcrs)
+                            if crs.is_geographic or not crs.is_projected:
+                                findings.append("domain.local_transform.horizontal_crs must be projected.")
+                        except Exception as exc:
+                            findings.append(f"Invalid domain.local_transform.horizontal_crs: {exc}")
                     for nf in ("origin_easting_m", "origin_northing_m", "vertical_offset_m"):
-                        if nf in lt_m:
-                            _, nerr = _parse_finite_manifest_number(lt_m[nf], f"domain.local_transform.{nf}")
+                        if nf in lt_m or nf != "vertical_offset_m":
+                            _, nerr = _parse_finite_manifest_number(lt_m.get(nf), f"domain.local_transform.{nf}")
                             if nerr:
                                 findings.append(nerr)
                     if "horizontal_unit_to_m" in lt_m:
@@ -761,7 +785,7 @@ def _cross_check_pipeline_audits(
             audit_findings.append(f"Required pipeline audit file missing: {af_name}")
             continue
         try:
-            parsed = json.loads(af_p.read_text(encoding="utf-8"))
+            parsed = _read_json(af_p)
             audit_tested += 1
             if not isinstance(parsed, exp_type):
                 audit_findings.append(
@@ -771,6 +795,14 @@ def _cross_check_pipeline_audits(
                 parsed_audits[af_name] = parsed
         except Exception as exc:
             audit_findings.append(f"Audit file {af_name} is not valid JSON: {exc}")
+
+    for name, keys in (
+        ("fusion_and_height_audit.json", {"ingest_stats", "dedup_stats", "height_stats"}),
+        ("underground_audit.json", {"tombstones_count", "uncertain_count", "suppressed_by_tombstone_count", "suppressed_records"}),
+    ):
+        missing = keys.difference(parsed_audits.get(name, {}))
+        if missing:
+            audit_findings.append(f"{name} missing required keys {sorted(missing)}.")
 
     # Cross-check attribution_report.json against manifest.attribution
     if "attribution_report.json" in parsed_audits and "attribution" in manifest:
@@ -964,46 +996,44 @@ def verify_artifact_directory(
     checks: list[CheckResult] = []
     hashes: dict[str, str] = {}
 
-    for _key, fname in CANONICAL_FILES.items():
-        p = output_dir / fname
-        if p.exists() and p.is_file() and not p.is_symlink():
-            hashes[fname] = sha256_file(p)
+    def _initial_checks():
+        for _key, fname in CANONICAL_FILES.items():
+            p = output_dir / fname
+            if p.exists() and p.is_file() and not p.is_symlink():
+                hashes[fname] = sha256_file(p)
 
-    manifest, manifest_err = _load_manifest(output_dir)
-    comp_check, hash_check, source_rel_check, contract_check, is_pipeline_bundle = _evaluate_contract_and_completeness(
-        output_dir, manifest, manifest_err, hashes
-    )
-    checks.append(comp_check)
-    checks.append(hash_check)
-    checks.append(source_rel_check)
-    checks.append(contract_check)
-    terrain_suit_check = _evaluate_terrain_suitability(manifest)
-    checks.append(terrain_suit_check)
+        manifest, manifest_err = _load_manifest(output_dir)
+        comp_check, hash_check, source_rel_check, contract_check, is_pipeline_bundle = _evaluate_contract_and_completeness(
+            output_dir, manifest, manifest_err, hashes
+        )
+        checks.append(comp_check)
+        checks.append(hash_check)
+        checks.append(source_rel_check)
+        checks.append(contract_check)
+        terrain_suit_check = _evaluate_terrain_suitability(manifest)
+        checks.append(terrain_suit_check)
 
-    # Extract embedding & terrain mode from manifest with strict finite numeric validation
-    emb_meta = (manifest or {}).get("embedding")
-    req_embed_val = DEFAULT_EMBED_TARGET_M
-    min_acc_embed_val = DEFAULT_MIN_ACCEPTABLE_EMBED_M
-    emb_valid = True
-    if isinstance(emb_meta, dict):
-        rv, _ = _parse_finite_manifest_number(emb_meta.get("requested_depth_m"), "embedding.requested_depth_m", min_val=0.0)
-        mv, _ = _parse_finite_manifest_number(emb_meta.get("min_acceptable_depth_m"), "embedding.min_acceptable_depth_m", min_val=0.0)
-        if rv is not None:
-            req_embed_val = rv
-        else:
-            emb_valid = False
-        if mv is not None:
-            min_acc_embed_val = mv
-        else:
-            emb_valid = False
-    else:
-        emb_valid = False
-    req_embed_m = req_embed_val
-    min_acc_embed_m = min_acc_embed_val
-    terrain_meta = (manifest or {}).get("terrain")
-    terrain_mode_str = str(terrain_meta.get("mode", "")).lower() if isinstance(terrain_meta, dict) else ""
-    raw_dsm_override = terrain_meta.get("experimental_dsm_override", False) if isinstance(terrain_meta, dict) else False
-    is_dsm_override = (terrain_mode_str == TerrainMode.DSM.value) and (raw_dsm_override is True)
+        embedding = _safe_dict(manifest, "embedding")
+        req, _ = _parse_finite_manifest_number(embedding.get("requested_depth_m"), "embedding.requested_depth_m", min_val=0)
+        minimum, _ = _parse_finite_manifest_number(embedding.get("min_acceptable_depth_m"), "embedding.min_acceptable_depth_m", min_val=0)
+        terrain_meta = _safe_dict(manifest, "terrain")
+        dsm = (terrain_meta.get("mode") == TerrainMode.DSM.value
+               and terrain_meta.get("experimental_dsm_override") is True)
+        return manifest, is_pipeline_bundle, terrain_suit_check, req, minimum, dsm
+
+    initial, error = _run_checked_stage("manifest_initial_checks", AssessmentCategory.INPUT_COMPLETENESS, _initial_checks)
+    if initial is None:
+        assert error is not None
+        checks.append(error)
+        return VerificationReport(
+            target_dir=str(output_dir), level=level, profile=profile, checks=tuple(checks),
+            assessments={cat: _aggregate_category(checks, cat, level) for cat in AssessmentCategory},
+            overall_acceptance=VerificationStatus.FAIL, evidence_hashes=hashes, elapsed_s=time.perf_counter() - t0,
+        )
+    manifest, is_pipeline_bundle, terrain_suit_check, req, minimum, is_dsm_override = initial
+    emb_valid = req is not None and minimum is not None
+    req_embed_m = req if req is not None else DEFAULT_EMBED_TARGET_M
+    min_acc_embed_m = minimum if minimum is not None else DEFAULT_MIN_ACCEPTABLE_EMBED_M
 
     # 1. Terrain STL (wrapped under structured exception boundary)
     terrain_path = output_dir / CANONICAL_FILES["terrain_stl"]
@@ -1127,6 +1157,7 @@ def verify_artifact_directory(
                     catalog_path,
                     roles=roles_arr,
                     members_path=members_path,
+                    requested_embed_m=req_embed_m,
                     require_planar_evidence=(not is_quick),
                     check_footprints=(not is_quick),
                 ),
@@ -1246,16 +1277,18 @@ def verify_artifact_directory(
                                 f"Manifest terrain.stl_sha256 ({decl_t_stl_sha}) disagrees with actual terrain.stl SHA256 ({act_t_sha})."
                             )
                     decl_t_content_sha = t_meta.get("content_sha256")
-                    if decl_t_content_sha is not None and terrain_mesh is not None:
+                    if is_pipeline_bundle:
+                        for key in ("content_sha256", "stl_sha256", "grid_shape", "resolution_m"):
+                            if t_meta.get(key) is None:
+                                sem_findings.append(f"Pipeline manifest missing terrain.{key}.")
+                    if terrain_mesh is not None:
                         rec_c_sha, c_errs = _recompute_terrain_content_sha256_independent(terrain_mesh, output_dir, t_meta)
                         sem_findings.extend(c_errs)
-                        if rec_c_sha is not None and str(decl_t_content_sha).lower() != rec_c_sha.lower():
-                            # Allow legacy synthetic fixtures where content_sha256 == stl_sha256 when water_state_mode is absent
-                            if not ("water_state_mode" not in t_meta and act_t_sha and str(decl_t_content_sha).lower() == act_t_sha.lower()):
-                                sem_findings.append(
-                                    f"Manifest terrain.content_sha256 ({decl_t_content_sha}) disagrees with independently "
-                                    f"reconstructed terrain grid hash ({rec_c_sha})."
-                                )
+                        if rec_c_sha is not None and decl_t_content_sha is not None and str(decl_t_content_sha).lower() != rec_c_sha:
+                            sem_findings.append(
+                                f"Manifest terrain.content_sha256 ({decl_t_content_sha}) disagrees with independently "
+                                f"reconstructed terrain grid hash ({rec_c_sha})."
+                            )
 
                 # Domain delivered_domain_local vs actual terrain.stl XY bounding box cross-check
                 dom_m = manifest.get("domain")
@@ -1391,7 +1424,7 @@ def verify_artifact_directory(
             elif not reg_manifest_path.is_file() or reg_manifest_path.is_symlink():
                 findings.append("regional_experimental/regional_manifest.json is not a regular file.")
             else:
-                parsed_raw = json.loads(reg_manifest_path.read_text(encoding="utf-8"))
+                parsed_raw = _read_json(reg_manifest_path)
                 if not isinstance(parsed_raw, dict):
                     findings.append(
                         f"regional_manifest.json root must be a JSON object, got {type(parsed_raw).__name__}."

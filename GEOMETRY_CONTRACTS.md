@@ -1,4 +1,4 @@
-# Geometry Contracts (`v0.1.6`)
+# Geometry Contracts (`v0.1.7`)
 
 Geo2CFD is strictly **solver-independent**. Rather than making vague claims of universal "CFD readiness" or "watertight domain" compatibility, every output directory declares an explicit, machine-readable geometry contract in `manifest.json`.
 
@@ -21,6 +21,12 @@ In `v0.1.x`, Geo2CFD ships **only** the `embedded_solids` contract:
 - **Buildings (`buildings.stl`)**: Individually closed, outward-oriented, 2-manifold stepped shells with zero boundary edges, zero non-manifold edges, zero circular vertex-link pinches, positive signed volume per connected shell, zero 3D triangle-triangle self-intersections, and zero strictly nested closed shells.
 - **Terrain (`terrain.stl`)**: An open, single-valued, upward-oriented piecewise-linear surface with exactly 1 outer boundary loop. Both `flat` and raster (`dtm`/`dsm`) terrain modes apply the identical local datum transform `z_local = z_world - vertical_offset_m`. When a non-constant-land water mask is active, `terrain.water_state.uint8` is emitted alongside `terrain.stl` so independent verification can reconstruct `terrain.content_sha256` verbatim.
 - **Assembly**: Grounded buildings intentionally penetrate beneath `terrain.stl` by a configurable embedding depth, while elevated components (`min_height`) sit strictly above `terrain.stl` as `ROLE_SOFFIT` undersides. **The combined union of `buildings.stl` + `terrain.stl` is intentionally non-conformal and is NOT a closed fluid volume.**
+
+**Vertical geometry in v0.1.7**. Both Z clustering passes veto snaps that would close an open interval on a shared face. The existing 0.001 m interval union tolerance still applies. Components whose top and bottom collapse at float32 precision are rejected. Only parts intersecting the requested AOI and retaining a component of at least 4 m² after applicable clipping can replace an outline.
+
+The default `roof_pierce_tol_m = 0.05 m` also applies to `shenzhen-v31`. Physical roof penetration above 0.0001 m is counted separately. Only penetration exceeding the engineering tolerance fails the roof check, except under an explicit DSM override.
+
+Leave the optional FABDEM water heuristic off on flat plains, airports and engineered platforms. Low relief can mimic inland water. Use vetted water polygons where available. Only the low-level CRS API supports crossing 180 degrees longitude. YAML projects require a single ordered longitude interval.
 
 Machine-readable block emitted in `manifest.json`:
 

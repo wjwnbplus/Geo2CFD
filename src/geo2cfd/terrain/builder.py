@@ -60,13 +60,18 @@ def inspect_raster_surface_classification(raster_path: pathlib.Path) -> str:
             tags.update({f"b{b}_{k}": v for k, v in src.tags(b).items()})
         descs = [d for d in (src.descriptions or ()) if d]
 
+    combined = " ".join(str(v) for v in list(tags.values()) + descs).lower()
+    explicit = {str(tags.get(k, "")).strip().lower() for k in ("SURFACE_TYPE", "GEO2CFD_SURFACE_TYPE")}
+    if explicit & {"dtm", "bare_earth", "bare_earth_dtm"} and any(
+        marker in combined for marker in DSM_TAG_MARKERS
+    ):
+        return "conflicting"
     explicit_type = str(tags.get("GEO2CFD_SURFACE_TYPE", tags.get("SURFACE_TYPE", ""))).strip().lower()
     if explicit_type in ("dsm", "digital_surface_model"):
         return "dsm"
     if explicit_type in ("dtm", "bare_earth", "bare_earth_dtm"):
         return "dtm"
 
-    combined = " ".join(str(v) for v in list(tags.values()) + descs).lower()
     for marker in DSM_TAG_MARKERS:
         if marker in combined:
             return "dsm"
@@ -201,6 +206,7 @@ def build_terrain_from_raster(
     water_state: np.ndarray | None = None,
     fabdem_water_profile: bool = False,
     ground_reference_method: GroundReferenceMethod = GroundReferenceMethod.SAMPLE_MEDIAN,
+    retain_world_z: bool = False,
     name: str | None = None,
 ) -> tuple[TerrainSurface, TerrainContract, dict[str, Any]]:
     """Load and reproject a GeoTIFF onto the exact affine domain grid with P0 DSM & nodata guardrails."""
@@ -222,6 +228,8 @@ def build_terrain_from_raster(
         )
 
     detected = inspect_raster_surface_classification(raster_path)
+    if detected == "conflicting":
+        raise TerrainGuardrailError(f"Conflicting DTM and DSM metadata in {raster_path.name}.")
     if mode == TerrainMode.DTM and detected == "dsm":
         if explicit_buildings and not experimental_dsm_override:
             raise TerrainGuardrailError(
@@ -298,6 +306,7 @@ def build_terrain_from_raster(
         y_local,
         z_su.astype(np.float32),
         water_state=ws,
+        world_z_f64=z_world_su_f64 if retain_world_z else None,
         name=name or raster_path.stem,
     )
 

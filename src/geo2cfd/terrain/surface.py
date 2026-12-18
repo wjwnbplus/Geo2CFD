@@ -158,6 +158,7 @@ class TerrainSurface:
         z_grid: np.ndarray,
         *,
         water_state: np.ndarray | None = None,
+        world_z_f64: np.ndarray | None = None,
         name: str = "terrain",
     ) -> None:
         xf = np.asarray(x_arr, dtype=np.float32).copy()
@@ -176,6 +177,9 @@ class TerrainSurface:
         if not np.all(np.isfinite(zf)):
             raise ValueError("TerrainSurface contains NaN or Inf elevations.")
 
+        if water_state is not None and not np.isin(water_state, (0, 1, 2, 3)).all():
+            raise ValueError("water_state must contain only codes 0, 1, 2, 3.")
+        self.world_z_f64 = world_z_f64  # Optional pre-quantization elevations for pit repair.
         ws = (
             np.asarray(water_state, dtype=np.uint8).copy()
             if water_state is not None

@@ -21,7 +21,7 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 import requests
 
-from geo2cfd.fetch.lockfile import LockInputEntry, sha256_bytes, sha256_file
+from geo2cfd.fetch.lockfile import LockInputEntry, sha256_bytes, sha256_file, staged_file
 from geo2cfd.fetch.overpass import USER_AGENT
 
 
@@ -193,12 +193,10 @@ def _is_parquet_asset(asset: dict[str, Any]) -> bool:
     if not href:
         return False
     path_lower = urlparse(href).path.lower()
-    if path_lower.endswith(".parquet") or ".parquet" in path_lower:
+    if path_lower.endswith(".parquet"):
         return True
-    media_type = str(asset.get("type") or "").strip().lower()
-    if "parquet" in media_type:
-        return True
-    return False
+    media_type = str(asset.get("type") or "").partition(";")[0].strip().lower()
+    return media_type in {"application/vnd.apache.parquet", "application/x-parquet", "application/parquet"}
 
 
 def _pick_single_parquet_asset(assets_dict: dict[str, Any]) -> str | None:
@@ -279,7 +277,13 @@ def discover_overture_stac_assets(
     get_fn = http_get or requests.get
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
 
-    root = get_fn(stac_root_url, headers=headers, timeout=timeout_s).json()
+    def page(url: str, getter: Callable[..., Any]) -> dict[str, Any]:
+        data = getter(url, headers=headers, timeout=timeout_s).json()
+        if any(link.get("rel") == "next" for link in data.get("links") or []):
+            raise NotImplementedError(f"Paginated STAC catalog is unsupported (next link at {url}).")
+        return data
+
+    root = page(stac_root_url, get_fn)
     latest = root.get("latest")
     child_links = [lk for lk in (root.get("links") or []) if lk.get("rel") == "child"]
 
@@ -308,7 +312,7 @@ def discover_overture_stac_assets(
     if rel_url is None:
         raise RuntimeError(f"Could not resolve Overture release from STAC catalog {stac_root_url}")
 
-    rel_cat = get_fn(rel_url, headers=headers, timeout=timeout_s).json()
+    rel_cat = page(rel_url, get_fn)
     # Locate buildings theme catalog
     theme_url = None
     for lk in rel_cat.get("links") or []:
@@ -318,7 +322,7 @@ def discover_overture_stac_assets(
     if theme_url is None:
         raise RuntimeError(f"Could not find `buildings` theme under {rel_url}")
 
-    theme_cat = get_fn(theme_url, headers=headers, timeout=timeout_s).json()
+    theme_cat = page(theme_url, get_fn)
     target_ft = str(feature_type).strip().lower()
     if target_ft not in ("building", "building_part"):
         raise ValueError(f"Unsupported Overture buildings feature_type={feature_type!r} (expected 'building' or 'building_part').")
@@ -356,19 +360,19 @@ def discover_overture_stac_assets(
         )
     col_url = matched_col_urls[0]
 
-    col = get_fn(col_url, headers=headers, timeout=timeout_s).json()
+    col = page(col_url, get_fn)
     assets: list[str] = []
     item_urls = [urljoin(col_url, str(lk["href"])) for lk in (col.get("links") or []) if lk.get("rel") == "item"]
 
     def _inspect_item(item_url: str, getter: Callable[..., Any]) -> str | None:
-        item = getter(item_url, headers=headers, timeout=timeout_s).json()
+        item = page(item_url, getter)
         bbox_2d = _stac_bbox_to_2d(item.get("bbox"))
         if bbox_2d is not None and not _bboxes_overlap(bbox_2d, aoi_lonlat):
             return None
         picked_item = _pick_single_parquet_asset(item.get("assets") or {})
         if picked_item is None:
             raise RuntimeError(f"Overlapping Overture STAC item {item_url} has no valid Parquet asset.")
-        return picked_item
+        return _normalize_asset_href(urljoin(item_url, picked_item))
 
     if item_urls:
         if http_get is None and len(item_urls) > 8:
@@ -388,7 +392,7 @@ def discover_overture_stac_assets(
         # Direct collection assets fallback ONLY when no STAC items exist
         picked = _pick_single_parquet_asset(col.get("assets") or {})
         if picked:
-            assets.append(picked)
+            assets.append(_normalize_asset_href(urljoin(col_url, picked)))
         else:
             raise RuntimeError(
                 f"Overture STAC collection {col_url} exposes neither STAC items nor direct Parquet assets."
@@ -550,9 +554,8 @@ def extract_overture_parquet_subset(
             empty_cols["subtype"] = pa.array([], type=pa.string())
         combined = pa.table(empty_cols)
 
-    tmp = out_parquet_path.with_suffix(".tmp")
-    pq.write_table(combined, tmp)
-    tmp.replace(out_parquet_path)
+    with staged_file(out_parquet_path) as tmp:
+        pq.write_table(combined, tmp)
 
     schema_fp = sha256_bytes(str(combined.schema).encode("utf-8"))[:16]
     req_params = {

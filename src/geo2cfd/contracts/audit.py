@@ -3,9 +3,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import math
 from typing import Any
 
 from geo2cfd.constants import REPORT_SCHEMA_VERSION
+
+
+def _json_safe(value: Any, depth: int = 0) -> Any:
+    """Keep error diagnostics serializable even for malformed nested inputs."""
+    if depth > 64:
+        return None
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v, depth + 1) for v in value]
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, int):
+        return value if value.bit_length() <= 1023 else None
+    if value is None or isinstance(value, str):
+        return value
+    return str(value)
 
 
 class VerificationStatus(str, Enum):
@@ -105,7 +123,7 @@ class VerificationReport:
         return None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        return _json_safe({
             "schema_version": self.schema_version,
             "target_dir": self.target_dir,
             "level": self.level.value,
@@ -115,4 +133,4 @@ class VerificationReport:
             "evidence_hashes": dict(self.evidence_hashes),
             "elapsed_s": round(float(self.elapsed_s), 4),
             "checks": [c.to_dict() for c in self.checks],
-        }
+        })

@@ -6,6 +6,7 @@ thinning outputs, and complete SHA256-verified ``manifest.json``.
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field, replace
 import gc
 import hashlib
@@ -13,6 +14,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import shutil
 import time
 from typing import Any, Sequence
@@ -36,6 +38,7 @@ from geo2cfd.fusion import (
     fuse_building_heights,
     suppress_outlines_covered_by_parts,
 )
+from geo2cfd.fusion.grouping import domain_clip_boxes, replacement_footprint
 from geo2cfd.fusion.heights import ResolvedBuildingRecord
 from geo2cfd.geometry import build_stepped_shell_group, extract_above_ground_feature_edges, extrude_isolated_prism
 from geo2cfd.ingest import (
@@ -45,7 +48,7 @@ from geo2cfd.ingest import (
     parse_osm_object_graph,
 )
 from geo2cfd.policies import GeometryRepairPolicy, SourceTrustPolicy, build_domain_spec_from_lonlat
-from geo2cfd.policies.repair import DeclaredIntervalStatus
+from geo2cfd.policies.repair import DeclaredIntervalStatus, classify_declared_interval
 from geo2cfd.regional import ProtectionAnchor, RegionalThinningConfig, run_experimental_regional_thinning
 from geo2cfd.terrain import (
     TerrainSurface,
@@ -105,6 +108,9 @@ def _load_and_verify_lockfile(cfg: ProjectConfig) -> tuple[dict[str, Any], dict[
     lock_data = json.loads(lock_p.read_text(encoding="utf-8"))
     if not isinstance(lock_data, dict):
         raise LockfileVerificationError(f"Invalid lockfile JSON object: {lock_p}")
+    version = lock_data.get("schema_version")
+    if not isinstance(version, str) or not re.fullmatch(r"0[.]1[.][0-9]+", version):
+        raise LockfileVerificationError(f"Unsupported lockfile schema_version: {version!r}")
 
     # Strictly require 4-element finite numeric aoi_lonlat matching project config within 1e-6 deg
     lock_aoi = lock_data.get("aoi_lonlat")
@@ -230,7 +236,10 @@ def _resolve_input_path(
         p = cfg.resolve_path(explicit)
         if p is None or not p.exists() or not p.is_file():
             raise FileNotFoundError(f"Configured input '{lock_key}' does not exist on disk: {p}")
-        return p, _sha256_file(p)
+        digest = _sha256_file(p)
+        if lock_key in verified_lock and digest != verified_lock[lock_key][1]:
+            raise LockfileVerificationError(f"Input '{lock_key}' SHA256 changed after lock verification.")
+        return p, digest
     if lock_key in verified_lock:
         return verified_lock[lock_key]
     return None, None
@@ -651,8 +660,10 @@ def build_project(
             fabdem_water_profile=use_fabdem_profile,
             ground_reference_method=cfg.terrain.ground_reference_method,
             name=f"{cfg.name}_{cfg.terrain.mode.value}",
+            retain_world_z=cfg.terrain.pit_repair_enabled,
         )
 
+    pit_world_z = terrain_surf.world_z_f64
     # 2b. Optional water-state wiring from GeoJSON polygons (takes precedence over FABDEM profile)
     if water_path is not None:
         if water_sha:
@@ -760,13 +771,30 @@ def build_project(
     # 4. Underground tombstone suppression + trust-ordered dedup + adaptive height fusion
     #    Parent-outline replacement is deferred until AFTER height fusion so quarantined/invalid
     #    parts never silently delete valid parent outlines (P1-08).
+    boxes = domain_clip_boxes(domain_spec)
+
     def _is_part_deliverable(item: ResolvedBuildingRecord) -> bool:
         if item.quarantined_unresolved:
             return False
-        st = str(item.record.vertical_evidence_status or "")
-        if st == DeclaredIntervalStatus.TOO_THIN_ELEVATED.value and not rp.allow_thin_soffit_grounding:
-            return False
-        return True
+        iv = classify_declared_interval(
+            raw_top_m=item.height_m,
+            raw_bottom_m=item.record.raw_min_height_m or item.min_height_m,
+            min_ground_building_height_m=cfg.heights.min_height_m,
+            min_elevated_min_height_m=rp.min_elevated_min_height_m,
+            min_soffit_thickness_m=rp.min_soffit_thickness_m,
+        )
+        return iv.status in (
+            DeclaredIntervalStatus.EXPLICIT_GROUNDED, DeclaredIntervalStatus.EXPLICIT_ELEVATED
+        ) or (iv.status == DeclaredIntervalStatus.TOO_THIN_ELEVATED and rp.allow_thin_soffit_grounding)
+
+    def _replacement_parts(result: HeightFusionResult) -> list[NormalizedBuildingRecord]:
+        candidates = []
+        for item in result.resolved:
+            if item.record.is_part and _is_part_deliverable(item):
+                footprint = replacement_footprint(item.record.geom, boxes)
+                if footprint is not None:
+                    candidates.append(replace(item.record, geom=footprint))
+        return candidates
 
     def _run_dedup_and_heights(
         buildings_pri: Sequence[NormalizedBuildingRecord],
@@ -794,59 +822,36 @@ def build_project(
         )
         return d_res, h_res
 
-    def _quarantine_non_deliverable_child_part(
-        h_res: HeightFusionResult,
-        item: ResolvedBuildingRecord,
-        detail: str,
-    ) -> None:
-        tc = h_res.stats.get("tier_counts")
-        if isinstance(tc, dict):
-            prev = int(tc.get(item.height_source_tier, 0))
-            if prev > 1:
-                tc[item.height_source_tier] = prev - 1
-            elif prev == 1:
-                tc.pop(item.height_source_tier, None)
-            tc["Thin_elevated_quarantined"] = int(tc.get("Thin_elevated_quarantined", 0)) + 1
-        h_res.quarantined_unresolved.append(
-            replace(
-                item,
-                height_source_tier="Thin_elevated_quarantined",
-                height_source_detail=detail,
-                height_supported=False,
-                quarantined_unresolved=True,
-            )
-        )
-
     dedup_res, height_res = _run_dedup_and_heights(pri_b, pri_p)
 
     restored_outlines: list[NormalizedBuildingRecord] = []
-    restored_parent_ids: set[str] = set()
+    deferred_log: list[dict[str, Any]] = []
     if deferred_relation_outlines:
-        surviving_part_parents = {
-            r.record.parent_id
-            for r in height_res.resolved
-            if r.record.is_part and r.record.parent_id and _is_part_deliverable(r)
-        }
-        for d_out in deferred_relation_outlines:
-            rel_pid = str(d_out.tags.get("relation_parent_id") or d_out.osm_key or d_out.src_id)
-            if rel_pid not in surviving_part_parents:
-                restored_outlines.append(
-                    replace(d_out, tags={**d_out.tags, "restored_from_deferred_outline": "no_deliverable_parts"})
-                )
-                restored_parent_ids.add(rel_pid)
+        parents = [replace(d, tags={**d.tags, "relation_parent_id": str(
+            d.tags.get("relation_parent_id") or d.osm_key or d.src_id
+        )}) for d in deferred_relation_outlines]
+        # Only actual children can discharge a deferred relation. Spatial suppression runs below.
+        remaining, _, deferred_log = suppress_outlines_covered_by_parts(
+            parents, _replacement_parts(height_res), trust_policy=tp, floor_height_model=fhm,
+            allow_thin_soffit_grounding=rp.allow_thin_soffit_grounding, explicit_only=True,
+        )
+        restored_outlines = [
+            replace(d, tags={**d.tags, "restored_from_deferred_outline": "no_deliverable_parts"})
+            for d in remaining
+        ]
         if restored_outlines:
             dedup_res, height_res = _run_dedup_and_heights(list(pri_b) + restored_outlines, pri_p)
 
     resolved_buildings = [r for r in height_res.resolved if not r.record.is_part]
     resolved_parts = [r for r in height_res.resolved if r.record.is_part]
-    deliverable_parts = [r for r in resolved_parts if _is_part_deliverable(r)]
+    deliverable_parts = _replacement_parts(height_res)
     resolved_intervals_by_id = {
         r.record.src_id: (float(r.min_height_m), float(r.height_m))
         for r in height_res.resolved
     }
     kept_bldg_recs, n_outlines_sup, suppressed_outlines_log = suppress_outlines_covered_by_parts(
         [r.record for r in resolved_buildings],
-        [r.record for r in deliverable_parts],
+        deliverable_parts,
         trust_policy=tp,
         floor_height_model=fhm,
         allow_thin_soffit_grounding=rp.allow_thin_soffit_grounding,
@@ -854,25 +859,23 @@ def build_project(
     )
     kept_bldg_obj_ids = {id(r) for r in kept_bldg_recs}
     kept_resolved_buildings = [r for r in resolved_buildings if id(r.record) in kept_bldg_obj_ids]
-    surviving_outline_keys = {
-        str(k)
-        for r in kept_resolved_buildings
-        for k in (r.record.osm_key, r.record.src_id, r.record.source_object_id, r.record.tags.get("relation_parent_id"))
-        if k
-    }
-    kept_resolved_parts: list[ResolvedBuildingRecord] = []
-    for p_item in resolved_parts:
-        pid = p_item.record.parent_id
-        if (not _is_part_deliverable(p_item)) and pid and (pid in restored_parent_ids or pid in surviving_outline_keys):
-            _quarantine_non_deliverable_child_part(
-                height_res,
-                p_item,
-                "thin_elevated_part_quarantined_parent_outline_kept",
-            )
-        else:
-            kept_resolved_parts.append(p_item)
+    suppressed_outlines_log.extend(deferred_log)
+    n_outlines_sup += len(deferred_log)
+    kept_resolved_parts = []
+    for item in resolved_parts:
+        if _is_part_deliverable(item):
+            kept_resolved_parts.append(item)
+            continue
+        height_res.quarantined_unresolved.append(replace(
+            item, height_source_tier="Thin_elevated_quarantined",
+            height_source_detail="non_deliverable_part_vertical_interval",
+            height_supported=False, quarantined_unresolved=True,
+        ))
 
     height_res.resolved = kept_resolved_parts + kept_resolved_buildings
+    height_res.stats["tier_counts"] = dict(Counter(
+        r.height_source_tier for r in height_res.resolved + height_res.quarantined_unresolved
+    ))
     height_res.stats["resolved_count"] = len(height_res.resolved)
     height_res.stats["quarantined_unresolved_count"] = len(height_res.quarantined_unresolved)
     dedup_res.suppressed_outlines = suppressed_outlines_log
@@ -902,7 +905,9 @@ def build_project(
             bldg_xy=b_xy,
             bldg_h=b_h,
             vertical_offset_m=v_off_m,
+            world_z_f64=pit_world_z,
         )
+        del pit_world_z
         terrain_surf = TerrainSurface(
             terrain_surf.x_f32,
             terrain_surf.y_f32,

@@ -101,6 +101,34 @@ def _extract_atomic_faces_snapped(snapped_polys: list[Polygon], snap_grid: float
     return extract_polygons(polys_gc, min_area=1e-3)
 
 
+def _protect_air_gaps(face_layers, roofs, soffits, policy: GeometryRepairPolicy) -> None:
+    """Veto snaps that could bridge an original gap, including by thickness enforcement.
+
+    Check the worst of original and proposed endpoints so a veto on a shared
+    level cannot invalidate a previously checked face. Keep the 1 mm union rule.
+    """
+    blocked_roofs, blocked_soffits = set(), set()
+    for layers in face_layers:
+        for b, t, elevated in layers:
+            high = max(t, roofs[t])
+            if elevated:
+                high = max(high, canon_f32(max(b, soffits[b]) + policy.min_soffit_thickness_m))
+            for upper, _, is_soffit in layers:
+                if not is_soffit or upper <= t + 1e-4:
+                    continue
+                if high >= min(upper, soffits[upper]) - 1e-3:
+                    blocked_roofs.add(roofs[t])
+                    blocked_soffits.add(soffits[upper])
+                    if elevated:
+                        blocked_soffits.add(soffits[b])
+    # Revert the entire cluster. Leaving a neighbour at a synthetic midpoint
+    # could snap it onto the gap boundary in pass two, creating a pinched edge.
+    for levels, blocked in ((roofs, blocked_roofs), (soffits, blocked_soffits)):
+        for z, representative in levels.items():
+            if representative in blocked:
+                levels[z] = z
+
+
 def extrude_isolated_prism(
     group_id: str,
     member: dict[str, Any],
@@ -148,6 +176,8 @@ def extrude_isolated_prism(
 
     is_elev = iv_dec.is_elevated
     z_bot = canon_f32(iv_dec.z_bot)
+    if canon_f32(iv_dec.z_top) <= z_bot:
+        return SteppedShellResult(ok=False, error="float32_z_precision_collapsed")
     z_top = canon_f32(
         enforce_min_interval_thickness(
             z_bot, canon_f32(iv_dec.z_top), is_elevated=is_elev, policy=rp, fallback_height_m=h_m
@@ -521,6 +551,8 @@ def _build_stepped_shell_attempt(
             )
         is_elev = iv_dec.is_elevated
         z_bot = canon_f32(iv_dec.z_bot)
+        if canon_f32(iv_dec.z_top) <= z_bot:
+            return SteppedShellResult(ok=False, error="float32_z_precision_collapsed")
         z_top = canon_f32(
             enforce_min_interval_thickness(
                 z_bot, canon_f32(iv_dec.z_top), is_elevated=is_elev, policy=repair_policy, fallback_height_m=h_m
@@ -549,11 +581,26 @@ def _build_stepped_shell_attempt(
             )
         member_intervals.append((z_bot, z_top, is_elev, st_m.t_min, st_m.t_max))
 
+    # Stage 1: Planar partition
+    faces = _extract_atomic_faces_snapped([p for _, p in snapped_members], snap_grid=xy_grid)
+    if not faces:
+        return SteppedShellResult(ok=False, error="empty_planar_partition")
+
+    face_coverings: list[tuple[Polygon, list[int]]] = []
+    for f in faces:
+        rp_pt = f.representative_point()
+        covering = [idx_m for idx_m, (_m, p) in enumerate(snapped_members) if p.covers(rp_pt)]
+        face_coverings.append((f, covering))
+
     # Role-segregated non-transitive Z-level clustering
     z_tol = float(repair_policy.z_snap_tol_m)
     roof_map = cluster_z_levels([zt for _zb, zt, _ie, _, _ in member_intervals], tol=z_tol)
     gbot_map = cluster_z_levels([zb for zb, _zt, ie, _, _ in member_intervals if not ie], tol=z_tol)
     sof_map = cluster_z_levels([zb for zb, _zt, ie, _, _ in member_intervals if ie], tol=z_tol)
+    _protect_air_gaps(
+        ([member_intervals[i][:3] for i in covering] for _, covering in face_coverings),
+        roof_map, sof_map, repair_policy,
+    )
     snapped_m_ivs = []
     min_embed_guard = max(repair_policy.min_acceptable_embed_m + 0.5, repair_policy.embed_target_m - 0.5)
     for zb, zt, is_elev, tmin_m, tmax_m in member_intervals:
@@ -564,11 +611,6 @@ def _build_stepped_shell_attempt(
         zt2 = canon_f32(enforce_min_interval_thickness(zb2, zt2, is_elevated=is_elev, policy=repair_policy))
         snapped_m_ivs.append((zb2, zt2, is_elev, tmin_m, tmax_m))
     member_intervals = snapped_m_ivs
-
-    # Stage 1: Planar partition
-    faces = _extract_atomic_faces_snapped([p for _, p in snapped_members], snap_grid=xy_grid)
-    if not faces:
-        return SteppedShellResult(ok=False, error="empty_planar_partition")
 
     # Stage 2: Two-pass post-planar-partition policy arbitration
     # Pass 1 identifies low-trust members that actually competed on a shared face with a higher-trust
@@ -582,11 +624,6 @@ def _build_stepped_shell_attempt(
 
     member_dicts = [mm for mm, _ in snapped_members]
     group_has_high = trust_policy.group_has_high_trust([str(mm.get("source", "")) for mm in member_dicts])
-    face_coverings: list[tuple[Polygon, list[int]]] = []
-    for f in faces:
-        rp_pt = f.representative_point()
-        covering = [idx_m for idx_m, (_m, p) in enumerate(snapped_members) if p.covers(rp_pt)]
-        face_coverings.append((f, covering))
 
     competing_low_trust_indices: set[int] = set()
     if group_has_high:
@@ -704,6 +741,10 @@ def _build_stepped_shell_attempt(
     sof_f_map = cluster_z_levels(
         [b for f_i, ivs in enumerate(face_intervals) for b, _t in ivs if b > face_t_minmax[f_i][1] + 0.1],
         tol=z_tol,
+    )
+    _protect_air_gaps(
+        ([(b, t, b > face_t_minmax[i][1] + 0.1) for b, t in ivs] for i, ivs in enumerate(face_intervals)),
+        roof_f_map, sof_f_map, repair_policy,
     )
     for idx_f, ivs in enumerate(face_intervals):
         f_tmin, f_tmax = face_t_minmax[idx_f]

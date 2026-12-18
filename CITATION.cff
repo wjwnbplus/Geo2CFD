@@ -1,8 +1,8 @@
 cff-version: 1.2.0
 message: "If you use Geo2CFD in academic or engineering work, please cite it using the metadata below."
 title: "Geo2CFD: Open geodata to verified watertight building shells and terrain-aware CFD geometry"
-version: "0.1.6"
-date-released: "2026-12-17"
+version: "0.1.7"
+date-released: "2026-12-18"
 repository-code: "https://github.com/wjwnbplus/Geo2CFD"
 license: MIT
 type: software

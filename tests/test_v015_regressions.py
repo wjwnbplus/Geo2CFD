@@ -644,6 +644,7 @@ def test_c02_h16_lockfile_per_entry_aoi_mismatch_rejected(tmp_path: pathlib.Path
     lock_p.write_text(
         json.dumps(
             {
+                "schema_version": "0.1.0",
                 "project_name": "aoi_test",
                 "aoi_lonlat": [114.048, 22.538, 114.052, 22.542],
                 "inputs": {

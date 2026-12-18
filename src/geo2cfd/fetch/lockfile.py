@@ -1,6 +1,9 @@
 """Schema-versioned ``inputs.lock.json`` manager for offline-reproducible builds."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import tempfile
+from typing import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -10,6 +13,18 @@ from typing import Any
 
 
 LOCKFILE_SCHEMA_VERSION = "0.1.0"
+
+
+@contextmanager
+def staged_file(target: pathlib.Path) -> Iterator[pathlib.Path]:
+    """Reserve a unique sibling exclusively and publish only a successful write."""
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False) as f:
+        tmp = pathlib.Path(f.name)
+    try:
+        yield tmp
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -129,7 +144,6 @@ def write_lockfile(
         "inputs": {k: v.to_dict() for k, v in sorted(inputs.items())},
     }
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = lock_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(lock_path)
+    with staged_file(lock_path) as tmp:
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return payload

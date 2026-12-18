@@ -1,26 +1,26 @@
 {
   "showcase": "manhattan_midtown",
   "recipe": "examples/manhattan_midtown/project.yaml",
-  "groups_built": 78,
+  "groups_built": 77,
   "groups_quarantined": 3,
-  "quarantined_total_area_m2": 18360.455,
+  "quarantined_total_area_m2": 19247.417,
   "quarantined_max_height_m": 156.0,
-  "total_triangles": 35494,
+  "total_triangles": 35772,
   "quality_metrics": {
-    "bad_quality_union_tris": 973,
+    "bad_quality_union_tris": 1101,
     "max_ar": 12275.4224,
     "min_angle_deg": 0.0048,
-    "min_edge_len_m": 0.015625
+    "min_edge_len_m": 0.009377
   },
   "roof_clearance_metrics": {
-    "roof_triangles_total": 5873,
+    "roof_triangles_total": 5923,
     "terrain_piercing_roof_triangles": 0,
     "affected_roof_triangle_area_m2": 0.0,
     "worst_roof_pierce_m": 0.0,
     "min_roof_clearance_above_terrain_m": 3.0
   },
-  "build_elapsed_s": 4.96,
-  "verify_elapsed_s": 2.7765,
+  "build_elapsed_s": 5.544,
+  "verify_elapsed_s": 2.8713,
   "overall_acceptance": "PASS",
   "assessments": {
     "geometry_validity": "PASS",
@@ -31,10 +31,10 @@
   },
   "terrain_mode": "flat",
   "terrain_suitability": "flat_idealized",
-  "geometry_changes_count": 237,
+  "geometry_changes_count": 245,
   "source_integrity": {
     "incomplete_relations_total": 0,
     "incomplete_relations_in_domain": 0
   },
-  "total_elapsed_s": 7.75
+  "total_elapsed_s": 8.42
 }

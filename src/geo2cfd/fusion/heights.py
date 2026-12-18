@@ -225,7 +225,22 @@ def run_adaptive_spatial_cv(
     neighbor_cap_m: float = 50.0,
 ) -> dict[str, Any]:
     """Scale-aware adaptive spatial CV that NEVER crashes on small/sparse/single-fold domains (§3.1 & §3.3)."""
-    n_tot = len(donor_hs)
+    n_records = len(donor_hs)
+    # One label per parent. Use the largest footprint, breaking ties spatially.
+    reps: dict[str, int] = {}
+    for i, parent in enumerate(donor_parents):
+        j = reps.get(parent)
+        if j is None or (-donor_areas[i], *donor_pts[i], donor_hs[i], donor_cls[i], -donor_q[i]) < (
+            -donor_areas[j], *donor_pts[j], donor_hs[j], donor_cls[j], -donor_q[j]
+        ):
+            reps[parent] = i
+    indices = np.asarray(list(reps.values()), dtype=int)
+    donor_pts, donor_hs = donor_pts[indices], donor_hs[indices]
+    donor_areas, donor_q = donor_areas[indices], donor_q[indices]
+    donor_cls = [donor_cls[i] for i in indices]
+    donor_parents = list(reps)
+    n_tot = len(reps)
+    counts = {"n_donors": n_records, "n_unique_parents": n_tot}
     cfg_prior = configured_prior_by_class or {
         "residential": (6.0, 10.5, 22.0),
         "commercial": (6.0, 14.0, 30.0),
@@ -236,21 +251,21 @@ def run_adaptive_spatial_cv(
         return {
             "status": "insufficient_data",
             "reason": "zero_donors",
-            "n_donors": 0,
+            **counts,
             "note": "No independent non-part height donors available; spatial CV skipped cleanly.",
         }
     if n_tot == 1:
         return {
             "status": "insufficient_data",
             "reason": "single_donor",
-            "n_donors": 1,
+            **counts,
             "note": "Only 1 independent donor available; spatial CV requires multiple spatial blocks.",
         }
     if n_tot < min_donors_for_cv:
         return {
             "status": "insufficient_data",
             "reason": "sparse_donors",
-            "n_donors": n_tot,
+            **counts,
             "min_donors_for_cv": min_donors_for_cv,
             "note": f"Only {n_tot} independent donors (< {min_donors_for_cv}); spatial CV skipped cleanly.",
         }
@@ -262,7 +277,7 @@ def run_adaptive_spatial_cv(
         return {
             "status": "insufficient_data",
             "reason": "degenerate_spatial_extent",
-            "n_donors": n_tot,
+            **counts,
             "spatial_span_m": round(max_span, 2),
         }
 
@@ -277,7 +292,7 @@ def run_adaptive_spatial_cv(
         return {
             "status": "insufficient_data",
             "reason": "single_spatial_cluster",
-            "n_donors": n_tot,
+            **counts,
             "note": "Donors collapse into a single spatial quantile fold; CV skipped cleanly.",
         }
 
@@ -343,7 +358,7 @@ def run_adaptive_spatial_cv(
         return {
             "status": "insufficient_data",
             "reason": "all_folds_below_min_train_support",
-            "n_donors": n_tot,
+            **counts,
             "n_folds_attempted": n_folds,
             "skipped_folds": skipped_folds,
         }
@@ -363,7 +378,7 @@ def run_adaptive_spatial_cv(
             "Cross-validation against available height labels (NOT independent ground-truth validation); "
             "donor quantiles are empirical spread summaries rather than calibrated prediction intervals."
         ),
-        "n_donors": n_tot,
+        **counts,
         "n_evaluated": int(np.sum(valid_eval)),
         "evaluated_folds": evaluated_folds,
         "skipped_folds": skipped_folds,
@@ -403,7 +418,7 @@ def fuse_building_heights(
     all_records = list(parts) + list(buildings)
     res = HeightFusionResult()
     if not all_records:
-        res.cv_audit = {"status": "insufficient_data", "reason": "empty_dataset", "n_donors": 0}
+        res.cv_audit = {"status": "insufficient_data", "reason": "empty_dataset", "n_donors": 0, "n_unique_parents": 0}
         res.stats = {"total_records": 0, "tier_counts": {}}
         return res
 
@@ -501,7 +516,7 @@ def fuse_building_heights(
                 donor_as_l.append(float(rec.geom.area))
                 donor_cls_l.append(rec.func_cls)
                 donor_q_l.append(1.0)
-                donor_par_l.append(rec.parent_id or rec.osm_key or rec.src_id)
+                donor_par_l.append(rec.parent_id or rec.osm_key or rec.source_object_id or rec.src_id)
         elif iv_decl.status == DeclaredIntervalStatus.TOO_THIN_ELEVATED:
             # Preserve explicit thin elevated top/bottom so geometry policy explicitly quarantines
             # (urban_explicit) or grounds with audit (regional) instead of donor-inflating height.
@@ -515,6 +530,27 @@ def fuse_building_heights(
                 height_source_detail=f"thin_elevated_explicit:{h_origin}",
                 height_supported=(not rec.plausibility_flagged) and (not origin_is_low_trust),
                 height_origin_source=h_origin,
+            )
+        elif iv_decl.status == DeclaredIntervalStatus.TOO_LOW_GROUNDED:
+            # Explicit grounded height below min_height_m with or without levels: quarantine instead of
+            # silently fabricating a tall building from neighboring donors.
+            q_low_safe = (
+                max(0.0, float(iv_decl.raw_top_m))
+                if (iv_decl.raw_top_m is not None and math.isfinite(float(iv_decl.raw_top_m)))
+                else 0.0
+            )
+            prelim[idx] = ResolvedBuildingRecord(
+                record=rec,
+                height_m=q_low_safe,
+                min_height_m=0.0,
+                height_source_tier="Low_height_quarantined",
+                height_source_detail=(
+                    f"explicit_grounded_height_below_min:{iv_decl.reason}"
+                    + (f":levels_conflict={rec.levels}" if rec.levels is not None else "")
+                ),
+                height_supported=False,
+                height_origin_source=h_origin,
+                quarantined_unresolved=True,
             )
         elif rec.levels is not None and rec.levels >= 1.0:
             lv_origin = rec.levels_origin_source or rec.source
@@ -542,25 +578,7 @@ def fuse_building_heights(
                 donor_as_l.append(float(rec.geom.area))
                 donor_cls_l.append(rec.func_cls)
                 donor_q_l.append(0.85)
-                donor_par_l.append(rec.parent_id or rec.osm_key or rec.src_id)
-        elif iv_decl.status == DeclaredIntervalStatus.TOO_LOW_GROUNDED:
-            # Explicit grounded height below min_height_m without levels: quarantine instead of
-            # silently fabricating a tall building from neighboring donors.
-            q_low_safe = (
-                max(0.0, float(iv_decl.raw_top_m))
-                if (iv_decl.raw_top_m is not None and math.isfinite(float(iv_decl.raw_top_m)))
-                else 0.0
-            )
-            prelim[idx] = ResolvedBuildingRecord(
-                record=rec,
-                height_m=q_low_safe,
-                min_height_m=0.0,
-                height_source_tier="Low_height_quarantined",
-                height_source_detail=f"explicit_grounded_height_below_min:{iv_decl.reason}",
-                height_supported=False,
-                height_origin_source=h_origin,
-                quarantined_unresolved=True,
-            )
+                donor_par_l.append(rec.parent_id or rec.osm_key or rec.source_object_id or rec.src_id)
 
     donor_pts = np.asarray(donor_pts_l, dtype=np.float64) if donor_pts_l else np.empty((0, 2), dtype=np.float64)
     donor_hs = np.asarray(donor_hs_l, dtype=np.float64)
@@ -588,6 +606,7 @@ def fuse_building_heights(
                 "status": "insufficient_data",
                 "reason": "all_part_dataset_zero_independent_donors",
                 "n_donors": 0,
+                "n_unique_parents": 0,
             }
         else:
             res.cv_audit = run_adaptive_spatial_cv(

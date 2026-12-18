@@ -27,6 +27,34 @@ class GroupPlan:
     clip_changes: tuple[GeometryChangeRecord, ...] = ()
 
 
+def domain_clip_boxes(domain_spec: DomainSpec, clip_inset_m: float = 0.25) -> tuple[Polygon, Polygon, Polygon]:
+    """Requested AOI, no-clip interior and inset clip boundary shared by replacement and grouping."""
+    req, d = domain_spec.requested_aoi_local, domain_spec.delivered_domain_local
+    def inset(m: float) -> Polygon:
+        return box(d.xmin + m, d.ymin + m, d.xmax - m, d.ymax - m)
+
+    clip = inset(clip_inset_m)
+    interior = clip if domain_spec.boundary_clip_policy == "clip_to_delivered_inset" else inset(0.01)
+    return box(req.xmin, req.ymin, req.xmax, req.ymax), interior, clip
+
+
+def clipped_components(g: Polygon, clip: Polygon):
+    gc = g.intersection(clip)
+    if not gc.is_valid:
+        gc = make_valid(gc)
+    return gc, extract_polygons(gc, min_area=4.0)
+
+
+def replacement_footprint(g: Polygon, boxes: tuple[Polygon, Polygon, Polygon]):
+    req, interior, clip = boxes
+    if not g.intersects(req):
+        return None
+    if interior.covers(g):
+        return g if g.area >= 4.0 else None
+    _, parts = clipped_components(g, clip)
+    return unary_union(parts) if parts else None
+
+
 def build_group_plans(
     resolved: Sequence[ResolvedBuildingRecord],
     domain_spec: DomainSpec,
@@ -40,25 +68,14 @@ def build_group_plans(
     Preserves all valid MultiPolygon parts after boundary clipping without mutating original
     input records in place, and records every clip delta as a GeometryChangeRecord.
     """
-    deliv = domain_spec.delivered_domain_local
-    req = domain_spec.requested_aoi_local
-    req_box = box(req.xmin, req.ymin, req.xmax, req.ymax)
-    clip_box = box(
-        deliv.xmin + clip_inset_m,
-        deliv.ymin + clip_inset_m,
-        deliv.xmax - clip_inset_m,
-        deliv.ymax - clip_inset_m,
-    )
+    req_box, interior, clip_box = domain_clip_boxes(domain_spec, clip_inset_m)
 
     filtered: list[ResolvedBuildingRecord] = []
     clip_changes_by_idx: dict[int, GeometryChangeRecord] = {}
 
     def _emit_clipped(item: ResolvedBuildingRecord, orig_g: Polygon) -> None:
-        gc = orig_g.intersection(clip_box)
-        if not gc.is_valid:
-            gc = make_valid(gc)
+        gc, ps = clipped_components(orig_g, clip_box)
         ps_all = extract_polygons(gc, min_area=1e-6)
-        ps = extract_polygons(gc, min_area=4.0)
         if not ps:
             if dropped_clip_slivers is not None:
                 dropped_clip_slivers.append(
@@ -118,25 +135,10 @@ def build_group_plans(
         g = item.record.geom
         if not g.intersects(req_box):
             continue
-        if domain_spec.boundary_clip_policy == "clip_to_delivered_inset":
-            bx0, by0, bx1, by1 = g.bounds
-            if (
-                bx0 >= deliv.xmin + clip_inset_m
-                and by0 >= deliv.ymin + clip_inset_m
-                and bx1 <= deliv.xmax - clip_inset_m
-                and by1 <= deliv.ymax - clip_inset_m
-            ):
-                filtered.append(item)
-            else:
-                _emit_clipped(item, g)
+        if interior.covers(g):
+            filtered.append(item)
         else:
-            # preserve_intersecting_groups: require containment inside delivered terrain extent
-            bx0, by0, bx1, by1 = g.bounds
-            if bx0 >= deliv.xmin + 1e-2 and by0 >= deliv.ymin + 1e-2 and bx1 <= deliv.xmax - 1e-2 and by1 <= deliv.ymax - 1e-2:
-                filtered.append(item)
-            else:
-                # Clip only if overhanging outside delivered terrain boundary
-                _emit_clipped(item, g)
+            _emit_clipped(item, g)
 
     n = len(filtered)
     if n == 0:

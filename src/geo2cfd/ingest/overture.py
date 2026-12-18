@@ -124,6 +124,18 @@ def _extract_primary_name(names_val: Any) -> str:
     return ""
 
 
+def _height_number(value: Any) -> float | None:
+    """Keep null distinct from incompatible explicit evidence, including Decimal and string columns."""
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return math.nan
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return math.nan
+
+
 def load_overture_parquet(
     parquet_path: pathlib.Path,
     domain_spec: DomainSpec,
@@ -232,8 +244,10 @@ def load_overture_parquet(
             continue
         polys.sort(key=lambda q: (round(q.bounds[0], 4), round(q.bounds[1], 4), round(q.bounds[2], 4), round(q.bounds[3], 4), -round(q.area, 6), q.wkb))
 
+        h_v = heights[i]
+        raw_top_h = _height_number(h_v)
         ug_state, ug_reason = classify_underground_overture(
-            is_ug_list[i], floors[i], floors_ug[i], heights[i], levels_tag[i]
+            is_ug_list[i], floors[i], floors_ug[i], raw_top_h, levels_tag[i]
         )
         neg_kind = infer_negative_kind(ug_reason) if ug_state == UndergroundState.UNDERGROUND_TOMBSTONE else "legacy_unspecified"
 
@@ -247,16 +261,8 @@ def load_overture_parquet(
         )
         source_name = "overture_osm" if is_osm_src else "overture_ml"
 
-        h_v = heights[i]
-        raw_top_h = None
-        p_flag = False
-        p_reason = ""
-        if h_v is not None and not isinstance(h_v, bool) and isinstance(h_v, (int, float, np.number)):
-            hf = float(h_v)
-            raw_top_h = hf
-            if math.isfinite(hf) and raw_top_h > height_plausibility_max_m:
-                p_flag = True
-                p_reason = f"exceeds_plausibility_max_m({height_plausibility_max_m})"
+        p_flag = raw_top_h is not None and math.isfinite(raw_top_h) and raw_top_h > height_plausibility_max_m
+        p_reason = f"exceeds_plausibility_max_m({height_plausibility_max_m})" if p_flag else ""
 
         fl_v = floors[i]
         lv = (
@@ -273,14 +279,10 @@ def load_overture_parquet(
         fcls = classify_function(classes[i], subtypes[i])
 
         mh_v = min_heights[i]
-        raw_mh_val: float | None = None
-        mh_explicit_zero = False
-        if mh_v is not None and not isinstance(mh_v, bool) and isinstance(mh_v, (int, float, np.number)):
-            mf = float(mh_v)
-            if (not math.isfinite(mf)) or mf != 0.0:
-                raw_mh_val = mf
-            else:
-                mh_explicit_zero = True
+        raw_mh_val = _height_number(mh_v)
+        mh_explicit_zero = raw_mh_val == 0.0
+        if mh_explicit_zero:
+            raw_mh_val = None
         raw_mh = raw_mh_val if (raw_mh_val is not None and math.isfinite(raw_mh_val)) else 0.0
         bot_origin = "explicit_min_height" if raw_mh_val is not None else "ground"
         if (

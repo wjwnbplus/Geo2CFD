@@ -335,6 +335,13 @@ def write_canonical_artifact_dir(
         sha = hashlib.sha256(np.ascontiguousarray(slice_recs).tobytes()).hexdigest()
         fp: Polygon | None = g.get("footprint_poly")
         planar = g.get("planar_evidence")
+        v = slice_recs["vertices"].astype(np.float64)
+        edges = np.roll(v, -1, axis=1) - v
+        lengths = np.linalg.norm(edges, axis=2)
+        twice_area = np.linalg.norm(np.cross(edges[:, 0], edges[:, 1]), axis=1)
+        ar = lengths.max(axis=1)**2 / twice_area
+        opposite = np.roll(edges, 1, axis=1)
+        angles = np.degrees(np.arctan2(twice_area[:, None], -(edges * opposite).sum(axis=2)))
         rows.append(
             {
                 "group_id": str(g["group_id"]),
@@ -345,6 +352,12 @@ def write_canonical_artifact_dir(
                 "role_count": cnt,
                 "member_count": int(g.get("member_count", 1)),
                 "expected_volume_m3": float(g["expected_volume_m3"]),
+                "signed_volume_m3": float(g["expected_volume_m3"]),
+                "z_top_m": float(v[:, :, 2].max()),
+                "tall_height_supported": True,
+                "n_bad_quality_tris": int(((ar > 200) | (angles.min(axis=1) < 1)).sum()),
+                "max_ar": float(ar.max()),
+                "min_angle_deg": float(angles.min()),
                 "ground_reference_m": float(g.get("ground_reference_m", 0.0)),
                 "embedding_target_m": float(g.get("embedding_target_m", 4.0)),
                 "geometry_policy": str(g.get("geometry_policy", "urban_explicit")),

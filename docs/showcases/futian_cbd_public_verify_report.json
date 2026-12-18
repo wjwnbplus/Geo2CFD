@@ -1,5 +1,5 @@
 {
-  "schema_version": "0.1.6",
+  "schema_version": "0.1.7",
   "target_dir": "examples/futian_cbd_public/output",
   "level": "full",
   "profile": null,
@@ -12,20 +12,20 @@
     "solver_acceptance": "NOT_APPLICABLE"
   },
   "evidence_hashes": {
-    "buildings.stl": "39b3cb34a892e3339cf400a39f7f294398021cf3a732363ff417b297ceb06481",
-    "buildings.roles.uint8": "4c5a57ce672f2abd676b05569774f5d3d74cb5b7ea2afb283642c75ae3b1dcca",
-    "buildings_catalog.parquet": "6d469170d5131d38fae958af573fd9094d8f5dcc13c86ab4281a1bfc2dffab2a",
-    "building_members.parquet": "45b6e06be8f05befc15493d80c7878ac233fef326ab378450b9b50fff207002d",
-    "geometry_changes.parquet": "c22fb41e168a7c8887a377e203d9536528a98f10a11dd5098c0c1b7ece1549e7",
-    "terrain.stl": "57e0a209ddb0cd201ed620054ab95520e33bbb697c6945afd3557f51c00003ce",
-    "buildings_above.obj": "5e0ad713057065aab38ced4455998288dc49fdaaf41040dc4724dc5f2a5f388e",
-    "manifest.json": "bdea8ebc10642a9ad543c108a54f9efbea16dd4db31c80c6bf6d3649075f62ae",
+    "buildings.stl": "acd5b0277d58ac266b0fcf3fdba27e0681b77d49190eb4f358f174d457f88b49",
+    "buildings.roles.uint8": "d8631bd21a59edc4aba57b8c0e1c6c29e42b00ec98d6297ea1d3f3f48b3b354d",
+    "buildings_catalog.parquet": "4c7d6dbd3f9fbc1ed092cc456b1cb7205fb597a2dbd2af875498f7ce7841dcbc",
+    "building_members.parquet": "2025e18c3dcdb12b9689034de140f71893c68ea5ec5e6907d756ca67c433f84d",
+    "geometry_changes.parquet": "9348feef52fc8cbd822528c1f8ebe753a26d930cee2f683781167b10bee2628b",
+    "terrain.stl": "a898b3f38230509bb6b23610e930ec2be5662809dc2558ec78801b71b9e1e5c3",
+    "buildings_above.obj": "5c60bc74e5a7969af6e9910454279d643c406b5b2ceec6d8c4664751fda2a1d0",
+    "manifest.json": "39e3e8fe70e62d6933a0d78df11121ed9cba9b89b36bbcae76257674a3b8f150",
     "attribution_report.json": "9727756f942253d70b6d6302887b8a945cbc41ac839af5fc25024b4979739d63",
-    "fusion_and_height_audit.json": "f40ceb53dd83014775e41456fc6f9f099cd201b6eb687ede4c1fffa74198d7eb",
+    "fusion_and_height_audit.json": "d8c9761b176426e535f2c77a3c0b8ede267e581f2aa30bff3b2184539594b117",
     "quarantine_audit.json": "4cb214c4bebe4e02a8e2478f32835cde4e74dae2bfc519f0834f459e216e119b",
     "underground_audit.json": "1c40c04d8730a0da9e24e79fe26894af0a635c936444dd70e740a773fae33c18"
   },
-  "elapsed_s": 1.1461,
+  "elapsed_s": 1.2658,
   "checks": [
     {
       "check": "canonical_artifacts_completeness",
@@ -145,7 +145,7 @@
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.6 TERRAIN UNITS=m",
+        "header": "GEO2CFD v0.1.7 TERRAIN UNITS=m",
         "file_bytes": 133284,
         "triangles": 2664,
         "nan_or_inf_triangles": 0,
@@ -183,20 +183,20 @@
       "status": "PASS",
       "required_for_full": true,
       "coverage": {
-        "tested": 6524,
-        "total": 6524,
+        "tested": 6616,
+        "total": 6616,
         "sampling": false
       },
       "metrics": {
-        "header": "GEO2CFD v0.1.6 EMBEDDED_SOLIDS UNITS=m",
-        "file_bytes": 326284,
-        "triangles": 6524,
+        "header": "GEO2CFD v0.1.7 EMBEDDED_SOLIDS UNITS=m",
+        "file_bytes": 330884,
+        "triangles": 6616,
         "nan_or_inf_triangles": 0,
         "degenerate_triangles": 0,
         "bad_stored_normals": 0,
         "ar_gt_limit_tris": 24,
-        "min_angle_lt_limit_tris": 71,
-        "bad_quality_union_tris": 71,
+        "min_angle_lt_limit_tris": 75,
+        "bad_quality_union_tris": 75,
         "max_ar": 1256.8217,
         "min_angle_deg": 0.0463,
         "min_edge_len_m": 0.088388,
@@ -227,14 +227,14 @@
       "status": "PASS",
       "required_for_full": true,
       "coverage": {
-        "tested": 6524,
-        "total": 6524,
+        "tested": 6616,
+        "total": 6616,
         "sampling": false
       },
       "metrics": {
-        "triangles": 6524,
-        "unique_vertices": 3356,
-        "unique_undirected_edges": 9786,
+        "triangles": 6616,
+        "unique_vertices": 3402,
+        "unique_undirected_edges": 9924,
         "duplicate_faces": 0,
         "self_edges": 0,
         "boundary_edges": 0,
@@ -245,7 +245,7 @@
         "negative_volume_shells": 0,
         "zero_volume_shells": 0,
         "min_shell_volume_m3": 1406.652182,
-        "total_signed_volume_m3": 24948872.670624,
+        "total_signed_volume_m3": 24967587.786577,
         "is_watertight": true,
         "is_winding_consistent": true
       },
@@ -258,13 +258,13 @@
       "status": "PASS",
       "required_for_full": true,
       "coverage": {
-        "tested": 6524,
-        "total": 6524,
+        "tested": 6616,
+        "total": 6616,
         "sampling": false
       },
       "metrics": {
-        "triangles": 6524,
-        "candidate_aabb_pairs": 57868,
+        "triangles": 6616,
+        "candidate_aabb_pairs": 59040,
         "exact_pairs_evaluated": 4,
         "intersecting_pairs": 0,
         "sample_intersecting_pairs": [],
@@ -282,18 +282,18 @@
       "status": "PASS",
       "required_for_full": false,
       "coverage": {
-        "tested": 6524,
-        "total": 6524,
+        "tested": 6616,
+        "total": 6616,
         "sampling": false
       },
       "metrics": {
-        "faces": 6524,
-        "vertices": 3356,
+        "faces": 6616,
+        "vertices": 3402,
         "connected_shells": 47,
         "is_watertight": true,
         "is_winding_consistent": true,
         "is_volume": true,
-        "volume_m3": 24948872.670624
+        "volume_m3": 24967587.786577
       },
       "tolerances": {},
       "findings": []
@@ -304,17 +304,17 @@
       "status": "PASS",
       "required_for_full": true,
       "coverage": {
-        "tested": 6524,
-        "total": 6524,
+        "tested": 6616,
+        "total": 6616,
         "sampling": false
       },
       "metrics": {
-        "triangles": 6524,
+        "triangles": 6616,
         "invalid_role_codes": 0,
         "normal_role_mismatches": 0,
         "role_counts": {
           "foundation_bottom": 1177,
-          "facade": 4160,
+          "facade": 4252,
           "roof": 1182,
           "soffit": 5
         }
@@ -344,6 +344,8 @@
         "per_group_volume_mismatches": 0,
         "signed_volume_mismatches": 0,
         "z_extrema_mismatches": 0,
+        "planar_z_mismatches": 0,
+        "planar_moment_mismatches": 0,
         "soffit_flag_mismatches": 0,
         "tall_support_mismatches": 0,
         "quality_metadata_mismatches": 0,
@@ -358,8 +360,8 @@
         "planar_reference_volume_mismatches": 0,
         "planar_area_mismatches": 0,
         "max_per_group_rel_vol_err": 0.0,
-        "global_stl_volume_m3": 24948872.6706,
-        "sum_group_volume_m3": 24948872.6706,
+        "global_stl_volume_m3": 24967587.7866,
+        "sum_group_volume_m3": 24967587.7866,
         "global_volume_diff_m3": 0.0
       },
       "tolerances": {
@@ -379,8 +381,8 @@
         "sampling": false
       },
       "metrics": {
-        "member_rows": 155,
-        "change_rows": 65,
+        "member_rows": 156,
+        "change_rows": 66,
         "bad_member_values": 0,
         "duplicate_member_keys": 0,
         "bad_change_values": 0,
@@ -417,6 +419,8 @@
         "affected_roof_triangle_area_m2": 0.0,
         "roof_pierced_area_m2": 0.0,
         "worst_roof_pierce_m": 0.0,
+        "physical_piercing_roof_triangles": 0,
+        "worst_physical_roof_pierce_m": 0.0,
         "min_roof_clearance_above_terrain_m": 9.9,
         "requested_embedding_depth_m": 4.0,
         "min_acceptable_embedding_depth_m": 2.5,
@@ -427,6 +431,7 @@
       "tolerances": {
         "min_acceptable_embed_m": 2.5,
         "uncovered_area_tol_m2": 0.0001,
+        "roof_numerical_eps_m": 0.0001,
         "roof_pierce_tol_m": 0.05,
         "allow_dsm_roof_overlap": false
       },
@@ -472,7 +477,7 @@
       },
       "metrics": {
         "actual_building_groups": 47,
-        "actual_building_triangles": 6524,
+        "actual_building_triangles": 6616,
         "actual_terrain_triangles": 2664
       },
       "tolerances": {},
@@ -498,19 +503,19 @@
       "status": "PASS",
       "required_for_full": true,
       "coverage": {
-        "tested": 2389,
-        "total": 2389,
+        "tested": 2381,
+        "total": 2381,
         "sampling": false
       },
       "metrics": {
-        "vertices": 2146,
-        "segments": 2389,
-        "expected_segments": 2389,
+        "vertices": 2140,
+        "segments": 2381,
+        "expected_segments": 2381,
         "duplicate_segments": 0,
         "degenerate_segments": 0,
         "detached_from_buildings_vertices": 0,
         "detached_from_buildings_segments": 0,
-        "total_length_m": 75712.3977,
+        "total_length_m": 75804.1703,
         "underground_length_m": 0.0,
         "underground_segments": 0,
         "out_of_terrain_segments": 0,

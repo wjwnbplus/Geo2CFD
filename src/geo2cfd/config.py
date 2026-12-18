@@ -17,6 +17,25 @@ class ConfigValidationError(ValueError):
     """Raised when a YAML project configuration contains unknown keys or invalid field types."""
 
 
+class _ProjectLoader(yaml.SafeLoader):
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        seen = set()
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                continue
+            key = self.construct_object(key_node, deep=deep)
+            if key in seen:
+                raise ConfigValidationError(f"Duplicate YAML key {key!r} at line {key_node.start_mark.line + 1}")
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+def _nonnegative_int(raw: Any, name: str) -> int:
+    if type(raw) is not int or raw < 0:
+        raise ConfigValidationError(f"{name} must be a non-negative integer, got {raw!r}.")
+    return raw
+
+
 def _reject_unknown_keys(section: dict[str, Any], allowed: frozenset[str], path_prefix: str) -> None:
     unknown = sorted(set(section.keys()) - allowed)
     if unknown:
@@ -249,6 +268,7 @@ class ProjectConfig:
     regional_experimental: RegionalExperimentalConfig = field(default_factory=RegionalExperimentalConfig)
     base_dir: pathlib.Path = field(default_factory=lambda: pathlib.Path("."))
     raw: dict[str, Any] = field(default_factory=dict)
+    project_path: pathlib.Path | None = None
 
     def resolve_path(self, rel_or_abs: str | None) -> pathlib.Path | None:
         if not rel_or_abs:
@@ -259,7 +279,7 @@ class ProjectConfig:
     @classmethod
     def from_yaml(cls, path: pathlib.Path) -> ProjectConfig:
         path = pathlib.Path(path).resolve()
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        loaded = yaml.load(path.read_text(encoding="utf-8"), Loader=_ProjectLoader)
         data = _ensure_mapping(loaded, "root")
         _reject_unknown_keys(data, _TOP_KEYS, "root")
 
@@ -444,12 +464,12 @@ class ProjectConfig:
                 reg_raw.get("enabled", False), "regional_experimental.enabled", default=False
             ),
             hard_triangle_budget=(
-                int(_check_finite_num(reg_raw["hard_triangle_budget"], "regional_experimental.hard_triangle_budget", min_val=0.0))
+                _nonnegative_int(reg_raw["hard_triangle_budget"], "regional_experimental.hard_triangle_budget")
                 if reg_raw.get("hard_triangle_budget") is not None
                 else None
             ),
-            soft_triangle_target=int(
-                _check_finite_num(reg_raw.get("soft_triangle_target", 1_000_000), "regional_experimental.soft_triangle_target", min_val=0.0)
+            soft_triangle_target=_nonnegative_int(
+                reg_raw.get("soft_triangle_target", 1_000_000), "regional_experimental.soft_triangle_target"
             ),
             perimeter_clearance_m=_check_finite_num(reg_raw.get("perimeter_clearance_m", 200.0), "regional_experimental.perimeter_clearance_m", min_val=0.0),
             coastal_belt_m=_check_finite_num(reg_raw.get("coastal_belt_m", 300.0), "regional_experimental.coastal_belt_m", min_val=0.0),
@@ -475,5 +495,6 @@ class ProjectConfig:
             heights=h_cfg,
             regional_experimental=reg_cfg,
             base_dir=path.parent,
+            project_path=path,
             raw=data,
         )

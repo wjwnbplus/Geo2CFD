@@ -117,7 +117,16 @@ def classify_underground_overture(
     level_raw: object,
 ) -> tuple[UndergroundState, str]:
     """Six-rule three-state underground semantic filter for Overture building records."""
-    explicit_ug = bool(is_underground_val) if is_underground_val is not None else False
+    if is_underground_val is None:
+        explicit_ug = False
+    elif isinstance(is_underground_val, (bool, np.bool_)):
+        explicit_ug = bool(is_underground_val)
+    elif isinstance(is_underground_val, str) and is_underground_val.strip().lower() in {
+        "true", "1", "yes", "false", "0", "no", ""
+    }:
+        explicit_ug = is_underground_val.strip().lower() in {"true", "1", "yes"}
+    else:
+        return UndergroundState.UNCERTAIN, "invalid_is_underground_type_or_value"
     lv_raw = (
         float(num_floors_raw)
         if (num_floors_raw is not None and isinstance(num_floors_raw, (int, float, np.number)) and np.isfinite(num_floors_raw))

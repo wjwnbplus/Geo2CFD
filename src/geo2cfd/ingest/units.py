@@ -135,7 +135,7 @@ def parse_height_m(val: object) -> ParsedQuantity:
     if m_fi:
         ft = float(m_fi.group("ft"))
         inc = float(m_fi.group("inc")) if m_fi.group("inc") is not None else 0.0
-        sign = -1.0 if ft < 0.0 else 1.0
+        sign = -1.0 if raw_norm.startswith("-") else 1.0
         val_m = sign * (abs(ft) * FEET_TO_M + inc * INCH_TO_M)
         if not math.isfinite(val_m):
             return ParsedQuantity(value=None, raw=raw, status="invalid")
@@ -176,7 +176,10 @@ def parse_height_m(val: object) -> ParsedQuantity:
         scale = scale_map.get(u_raw)
         if scale is None:
             return ParsedQuantity(value=None, raw=raw, status="invalid", note=f"unknown_unit:{u_raw}")
-        return ParsedQuantity(value=round(num * scale, 6), raw=raw, status="valid", unit=u_raw)
+        val_m = num * scale
+        if not math.isfinite(val_m):
+            return ParsedQuantity(value=None, raw=raw, status="invalid", note="non_finite")
+        return ParsedQuantity(value=round(val_m, 6), raw=raw, status="valid", unit=u_raw)
 
     return ParsedQuantity(value=None, raw=raw, status="invalid", note="unrecognized_height_format")
 

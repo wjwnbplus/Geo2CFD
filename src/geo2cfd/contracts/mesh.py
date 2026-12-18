@@ -26,6 +26,15 @@ REQUIRED_CATALOG_COLUMNS: tuple[str, ...] = (
     "ground_reference_m",
     "embedding_target_m",
     "geometry_policy",
+    "signed_volume_m3",
+    "z_bot_m",
+    "z_top_m",
+    "has_elevated_soffit",
+    "tall_height_supported",
+    "n_bad_quality_tris",
+    "max_ar",
+    "min_angle_deg",
+    "footprint_wkb",
 )
 
 

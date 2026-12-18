@@ -155,6 +155,9 @@ def verify_building_grounding(
     else:
         roof_test_indices = up_indices
 
+    numerical_eps = 1e-4
+    physical_count = 0
+    worst_physical = 0.0
     n_roof_piercing = 0
     n_roof_oob = 0
     roof_pierced_area_m2 = 0.0
@@ -173,6 +176,9 @@ def verify_building_grounding(
         if clr_r < min_roof_clear_m:
             min_roof_clear_m = clr_r
         pierce_r = t_max_r - z_min_r
+        if pierce_r > numerical_eps:
+            physical_count += 1
+            worst_physical = max(worst_physical, pierce_r)
         if pierce_r > roof_pierce_tol_m:
             n_roof_piercing += 1
             roof_pierced_area_m2 += 0.5 * float(area2[idx])
@@ -232,6 +238,8 @@ def verify_building_grounding(
             "affected_roof_triangle_area_m2": round(roof_pierced_area_m2, 3),
             "roof_pierced_area_m2": round(roof_pierced_area_m2, 3),
             "worst_roof_pierce_m": round(worst_roof_pierce_m, 5) if n_roof_piercing > 0 else 0.0,
+            "physical_piercing_roof_triangles": physical_count,
+            "worst_physical_roof_pierce_m": round(worst_physical, 6),
             "min_roof_clearance_above_terrain_m": None if min_roof_clear_m == float("inf") else round(min_roof_clear_m, 5),
             "requested_embedding_depth_m": float(requested_embed_m),
             "min_acceptable_embedding_depth_m": float(min_acceptable_embed_m),
@@ -242,6 +250,7 @@ def verify_building_grounding(
         tolerances={
             "min_acceptable_embed_m": min_acceptable_embed_m,
             "uncovered_area_tol_m2": uncovered_area_tol_m2,
+            "roof_numerical_eps_m": numerical_eps,
             "roof_pierce_tol_m": roof_pierce_tol_m,
             "allow_dsm_roof_overlap": allow_dsm_roof_overlap,
         },

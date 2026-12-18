@@ -69,9 +69,9 @@ def harmonic_fill_pit_patch(z_grid: np.ndarray, pit_mask: np.ndarray) -> np.ndar
         if max_diff < 1e-8:
             break
 
-    out_z = z_grid.astype(np.float32).copy()
+    out_z = z_grid.copy()
     for r, c in unk_rc:
-        out_z[y0 + r, x0 + c] = np.float32(z[r, c])
+        out_z[y0 + r, x0 + c] = z[r, c]
     return out_z
 
 
@@ -87,6 +87,7 @@ def repair_construction_pits_opt_in(
     deep_seed_max_z_m: float = -0.5,
     pit_zone_max_z_m: float = 0.25,
     vertical_offset_m: float = 0.0,
+    world_z_f64: np.ndarray | None = None,
     min_depth_m: float = 2.0,
     max_pit_pixels: int = 250,
     max_rim_iqr_m: float = 6.0,
@@ -94,16 +95,21 @@ def repair_construction_pits_opt_in(
     min_higher_sectors: int = 6,
 ) -> PitRepairResult:
     """Opt-in bounded harmonic pit repair with strict water protection and full decision evidence."""
-    z_orig = np.asarray(z_raw, dtype=np.float32).copy()
+    # Preserve the public local-Z result while deciding and filling in world coordinates.
+    local = np.asarray(z_raw, dtype=np.float32)
+    z_orig = (np.asarray(world_z_f64, dtype=np.float64) if world_z_f64 is not None
+              else local.astype(np.float64) + float(vertical_offset_m))
+    if z_orig.shape != local.shape or not np.isfinite(z_orig).all():
+        raise ValueError("Invalid world elevation grid for pit repair.")
     z_work = z_orig.copy()
     water_prot = build_water_protection_mask(water_state, buffer_pixels=water_buffer_pixels, protect_unknown=True)
     repair_mask = np.zeros(z_orig.shape, dtype=bool)
 
     if len(bldg_xy) == 0:
         return PitRepairResult(
-            z_raw=z_orig,
-            z_repaired=z_work,
-            delta_z=np.zeros_like(z_orig),
+            z_raw=local,
+            z_repaired=local.copy(),
+            delta_z=np.zeros_like(local),
             repair_mask=repair_mask,
             water_protected_mask=water_prot,
             audit={"repaired_pit_count": 0, "skipped_count": 0, "protected_water_pixels_modified": 0, "repaired_pits": []},
@@ -122,10 +128,8 @@ def repair_construction_pits_opt_in(
     b_tree = cKDTree(bldg_xy)
     bh_arr = np.asarray(bldg_h, dtype=np.float64) if bldg_h is not None else np.zeros(len(bldg_xy), dtype=np.float64)
 
-    deep_seed_max_z_local = float(deep_seed_max_z_m) - float(vertical_offset_m)
-    pit_zone_max_z_local = float(pit_zone_max_z_m) - float(vertical_offset_m)
-    deep_seed = (~water_prot) & built_near & (z_orig < deep_seed_max_z_local)
-    pit_zone = (~water_prot) & (z_orig < pit_zone_max_z_local)
+    deep_seed = (~water_prot) & built_near & (z_orig < deep_seed_max_z_m)
+    pit_zone = (~water_prot) & (z_orig < pit_zone_max_z_m)
     lbl_z, _ = ndimage.label(pit_zone, structure=struct2)
     seed_lbls = np.unique(lbl_z[deep_seed])
     seed_lbls = seed_lbls[seed_lbls > 0]
@@ -221,10 +225,12 @@ def repair_construction_pits_opt_in(
     if water_changed != 0:
         raise RuntimeError(f"Water protection mask violation: {water_changed} protected pixels modified!")
 
-    delta_z = (z_work - z_orig).astype(np.float32)
+    z_local = local.copy()
+    z_local[repair_mask] = z_work[repair_mask] - float(vertical_offset_m)
+    delta_z = z_local - local
     return PitRepairResult(
-        z_raw=z_orig,
-        z_repaired=z_work,
+        z_raw=local,
+        z_repaired=z_local,
         delta_z=delta_z,
         repair_mask=repair_mask,
         water_protected_mask=water_prot,

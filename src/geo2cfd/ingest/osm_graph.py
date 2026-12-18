@@ -15,6 +15,7 @@ Key invariants:
 from __future__ import annotations
 
 from collections import defaultdict
+import json
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -225,20 +226,14 @@ def merge_two_osm_elements(prev: dict[str, Any], el: dict[str, Any]) -> dict[str
     ver_old = int(prev.get("version") or 0)
     aux_keys = ("nodes", "geometry", "members", "lat", "lon", "center", "bounds")
 
-    if ver_new > ver_old:
-        cand = dict(el)
-        if not cand.get("tags") and prev.get("tags") and ("tags" not in el):
-            cand["tags"] = dict(prev["tags"])
+    if ver_new != ver_old:
+        newer, older = (el, prev) if ver_new > ver_old else (prev, el)
+        cand = dict(newer)
+        if "tags" not in newer and older.get("tags"):
+            cand["tags"] = dict(older["tags"])
         for aux_k in aux_keys:
-            if _aux_missing(cand, aux_k) and not _aux_missing(prev, aux_k):
-                cand[aux_k] = prev[aux_k]
-        return cand
-
-    if ver_new < ver_old:
-        cand = dict(prev)
-        for aux_k in aux_keys:
-            if _aux_missing(cand, aux_k) and not _aux_missing(el, aux_k):
-                cand[aux_k] = el[aux_k]
+            if _aux_missing(cand, aux_k) and not _aux_missing(older, aux_k):
+                cand[aux_k] = older[aux_k]
         return cand
 
     # Same version (including unversioned 0): prefer richer payload and union tags non-destructively
@@ -254,7 +249,7 @@ def merge_two_osm_elements(prev: dict[str, Any], el: dict[str, Any]) -> dict[str
         len(prev.get("members") or prev.get("nodes") or prev.get("geometry") or ()),
         int(prev.get("lat") is not None and prev.get("lon") is not None),
     )
-    if score_new > score_old:
+    if score_new > score_old or (score_new == score_old and json.dumps(el, sort_keys=True) > json.dumps(prev, sort_keys=True)):
         winner, loser = el, prev
         merged_tags = {**tags_old, **tags_new}
     else:
@@ -273,14 +268,23 @@ def merge_two_osm_elements(prev: dict[str, Any], el: dict[str, Any]) -> dict[str
 def merge_osm_element_snapshots(elements: Sequence[dict[str, Any]]) -> dict[tuple[str, int], dict[str, Any]]:
     """Deduplicate OSM elements across tiles/snapshots by highest version and richest non-skeleton payload."""
     merged: dict[tuple[str, int], dict[str, Any]] = {}
+    duplicates: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for el in elements:
         etype = el.get("type")
         eid = el.get("id")
         if etype not in ("node", "way", "relation") or eid is None:
             continue
         key = (str(etype), int(eid))
-        prev = merged.get(key)
-        merged[key] = el if prev is None else merge_two_osm_elements(prev, el)
+        if key in merged:
+            duplicates.setdefault(key, [merged[key]]).append(el)
+        else:
+            merged[key] = el
+    # Fold duplicates oldest first so borrowed tags cannot mask a later full version.
+    for key, snapshots in duplicates.items():
+        snapshots.sort(key=lambda e: (int(e.get("version") or 0), json.dumps(e, sort_keys=True)))
+        merged[key] = snapshots[0]
+        for el in snapshots[1:]:
+            merged[key] = merge_two_osm_elements(merged[key], el)
     return merged
 
 
@@ -682,6 +686,8 @@ def parse_osm_object_graph(
         if h_q.status == "ambiguous":
             ambiguous_heights += 1
         raw_top_h = h_q.value
+        if h_q.note == "non_finite" or h_q.raw.strip().lower().lstrip("+-") in {"nan", "inf", "infinity"}:
+            raw_top_h = float("nan")
         p_flag = False
         p_reason = ""
         if raw_top_h is not None and raw_top_h > height_plausibility_max_m:

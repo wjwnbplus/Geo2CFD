@@ -13,8 +13,8 @@ import warnings
 import requests
 
 from geo2cfd.constants import PACKAGE_VERSION
-from geo2cfd.fetch.lockfile import LockInputEntry, sha256_bytes, sha256_file
-from geo2cfd.ingest.osm_graph import merge_two_osm_elements
+from geo2cfd.fetch.lockfile import LockInputEntry, sha256_bytes, sha256_file, staged_file
+from geo2cfd.ingest.osm_graph import merge_osm_element_snapshots
 
 
 USER_AGENT = f"Geo2CFD/{PACKAGE_VERSION} (open-source urban CFD geometry builder; fair-use adaptive fetcher)"
@@ -94,14 +94,19 @@ def _split_bbox_tiles(
     return tiles
 
 
-def _check_overpass_http200_remark(payload: dict[str, Any]) -> None:
-    """Detect Overpass runtime errors returned inside HTTP 200 JSON responses."""
+def _validate_overpass_payload(payload: Any) -> None:
+    """Apply identical structural and runtime-error checks on cache hits and HTTP responses."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("elements"), list):
+        raise OverpassFetchError("Malformed Overpass JSON: expected an elements list.")
+    if any(not isinstance(el, dict) or not el.get("type") or el.get("id") is None for el in payload["elements"]):
+        raise OverpassFetchError("Malformed Overpass element.")
     remark = str(payload.get("remark") or "").strip()
     if not remark:
         return
     low = remark.lower()
     if any(tok in low for tok in ("runtime error", "timed out", "out of memory", "query aborted", "too busy")):
         raise OverpassQuerySizeError(f"Overpass HTTP 200 runtime error remark: {remark}")
+    raise OverpassFetchError(f"Unexpected Overpass remark: {remark}")
 
 
 def _post_overpass_with_retries(
@@ -144,9 +149,7 @@ def _post_overpass_with_retries(
 
             raw_bytes = resp.content if hasattr(resp, "content") and resp.content is not None else resp.text.encode("utf-8")
             payload = resp.json()
-            if not isinstance(payload, dict) or "elements" not in payload:
-                raise OverpassFetchError(f"Malformed Overpass JSON from {ep}: missing `elements` key.")
-            _check_overpass_http200_remark(payload)
+            _validate_overpass_payload(payload)
             etag = str(resp.headers.get("ETag") or "")
             return payload, ep, len(raw_bytes), etag
         except (OverpassRateLimitError, OverpassQuerySizeError, OverpassFetchError) as exc:
@@ -199,7 +202,7 @@ def fetch_overpass_buildings(
         )
 
     pending_tiles = _split_bbox_tiles(p_lo0, p_la0, p_lo1, p_la1, max_tile_deg=max_tile_deg)
-    merged_elements: dict[tuple[str, int], dict[str, Any]] = {}
+    snapshots: list[dict[str, Any]] = []
     tile_meta: list[dict[str, Any]] = []
     resolved_urls: list[str] = []
     etags: dict[str, str] = {}
@@ -215,6 +218,7 @@ def fetch_overpass_buildings(
 
         if tile_cache.exists():
             payload = json.loads(tile_cache.read_text(encoding="utf-8"))
+            _validate_overpass_payload(payload)
             ep_used = "cache"
             n_bytes = int(tile_cache.stat().st_size)
             etag = ""
@@ -236,9 +240,8 @@ def fetch_overpass_buildings(
                     ] + queue
                     continue
                 raise
-            tmp = tile_cache.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(tile_cache)
+            with staged_file(tile_cache) as tmp:
+                tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             total_bytes += n_bytes
 
         if ep_used != "cache" and ep_used not in resolved_urls:
@@ -250,12 +253,7 @@ def fetch_overpass_buildings(
             observed_epoch = str(osm3s["timestamp_osm_base"])
 
         elems = payload.get("elements") or []
-        for el in elems:
-            et, eid = el.get("type"), el.get("id")
-            if et and eid is not None:
-                key = (str(et), int(eid))
-                prev = merged_elements.get(key)
-                merged_elements[key] = el if prev is None else merge_two_osm_elements(prev, el)
+        snapshots.extend(elems)
 
         tile_meta.append(
             {
@@ -266,15 +264,16 @@ def fetch_overpass_buildings(
             }
         )
 
+    merged_elements = merge_osm_element_snapshots(snapshots)
+    del snapshots
     out_path = cache_dir / "osm_buildings_raw.json"
     combined_payload = {
         "generator": f"Geo2CFD/{PACKAGE_VERSION}",
         "osm3s": {"timestamp_osm_base": observed_epoch},
         "elements": [merged_elements[k] for k in sorted(merged_elements.keys())],
     }
-    tmp_out = out_path.with_suffix(".tmp")
-    tmp_out.write_text(json.dumps(combined_payload, ensure_ascii=False), encoding="utf-8")
-    tmp_out.replace(out_path)
+    with staged_file(out_path) as tmp_out:
+        tmp_out.write_text(json.dumps(combined_payload, ensure_ascii=False), encoding="utf-8")
 
     req_params = {
         "aoi_lonlat": [lon_min, lat_min, lon_max, lat_max],

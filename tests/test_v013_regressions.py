@@ -21,7 +21,7 @@ from geo2cfd.constants import CANONICAL_FILES, OUTPUT_DIR_MARKER, ROLE_SOFFIT
 from geo2cfd.contracts.audit import VerificationLevel, VerificationStatus
 from geo2cfd.fetch.overture import discover_overture_stac_assets
 from geo2cfd.geometry.primitives import prepare_clean_polygon
-from geo2cfd.pipeline import EmptyBuildError, LockfileVerificationError, OutputDirectorySafetyError, build_project
+from geo2cfd.pipeline import LockfileVerificationError, OutputDirectorySafetyError, build_project
 from geo2cfd.policies.repair import GeometryRepairPolicy
 from geo2cfd.verify.runner import verify_artifact_directory
 from geo2cfd.verify.stl import read_binary_stl
@@ -237,10 +237,11 @@ def test_p1_05_thin_elevated_skybridge_not_silently_grounded(tmp_path: pathlib.P
             el["tags"]["min_height"] = "15.8"
     osm_u.write_text(json.dumps(du, indent=2) + "\n", encoding="utf-8")
     _pin_in_lock(p_ultra, "osm", "synthetic_osm.json")
-    with pytest.raises(EmptyBuildError):
-        build_project(ProjectConfig.from_yaml(yp_ultra), offline=True)
-    r_ultra = build_project(ProjectConfig.from_yaml(yp_ultra), offline=True, allow_empty_build=True)
-    assert r_ultra.groups_quarantined >= 1
+    r_ultra = build_project(ProjectConfig.from_yaml(yp_ultra), offline=True)
+    qa = json.loads((r_ultra.output_dir / "quarantine_audit.json").read_text(encoding="utf-8"))
+    assert [g["src_ids"] for g in qa["quarantined_groups"]] == [["osm_part:way/301"]]
+    ids = pq.read_table(r_ultra.output_dir / "building_members.parquet")["src_id"].to_pylist()
+    assert {sid.split(":")[-1] for sid in ids} == {"way/101", "way/102", "relation/2000"}
 
 
 def test_p1_06_strictly_nested_closed_shell_rejected(tmp_path: pathlib.Path) -> None:

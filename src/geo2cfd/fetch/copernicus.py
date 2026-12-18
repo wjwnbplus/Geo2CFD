@@ -17,7 +17,7 @@ import rasterio
 from rasterio.merge import merge as rio_merge
 import requests
 
-from geo2cfd.fetch.lockfile import LockInputEntry, sha256_bytes, sha256_file
+from geo2cfd.fetch.lockfile import LockInputEntry, sha256_bytes, sha256_file, staged_file
 from geo2cfd.fetch.overpass import USER_AGENT
 
 
@@ -81,9 +81,8 @@ def fetch_copernicus_glo30_dsm(
                     failures.append({"tile": tname, "url": url, "http_status": code})
                     raise RuntimeError(f"Copernicus GLO-30 tile fetch error HTTP {code} for {url}")
                 content = resp.content
-                tmp = tpath.with_suffix(".tmp")
-                tmp.write_bytes(content)
-                tmp.replace(tpath)
+                with staged_file(tpath) as tmp:
+                    tmp.write_bytes(content)
                 total_bytes += len(content)
                 if resp.headers.get("ETag"):
                     etags[tname] = str(resp.headers["ETag"])
@@ -119,27 +118,26 @@ def fetch_copernicus_glo30_dsm(
             s.close()
 
     out_path = cache_dir / "copernicus_glo30_dsm.tif"
-    tmp_out = out_path.with_suffix(".tmp")
-    with rasterio.open(
-        tmp_out,
-        "w",
-        driver="GTiff",
-        height=mosaic.shape[1],
-        width=mosaic.shape[2],
-        count=1,
-        dtype="float32",
-        crs=out_crs,
-        transform=out_tf,
-        nodata=np.nan,
-        compress="deflate",
-    ) as dst:
-        dst.write(mosaic[0].astype(np.float32), 1)
-        dst.update_tags(
-            GEO2CFD_SURFACE_TYPE="dsm",
-            TIFFTAG_IMAGEDESCRIPTION="Copernicus GLO-30 DSM (EGM2008 orthometric; NOT bare-earth DTM)",
-            VERTICAL_DATUM="EPSG:3855 (EGM2008)",
-        )
-    tmp_out.replace(out_path)
+    with staged_file(out_path) as tmp_out:
+        with rasterio.open(
+            tmp_out,
+            "w",
+            driver="GTiff",
+            height=mosaic.shape[1],
+            width=mosaic.shape[2],
+            count=1,
+            dtype="float32",
+            crs=out_crs,
+            transform=out_tf,
+            nodata=np.nan,
+            compress="deflate",
+        ) as dst:
+            dst.write(mosaic[0].astype(np.float32), 1)
+            dst.update_tags(
+                GEO2CFD_SURFACE_TYPE="dsm",
+                TIFFTAG_IMAGEDESCRIPTION="Copernicus GLO-30 DSM (EGM2008 orthometric; NOT bare-earth DTM)",
+                VERTICAL_DATUM="EPSG:3855 (EGM2008)",
+            )
 
     req_params = {"aoi_lonlat": [lon_min, lat_min, lon_max, lat_max], "base_url": base_url}
     entry = LockInputEntry(

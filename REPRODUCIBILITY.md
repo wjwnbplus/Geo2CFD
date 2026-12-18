@@ -13,6 +13,14 @@ geo2cfd verify output/ --full         # Independent verification (verifies manif
         ↓
 geo2cfd export output/ --format ...   # Optional compatibility export (e.g., named ASCII STL)
 ```
+### Input safeguards in v0.1.7
+
+Fetch checks the project, local input and destination paths for aliases before creating caches. Temporary files are unique siblings. Cached Overpass tiles undergo the same payload checks as downloaded tiles. A failed tile must be replaced before reuse. STAC discovery resolves relative asset links and rejects paginated catalogs. It assumes one logical Parquet asset per item. Lock schema versions must match `0.1.x` with a numeric patch component. Explicit YAML file digests are checked again against the lock at resolution.
+
+Retain the height audit with any reported CV scores. Only one representative per parent enters spatial validation. Raster pit repair uses world elevations before float32 conversion. The default `roof_pierce_tol_m = 0.05 m` also applies to `shenzhen-v31`. Physical roof penetration above 0.0001 m is counted separately. Only penetration exceeding the engineering tolerance fails the roof check, except under an explicit DSM override.
+
+Leave the optional FABDEM water heuristic off on flat plains, airports and engineered platforms. Low relief can mimic inland water. Use vetted water polygons where available. Only the low-level CRS API supports crossing 180 degrees longitude. YAML projects require a single ordered longitude interval.
+
 
 Before running any offline build when a lockfile is present or declared, `geo2cfd build --offline` strictly verifies:
 1. Lockfile contains a valid 4-element finite numeric `aoi_lonlat` list matching `project.yaml` AOI bounds within `1e-6` deg, and every entry's `aoi_lonlat` (when present) covers the configured project AOI; note that offline builds verify pinned file bytes, AOI coverage, and completeness — they do not re-validate current YAML remote-fetch release/endpoint settings against the lockfile's historical fetch query parameters;

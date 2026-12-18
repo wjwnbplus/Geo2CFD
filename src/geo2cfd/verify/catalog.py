@@ -98,8 +98,8 @@ def _compute_group_quality_metrics(
     return int(np.sum(bad)), max_ar_v, min_ang_v
 
 
-def _independent_planar_reference_volume_and_area(planar_json: str) -> tuple[float, float]:
-    """Independently compute (volume_m3, footprint_area_m2) from serialized planar face evidence.
+def _planar_integrals(planar_json: str) -> tuple[float, float, float, float, float]:
+    """Compute volume, area, extreme Z coordinates and first vertical moment.
 
     Strictly rejects empty interval lists, inverted/zero-span intervals (t <= b), and
     overlapping/duplicate intervals within any atomic face.
@@ -109,6 +109,7 @@ def _independent_planar_reference_volume_and_area(planar_json: str) -> tuple[flo
         raise ValueError("planar_evidence_json must be a non-empty JSON list.")
     total_vol = 0.0
     total_area = 0.0
+    zmin, zmax, moment = math.inf, -math.inf, 0.0
     for item in data:
         if not isinstance(item, dict) or "area_m2" not in item or "intervals" not in item:
             raise ValueError("planar_evidence_json entry missing 'area_m2' or 'intervals'.")
@@ -128,6 +129,9 @@ def _independent_planar_reference_volume_and_area(planar_json: str) -> tuple[flo
             if t <= b + 1e-6:
                 raise ValueError(f"Inverted or zero-thickness planar interval ({b}, {t})")
             raw_ivs.append((b, t))
+            zmin = min(zmin, b)
+            zmax = max(zmax, t)
+            moment += 0.5 * area * (t - b) * (t + b)
         raw_ivs.sort()
         for k in range(len(raw_ivs) - 1):
             if raw_ivs[k + 1][0] < raw_ivs[k][1] - 1e-5:
@@ -139,7 +143,17 @@ def _independent_planar_reference_volume_and_area(planar_json: str) -> tuple[flo
         total_vol += area * h_sum
     if not math.isfinite(total_vol) or total_vol <= 0.0:
         raise ValueError(f"Non-positive or non-finite planar reference volume: {total_vol}")
-    return float(total_vol), float(total_area)
+    if not math.isfinite(moment):
+        raise ValueError("Non-finite planar first moment.")
+    return total_vol, total_area, zmin, zmax, moment
+
+
+def _stl_first_moment_z(records: np.ndarray) -> float:
+    """Integrate signed tetrahedral moments using a local XY origin for stability."""
+    v = records["vertices"].astype(np.float64)
+    v[:, :, :2] -= v[0, 0, :2].copy()
+    det = np.einsum("ij,ij->i", v[:, 0], np.cross(v[:, 1], v[:, 2]))
+    return float(np.sum(det * v[:, :, 2].sum(axis=1)) / 24.0)
 
 
 def _iter_polygon_rings_ccw_cw(geom: Any) -> list[tuple[np.ndarray, bool]]:
@@ -393,6 +407,7 @@ def verify_catalog_and_group_volumes(
     *,
     roles: np.ndarray | None = None,
     members_path: pathlib.Path | None = None,
+    requested_embed_m: float | None = None,
     require_planar_evidence: bool = True,
     check_footprints: bool = True,
     ar_limit: float = DEFAULT_AR_LIMIT,
@@ -478,6 +493,8 @@ def verify_catalog_and_group_volumes(
     n_policy_embed_invalid = 0
     n_tall_sup_mismatch = 0
     n_planar_mismatch = 0
+    n_planar_z_mismatch = 0
+    n_moment_mismatch = 0
     n_planar_area_mismatch = 0
     n_planar_parse_err = 0
     n_planar_missing = 0
@@ -515,6 +532,7 @@ def verify_catalog_and_group_volumes(
                 or (not math.isfinite(gref_v))
                 or (not math.isfinite(emb_v))
                 or emb_v < 0.0
+                or (requested_embed_m is not None and abs(emb_v - requested_embed_m) > 1e-3)
             ):
                 n_policy_embed_invalid += 1
         except (TypeError, ValueError):
@@ -666,13 +684,18 @@ def verify_catalog_and_group_volumes(
         ev_raw = planar_col[i]
         if ev_raw:
             try:
-                planar_ref, planar_area = _independent_planar_reference_volume_and_area(str(ev_raw))
+                planar_ref, planar_area, p_min, p_max, p_moment = _planar_integrals(str(ev_raw))
             except (ValueError, TypeError, KeyError, IndexError, json.JSONDecodeError):
                 n_planar_parse_err += 1
                 n_planar_mismatch += 1
                 planar_ref = None
                 planar_area = None
             if planar_ref is not None:
+                if abs(p_min - act_zmin) > 1e-3 or abs(p_max - act_zmax) > 1e-3:
+                    n_planar_z_mismatch += 1
+                moment = _stl_first_moment_z(rec_slice)
+                if not math.isclose(moment, p_moment, abs_tol=0.05, rel_tol=rel_vol_tol):
+                    n_moment_mismatch += 1
                 p_tol = max(abs_vol_tol_m3, rel_vol_tol * max(abs(planar_ref), 1.0))
                 if (not math.isfinite(byte_vol)) or abs(byte_vol - planar_ref) > p_tol:
                     n_planar_mismatch += 1
@@ -753,6 +776,10 @@ def verify_catalog_and_group_volumes(
         findings.append(
             f"{n_planar_mismatch} groups failed independent planar-evidence reference volume check."
         )
+    if n_planar_z_mismatch:
+        findings.append(f"{n_planar_z_mismatch} groups have planar Z extrema inconsistent with STL.")
+    if n_moment_mismatch:
+        findings.append(f"{n_moment_mismatch} groups have a planar first vertical moment inconsistent with STL.")
     if n_planar_area_mismatch > 0:
         findings.append(
             f"{n_planar_area_mismatch} groups have planar_evidence_json total area disagreeing with footprint_wkb area."
@@ -784,6 +811,8 @@ def verify_catalog_and_group_volumes(
         and n_planar_parse_err == 0
         and n_planar_missing == 0
         and n_planar_mismatch == 0
+        and n_planar_z_mismatch == 0
+        and n_moment_mismatch == 0
         and n_planar_area_mismatch == 0
         and global_vol_ok
     )
@@ -805,6 +834,8 @@ def verify_catalog_and_group_volumes(
             "per_group_volume_mismatches": n_vol_mismatch,
             "signed_volume_mismatches": n_signed_vol_mismatch,
             "z_extrema_mismatches": n_z_extrema_mismatch,
+            "planar_z_mismatches": n_planar_z_mismatch,
+            "planar_moment_mismatches": n_moment_mismatch,
             "soffit_flag_mismatches": n_soffit_flag_mismatch,
             "tall_support_mismatches": n_tall_sup_mismatch,
             "quality_metadata_mismatches": n_quality_meta_mismatch,
